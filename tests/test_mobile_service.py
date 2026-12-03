@@ -149,6 +149,39 @@ class MobileServiceTests(unittest.TestCase):
             store.set_period_locked(self.month, True)
         self.assertEqual(self.exchange("/edit", {**fields, "revision": current}, cookie)[0], 400)
 
+    def test_manager_client_is_admin_only_and_preserves_mode_through_logout(self):
+        status, page, _ = self.exchange("/?mode=tablet&client=manager")
+        self.assertEqual(status, 200)
+        self.assertIn("<h1>Vardiya Yönetici</h1>", page)
+        self.assertNotIn("Personel girişi", page)
+        self.assertIn('action="/admin-login?mode=tablet&client=manager"', page)
+
+        _, cookie, csrf = self.login("/admin-login?mode=tablet&client=manager",
+                                    {"username": "test-admin", "password": self.password})
+        status, page, _ = self.exchange("/?mode=tablet&client=manager", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("Tek gün düzenle", page)
+        self.assertNotIn("Personel girişi", page)
+        self.assertIn('action="/logout?mode=tablet&client=manager"', page)
+
+        status, page, header = self.exchange("/logout?mode=tablet&client=manager", {"csrf": csrf}, cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("<h1>Vardiya Yönetici</h1>", page)
+        self.assertNotIn("Personel girişi", page)
+        self.assertIn("Max-Age=0", header)
+        self.assertIn('action="/admin-login?mode=tablet&client=manager"', page)
+
+    def test_manager_client_discards_employee_session_without_exposing_employee_page(self):
+        _, cookie, _ = self.login("/employee-login?mode=phone", {"code": self.token})
+        status, page, header = self.exchange("/?mode=tablet&client=manager", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn("<h1>Vardiya Yönetici</h1>", page)
+        self.assertIn("Yönetici girişi", page)
+        self.assertNotIn("Yayımlanan programım", page)
+        self.assertNotIn("Personel girişi", page)
+        self.assertIn("Max-Age=0", header)
+        self.assertEqual(self.exchange("/session", cookie=cookie)[0], 401)
+
     def test_employee_sees_old_and_new_published_hours_and_revision_read_state(self):
         _, cookie, csrf = self.login("/employee-login?mode=phone", {"code": self.token})
         with Store(self.path) as store:

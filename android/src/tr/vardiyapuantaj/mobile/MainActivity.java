@@ -64,12 +64,14 @@ public final class MainActivity extends Activity {
         fields.setPadding(dp(20), dp(24), dp(20), dp(16));
         outer.addView(fields);
         TextView title = new TextView(this);
-        title.setText("Vardiya Mobil");
+        title.setText("Vardiya Yönetici");
         title.setTextSize(26);
         title.setTextColor(Color.rgb(22, 61, 50));
         fields.addView(title);
         TextView guidance = new TextView(this);
-        guidance.setText(message.isEmpty() ? "Windows uygulamasının yerel HTTPS adresini girin." : message);
+        guidance.setText(message.isEmpty()
+                ? "Vardiya sunucusunun güvenli HTTPS adresini girin. VPN gerekiyorsa önce bağlanın."
+                : message);
         guidance.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         guidance.setPadding(0, dp(8), 0, dp(12));
         fields.addView(guidance);
@@ -77,7 +79,7 @@ public final class MainActivity extends Activity {
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         address.setSingleLine(true);
         address.setHint("https://vardiya.ornek:8443");
-        address.setContentDescription("Windows HTTPS adresi");
+        address.setContentDescription("Vardiya HTTPS sunucu adresi");
         address.setText(origin);
         fields.addView(address);
         Button open = new Button(this);
@@ -148,11 +150,13 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void onReceivedError(WebView w, WebResourceRequest request, WebResourceError error) {
-                if (request.isForMainFrame()) failed(w, "Windows sunucusuna ulaşılamadı. Aynı ağa bağlanıp yeniden deneyin.");
+                if (request.isForMainFrame()) {
+                    failed(w, "Vardiya sunucusuna ulaşılamadı. Güvenli ağa veya VPN'e bağlanıp yeniden deneyin.");
+                }
             }
         });
         outer.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
-        view.loadUrl(origin + "/");
+        view.loadUrl(origin + "/?mode=tablet&client=manager");
     }
 
     @Override protected void onDestroy() {

@@ -439,6 +439,8 @@ class Store:
                 note = dict(item)
                 note.setdefault("status", "completed" if note.get("done") else "open")
                 note.setdefault("claimed_by", "")
+                note.setdefault("assignee_id", None)
+                note.setdefault("due_date", "")
                 note["done"] = note["status"] == "completed"
                 notes.append(note)
         return sorted(
@@ -455,12 +457,14 @@ class Store:
         )
 
     @staticmethod
-    def _clean_handover(payload: Any) -> dict[str, str]:
+    def _clean_handover(payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("Devir notu geçersiz.")
+        if set(payload) - {"date", "section", "shift", "text", "assignee_id", "due_date"}:
+            raise ValueError("Devir notu isteği geçersiz.")
         day = payload.get("date", "")
         try:
-            date.fromisoformat(day)
+            task_date = date.fromisoformat(day)
         except (TypeError, ValueError) as exc:
             raise ValueError("Devir notu tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
         clean = {"date": day}
@@ -471,10 +475,33 @@ class Store:
             clean[field] = value.strip()
         if not clean["text"]:
             raise ValueError("Devir notu boş olamaz.")
+        assignee_id = payload.get("assignee_id")
+        if assignee_id == "":
+            assignee_id = None
+        if assignee_id is not None and (type(assignee_id) is not int or assignee_id < 1):
+            raise ValueError("Sorumlu personel seçimi geçersiz.")
+        due_date = payload.get("due_date", "") or ""
+        if not isinstance(due_date, str) or len(due_date) > 10:
+            raise ValueError("Son tarih YYYY-AA-GG biçiminde olmalıdır.")
+        if due_date:
+            try:
+                parsed_due_date = date.fromisoformat(due_date)
+            except ValueError as exc:
+                raise ValueError("Son tarih YYYY-AA-GG biçiminde olmalıdır.") from exc
+            if parsed_due_date.isoformat() != due_date or parsed_due_date < task_date:
+                raise ValueError("Son tarih görev tarihinden önce olamaz.")
+        clean["assignee_id"] = assignee_id
+        clean["due_date"] = due_date
         return clean
 
     def add_handover_note(self, payload: Any) -> dict[str, Any]:
-        note = self._clean_handover(payload) | {
+        clean = self._clean_handover(payload)
+        assignee_id = clean["assignee_id"]
+        if assignee_id is not None and not any(
+            person["id"] == assignee_id and person.get("active", True) for person in self.people()
+        ):
+            raise ValueError("Sorumlu personel bulunamadı veya etkin değil.")
+        note = clean | {
             "id": secrets.token_hex(6), "author": self.actor or self.user_name(),
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "status": "open", "claimed_by": "", "done": False,

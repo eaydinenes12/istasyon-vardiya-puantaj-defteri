@@ -412,6 +412,7 @@ async function openDutyBoard(day = dutyLocalDate()) {
     const data = await request(`/api/duty-board?date=${day}`);
     const isToday = day === dutyLocalDate();
     const sectionNames = data.sections.map((section) => section.name);
+    const assigneeNames = new Map(data.assignees.map((person) => [person.id, person.name]));
     const filter = filterMemoryGet("duty-section-filter", "");
     const visible = data.sections.filter((section) => !filter || section.name === filter);
     const title = new Date(`${day}T12:00:00`).toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
@@ -441,6 +442,8 @@ async function openDutyBoard(day = dutyLocalDate()) {
         <ul class="duty-note-list">${data.notes.length ? data.notes.map((note) => `<li class="duty-note${note.done ? " is-done" : ""}">
             <p>${escapeHtml(note.text)}</p>
             <small>${escapeHtml([note.section, note.shift, note.author,
+              note.assignee_id ? `Sorumlu: ${assigneeNames.get(note.assignee_id) || "Etkin olmayan personel"}` : "",
+              note.due_date ? `Son tarih: ${note.due_date}` : "",
               note.read_by ? `Okuyan: ${note.read_by}` : "",
               note.claimed_by ? `Üstlenen: ${note.claimed_by}` : ""].filter(Boolean).join(" · "))}</small>
             <strong>${({ open: "Açık", read: "Okundu", claimed: "Üstlenildi", completed: "Tamamlandı" })[note.status] || "Açık"}</strong>
@@ -453,6 +456,9 @@ async function openDutyBoard(day = dutyLocalDate()) {
           <select name="section" aria-label="Bölüm"><option value="">Bölüm (isteğe bağlı)</option>${sectionNames.map((name) =>
             `<option>${escapeHtml(name)}</option>`).join("")}</select>
           <input name="shift" maxlength="40" placeholder="Vardiya (ör. Akşam)" aria-label="Vardiya">
+          <select name="assignee_id" aria-label="Sorumlu personel"><option value="">Sorumlu (isteğe bağlı)</option>${data.assignees.map((person) =>
+            `<option value="${person.id}">${escapeHtml(person.name)}</option>`).join("")}</select>
+          <input name="due_date" type="date" min="${day}" aria-label="Son tarih">
           <input name="text" maxlength="500" required placeholder="Sonraki vardiyaya not (ör. kasa 2 arızalı)" aria-label="Not">
           <button class="button button-primary" type="submit">Not ekle</button>
         </form>
@@ -500,6 +506,8 @@ async function openDutyBoard(day = dutyLocalDate()) {
     extrasRun(event.target.querySelector("button[type='submit']"), async () => {
       await request("/api/handover", { method: "POST", body: JSON.stringify({
         date: day, section: form.get("section") || "", shift: form.get("shift") || "", text: form.get("text") || "",
+        assignee_id: form.get("assignee_id") ? Number(form.get("assignee_id")) : null,
+        due_date: form.get("due_date") || "",
       }) });
       toast("Devir notu eklendi.");
       await render();

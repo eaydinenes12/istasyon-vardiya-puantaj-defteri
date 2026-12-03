@@ -169,8 +169,11 @@ def _panel(title, content):
     return f'<section class="panel"><h2>{escape(title)}</h2>{content}</section>'
 
 
-def _page(content, mode, message="", nonce=""):
-    nav = "".join(f'<a href="/?mode={key}"{" aria-current=true" if key == mode else ""}>{label}</a>'
+def _page(content, mode, message="", nonce="", manager_only=False):
+    client_query = "&client=manager" if manager_only else ""
+    title = "Vardiya Yönetici" if manager_only else "Vardiya Mobil"
+    subtitle = "Yönetici portalı · HTTPS" if manager_only else "Merkezi kayıt · HTTPS"
+    nav = "".join(f'<a href="/?mode={key}{client_query}"{" aria-current=true" if key == mode else ""}>{label}</a>'
                   for key, label in _MODES.items())
     status = f'<p class="status" role="status">{escape(message)}</p>' if message else ""
     monitor = (f"""<script nonce="{escape(nonce, quote=True)}">
@@ -196,23 +199,27 @@ def _page(content, mode, message="", nonce=""):
       }},5000);
     </script>""" if nonce else "")
     return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vardiya Mobil</title><style>{_STYLE}</style><body class="{mode}">
-<header><h1>Vardiya Mobil</h1><p>Merkezi kayıt · Yerel ağ</p></header>
+<title>{title}</title><style>{_STYLE}</style><body class="{mode}">
+<header><h1>{title}</h1><p>{subtitle}</p></header>
 <main><nav aria-label="Ekran düzeni">{nav}</nav>{status}<div class="panels">{content}</div></main>{monitor}</body></html>"""
 
 
-def _form(action, mode, contents, *, csrf=""):
+def _form(action, mode, contents, *, csrf="", client=""):
     hidden = f'<input type="hidden" name="csrf" value="{escape(csrf)}">' if csrf else ""
-    return f'<form method="post" action="/{action}?mode={mode}">{hidden}{contents}</form>'
+    client_query = "&client=manager" if client == "manager" else ""
+    return f'<form method="post" action="/{action}?mode={mode}{client_query}">{hidden}{contents}</form>'
 
 
-def _login(mode):
+def _login(mode, manager_only=False):
+    admin = _panel("Yönetici girişi", _form("admin-login", mode,
+        '<label>Kullanıcı adı<input name="username" maxlength="80" required autocomplete="username"></label>'
+        '<label>Parola<input type="password" name="password" maxlength="160" required autocomplete="current-password"></label><button>Yönetici olarak aç</button>',
+        client="manager" if manager_only else ""))
+    if manager_only:
+        return admin
     return _panel("Personel girişi", _form("employee-login", mode,
         '<label>Personel bağlantı kodu<input type="password" name="code" maxlength="43" required autocomplete="off"></label>'
-        '<p>Windows uygulamasından verilen personel bağlantısının sonundaki kodu girin.</p><button>Programımı aç</button>')) + _panel(
-        "Yönetici girişi", _form("admin-login", mode,
-        '<label>Kullanıcı adı<input name="username" maxlength="80" required autocomplete="username"></label>'
-        '<label>Parola<input type="password" name="password" maxlength="160" required autocomplete="current-password"></label><button>Yönetici olarak aç</button>'))
+        '<p>Windows uygulamasından verilen personel bağlantısının sonundaki kodu girin.</p><button>Programımı aç</button>')) + admin
 
 
 def _employee(store, employee_id, mode, csrf, token):
@@ -296,7 +303,7 @@ def _employee(store, employee_id, mode, csrf, token):
         f'<ul>{"".join(swaps) or "<li>Bekleyen takas yok.</li>"}</ul>')
 
 
-def _manager(store, mode, csrf, selected_day):
+def _manager(store, mode, csrf, selected_day, client=""):
     rows = store.connection.execute(
         "SELECT r.id,r.kind,r.start_date,r.end_date,r.details,e.name FROM portal_requests r "
         "JOIN employees e ON e.id=r.employee_id WHERE r.status='pending' ORDER BY r.id DESC LIMIT 50").fetchall()
@@ -306,14 +313,15 @@ def _manager(store, mode, csrf, selected_day):
         description = escape(f"{row['name']} · {labels[row['kind']]} · {row['start_date']}–{row['end_date']}")
         review = _form("review", mode, f'<input type="hidden" name="id" value="{row["id"]}">'
                        '<button name="decision" value="accepted">Kabul et</button>'
-                       '<button name="decision" value="rejected">Reddet</button>', csrf=csrf)
+                       '<button name="decision" value="rejected">Reddet</button>', csrf=csrf, client=client)
         requests.append(f'<li><strong>{description}</strong><p>{escape(row["details"])}</p>{review}</li>')
     month = selected_day[:7]
     saved = store.schedule_month(month)
     names = {person["id"]: person["name"] for person in store.people(active_only=True)}
     shifts = [row for row in saved["entries"] if row["employee_id"] in names
               and row["days"].get(selected_day, {}).get("kind") == "work"]
-    selector = (f'<form method="get" action="/"><input type="hidden" name="mode" value="{mode}">'
+    client_field = '<input type="hidden" name="client" value="manager">' if client == "manager" else ""
+    selector = (f'<form method="get" action="/"><input type="hidden" name="mode" value="{mode}">{client_field}'
                 f'<label>Gün<input type="date" name="day" value="{escape(selected_day)}" required></label>'
                 '<button>Günü göster</button></form>')
     entries = []
@@ -325,7 +333,7 @@ def _manager(store, mode, csrf, selected_day):
         fields += (f'<label>Başlangıç<input type="time" name="start" value="{escape(shift["start"])}" required></label>'
                    f'<label>Bitiş (SS:DD)<input name="end" value="{escape(shift["end"])}" maxlength="5" required></label>'
                    '<button>Bu vardiyayı kaydet</button>')
-        entries.append(f'<li><strong>{title}</strong>{_form("edit", mode, fields, csrf=csrf)}</li>')
+        entries.append(f'<li><strong>{title}</strong>{_form("edit", mode, fields, csrf=csrf, client=client)}</li>')
     result = "".join(entries) or "<li>Düzenlenebilir kayıtlı çalışma vardiyası yok.</li>"
     return _panel("Bekleyen talepler", '<p>Kabul, talebi işleme hazırlar; vardiyaya izin yazmaz.</p>'
                   f'<ul>{"".join(requests) or "<li>Bekleyen talep yok.</li>"}</ul>') + _panel(
@@ -478,21 +486,31 @@ class MobileHandler(BaseHTTPRequestHandler):
             self._send(404, "Sayfa bulunamadı.")
             return
         mode = "auto"
+        manager_only = False
         try:
             query = parse_qs(parsed.query, max_num_fields=4)
             mode = query.get("mode", ["auto"])[0]
             if mode not in _MODES:
                 mode = "auto"
+            client = query.get("client", [""])[0]
+            if client not in ("", "manager"):
+                raise ValueError("Mobil istemci türü geçersiz.")
+            manager_only = client == "manager"
             day = date.fromisoformat(query.get("day", [date.today().isoformat()])[0]).isoformat()
             with Store(self.server.data_path) as store:
                 raw, record = self._session(store)
+                clear_cookie = bool(manager_only and record and record["role"] != "admin")
+                if manager_only and record and record["role"] != "admin":
+                    with self.server.guard:
+                        self.server.sessions.pop(raw, None)
+                    record = None
                 if record and record["role"] == "employee":
                     with store.connection:
                         access_services._record_portal_activity(store.connection, record["credential"])
                 if not write and parsed.path == "/session":
                     self._send(204 if record else 401, "")
                     return
-                message, cookie = "", None
+                message, cookie = "", "" if clear_cookie else None
                 if write:
                     if self.headers.get("Origin") != self.server.origin or self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
                         self._send(403, "İstek doğrulanamadı.")
@@ -507,9 +525,12 @@ class MobileHandler(BaseHTTPRequestHandler):
                         raise ValueError("İstek alanları geçersiz.")
                     fields = {key: values[0] for key, values in pairs.items()}
                     if parsed.path in {"/employee-login", "/admin-login"}:
+                        if manager_only and parsed.path != "/admin-login":
+                            raise ValueError("Yönetici uygulamasında yalnızca yönetici girişi kullanılabilir.")
                         role, identity, credential = self._login(store, parsed.path, fields)
                         record = {"role": role, "identity": identity, "credential": credential,
-                                  "csrf": secrets.token_urlsafe(24), "expires": time.monotonic() + 1800}
+                                  "csrf": secrets.token_urlsafe(24), "expires": time.monotonic() + 1800,
+                                  "client": "manager" if manager_only else ""}
                         cookie = secrets.token_urlsafe(32)
                         if role == "employee":
                             with store.connection:
@@ -541,16 +562,20 @@ class MobileHandler(BaseHTTPRequestHandler):
                         message, selected = self._write(store, record, parsed.path, fields)
                         day = selected or day
                 if not record:
-                    content = _login(mode)
+                    content = _login(mode, manager_only)
                 else:
                     args = (store, record["identity"], mode, record["csrf"], record["credential"])
                     content = (_employee(*args) if record["role"] == "employee"
-                               else _manager(store, mode, record["csrf"], day))
-                    content += _form("logout", mode, "<button>Oturumu kapat</button>", csrf=record["csrf"])
+                               else _manager(store, mode, record["csrf"], day,
+                                             "manager" if manager_only or record.get("client") == "manager" else ""))
+                    manager_only = manager_only or record.get("client") == "manager"
+                    content += _form("logout", mode, "<button>Oturumu kapat</button>", csrf=record["csrf"],
+                                     client="manager" if manager_only else "")
                 nonce = secrets.token_urlsafe(18) if record else ""
-                self._send(200, _page(content, mode, message, nonce), cookie, nonce)
+                self._send(200, _page(content, mode, message, nonce, manager_only), cookie, nonce)
         except (ValueError, UnicodeError) as exc:
-            self._send(400, _page(_panel("İşlem yapılmadı", '<p><a href="/">Güncel ekrana dön</a></p>'), mode, str(exc)))
+            self._send(400, _page(_panel("İşlem yapılmadı", '<p><a href="/">Güncel ekrana dön</a></p>'), mode,
+                                  str(exc), manager_only=manager_only))
         except sqlite3.IntegrityError:
             self._send(409, _page(_panel("Kayıt değişmedi", '<p><a href="/">Güncel ekrana dön</a></p>'), mode,
                                   "Vardiya korumalı veya kayıt eş zamanlı değişti."))

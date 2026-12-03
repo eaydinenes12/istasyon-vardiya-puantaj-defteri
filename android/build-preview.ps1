@@ -15,7 +15,7 @@ $dex = (New-Item -ItemType Directory -Force (Join-Path $out 'dex')).FullName
 $resources = Join-Path $out 'resources.zip'
 $unsigned = Join-Path $out 'unsigned.apk'
 $aligned = Join-Path $out 'aligned.apk'
-$apk = Join-Path $out 'VardiyaMobil-Onizleme.apk'
+$apk = Join-Path $out 'VardiyaYonetici-Onizleme.apk'
 $keystore = Join-Path $out 'preview-signing.p12'
 function Assert-Native { if ($LASTEXITCODE -ne 0) { throw "Android build command failed: $LASTEXITCODE" } }
 & "$tools\aapt2.exe" compile --dir (Join-Path $PSScriptRoot 'res') -o $resources
@@ -34,7 +34,7 @@ try { & "$tools\aapt.exe" add $unsigned classes.dex; Assert-Native } finally { P
 Assert-Native
 if (!(Test-Path -LiteralPath $keystore)) {
     & "$env:JAVA_HOME\bin\keytool.exe" -genkeypair -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 3650 `
-        -keystore $keystore -alias local-preview -storepass android -keypass android -dname 'CN=Vardiya Mobil Preview'
+        -keystore $keystore -alias local-preview -storepass android -keypass android -dname 'CN=Vardiya Yönetici Preview'
     Assert-Native
 }
 & "$tools\apksigner.bat" sign --ks $keystore --ks-key-alias local-preview --ks-pass pass:android --out $apk $aligned

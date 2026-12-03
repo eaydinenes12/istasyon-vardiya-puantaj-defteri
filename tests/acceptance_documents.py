@@ -887,7 +887,7 @@ def run(folder):
           fetch('/api/handover', {{
             method:'POST', headers:{{'Content-Type':'application/json'}},
             body:JSON.stringify({{date:{json.dumps(day)}, section:'MARKET', shift:'Sabah',
-              text:'Acceptance carry-forward task'}})
+              text:'Acceptance carry-forward task', assignee_id:{person}, due_date:{json.dumps(next_day)}}})
           }}).then(async response => {{
             window.__handoverCreated = {{status:response.status, body:await response.json()}};
           }});
@@ -896,6 +896,9 @@ def run(folder):
         handover_created = until("handover task created", lambda: page.js("window.__handoverCreated"))
         if handover_created["status"] != 200:
             raise AssertionError(f"Could not create synthetic handover task: {handover_created}")
+        if (handover_created["body"]["note"].get("assignee_id") != person
+                or handover_created["body"]["note"].get("due_date") != next_day):
+            raise AssertionError(f"Handover task assignment was not retained: {handover_created}")
         handover_id = handover_created["body"]["note"]["id"]
         handover_row = f'#duty-board-dialog .duty-note:has([data-note-delete="{handover_id}"])'
 
@@ -917,7 +920,9 @@ def run(folder):
         page.js(f"openDutyBoard({json.dumps(next_day)}); true")
         until("open task carried to next team", lambda: page.js(f"""(() => {{
           const row = document.querySelector({json.dumps(handover_row)});
-          return row?.querySelector('strong')?.textContent === 'Açık';
+          return row?.querySelector('strong')?.textContent === 'Açık'
+            && row.innerText.includes('Sorumlu: {NAME}')
+            && row.innerText.includes('Son tarih: {next_day}');
         }})()"""))
         if page.js("!!document.querySelector('#duty-board-dialog [data-note-done]')"):
             raise AssertionError("Handover state is represented by a completion checkbox instead of distinct actions")

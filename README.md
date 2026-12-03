@@ -10,6 +10,14 @@ Windows üzerinde haftalık vardiyaları planlamak, aylık puantajı kontrol etm
 
 `data` klasörü kayıtlarını içerir; silme, paylaşma veya Git’e ekleme. Var olan kurulumu güncellemeden önce uygulamayı kapat ve kayıtlarını yedekle. Boş dağıtım klasörünü mevcut `data` üzerine kopyalama. Örnek formları kullanmadan önce kendi işyerine uygunluğunu kontrol et.
 
+## Android yönetici uygulaması
+
+Android istemcisi yalnızca güvenli HTTPS üzerinden Vardiya sunucusuna bağlanır ve yönetici girişini açar; personel kendi telefon tarayıcısını kullanabilir, APK gerekmez. Uygulama sunucu veya VPN kurmaz. İstasyon dışından bağlantı için istasyon bilgisayarı açık ve internete bağlı olmalı, bilgisayar ile telefon aynı özel VPN’e bağlanmalı ve HTTPS sertifikası telefonda güvenilir olmalıdır. Bu önkoşullar sağlanmadan mobil internet erişimi hazır kabul edilmemelidir.
+
+Komutları bu depo kökünde çalıştırın. Yönetici APK'sı için JDK 17+ ve Android SDK Platform 35/Build Tools 35.0.0 gerekir; `-PreviousApk` ile daha önce kurulu APK'yı verin (bu çalışma alanında `..\MOBIL\VardiyaMobil.apk`). Örneğin: `powershell -File android\build-apk.ps1 -Sdk <SDK> -Java <JDK> -PreviousApk ..\MOBIL\VardiyaMobil.apk`. Başarılı derleme çıktısı `build\android-release\VardiyaYonetici.apk` olur. Betik paket kimliğini, artan sürüm kodunu ve önceki APK ile aynı imza sertifikasını doğrular. Derleme, `build\android-signing\vardiya-release.p12` özgün anahtarını ve aynı Windows hesabında korunan `password.dpapi.txt` parolasını gerektirir; anahtar yoksa yeni anahtar üretmek yerine durur. Parola dosyasını gizli girdiden oluşturmak için `New-Item -ItemType Directory -Force build\android-signing | Out-Null; Read-Host -AsSecureString | ConvertFrom-SecureString | Set-Content build\android-signing\password.dpapi.txt -Encoding ASCII` kullanın. Özgün anahtar farklı bir takma ad kullandıysa `-KeyAlias <alias>` verin. Yerel imza dosyalarını paylaşmayın veya depoya eklemeyin. `build-preview.ps1` yalnızca önizleme APK'sı üretir, dağıtım anahtarı yerine geçmez.
+
+Yönetici görev panosundaki devir görevlerine etkin personel sorumlusu ve son tarih atanabilir; eski, atamasız notlar da görüntülenmeye devam eder.
+
 ## Geliştirme ve katkı
 
 Depoyu **Fork** ile hesabına kopyala, klonla ve proje kökünü editöründe aç. Windows x64 için doğrulanmış bağımlılık sürümleri `constraints-3.8.0-windows.txt` dosyasındadır. Windows PowerShell ile, Python 3.15 ve WebView2 Runtime kurulu bir ortamda:

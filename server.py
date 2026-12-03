@@ -1384,6 +1384,13 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 for name, items in sorted(sections.items(), key=lambda pair: (order.get(pair[0], 99), pair[0]))
             ],
             "off": sorted(off, key=lambda item: item["name"]),
+            "assignees": sorted(
+                [
+                    {"id": int(person["id"]), "name": person["name"]}
+                    for person in people.values() if person.get("active", True)
+                ],
+                key=lambda item: item["name"],
+            ),
             "notes": [
                 note for note in store.handover_notes(end=day_text)
                 if note["status"] != "completed" or note["date"] == day_text

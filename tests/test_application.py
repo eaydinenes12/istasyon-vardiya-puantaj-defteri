@@ -3066,6 +3066,38 @@ class ApplicationTests(unittest.TestCase):
             actions = [item["action"] for item in store.change_history(action="employee_asset.")]
             self.assertEqual(actions, ["employee_asset.return", "employee_asset.issue"])
 
+    def test_handover_task_owner_and_due_date_are_validated_and_returned(self):
+        from storage import Store
+
+        person = self.add_person("Devir Sorumlusu")
+        inactive = self.add_person("Devre Dışı Sorumlu")
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            store.set_person_active(inactive["id"], False)
+        status, created = self.json_request("/api/handover", "POST", {
+            "date": "2026-10-05", "section": "MARKET", "shift": "Akşam",
+            "text": "Soğutucu kontrolünü tamamla", "assignee_id": person["id"],
+            "due_date": "2026-10-06",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(created["note"]["assignee_id"], person["id"])
+        self.assertEqual(created["note"]["due_date"], "2026-10-06")
+
+        _, board = self.json_request("/api/duty-board?date=2026-10-05")
+        self.assertIn({"id": person["id"], "name": person["name"]}, board["assignees"])
+        task = next(item for item in board["notes"] if item["id"] == created["note"]["id"])
+        self.assertEqual((task["assignee_id"], task["due_date"]), (person["id"], "2026-10-06"))
+
+        for invalid in (
+            {"assignee_id": 999999},
+            {"assignee_id": inactive["id"]},
+            {"assignee_id": True},
+            {"due_date": "2026-10-04"},
+            {"due_date": "05.10.2026"},
+            {"unexpected": "field"},
+        ):
+            payload = {"date": "2026-10-05", "text": "Geçersiz devir görevi"} | invalid
+            self.assertEqual(self.json_request("/api/handover", "POST", payload)[0], 400, invalid)
+
     def test_handover_read_acknowledgment_persists_without_claiming_and_carries_forward(self):
         _, created = self.json_request("/api/handover", "POST", {
             "date": "2026-10-05", "section": "MARKET", "shift": "Sabah",
@@ -5084,6 +5116,10 @@ class ApplicationTests(unittest.TestCase):
         items = self.json_request("/api/reports/check?month=2026-05")[1]["items"]
         found = {(item["type"], item["employee_id"], item["date"]) for item in items}
         self.assertIn(("legal_rest", first["id"], "2026-05-19"), found)
+        legal_rest = next(item for item in items
+                          if item["type"] == "legal_rest" and item["employee_id"] == first["id"])
+        self.assertIn("19.05 06:00 çıkış → 19.05 14:00 giriş: 8 saat dinlenme; yasal en az 11 saat",
+                      legal_rest["message"])
         self.assertIn(("night_rotation", first["id"], "2026-05-18"), found)
         self.assertNotIn(("night_rotation", first["id"], "2026-05-11"), found)
         self.assertIn(("special_night", first["id"], "2026-05-04"), found)

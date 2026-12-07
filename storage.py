@@ -1,5 +1,7 @@
 from __future__ import annotations
 import base64
+import errno
+import hashlib
 import json
 import math
 import os
@@ -9,6 +11,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
@@ -20,7 +23,13 @@ import planning
 import forms
 import scheduling
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 10
+
+
+class PersonDeletionChanged(ValueError):
+    pass
+
+
 _TECHNICAL_ERROR_STEPS = (
     "request_received",
     "route_resolved",
@@ -30,6 +39,14 @@ _TECHNICAL_ERROR_STEPS = (
     "error_code_assigned",
     "diagnostic_record_prepared",
 )
+
+
+def ensure_disk_space(directory: str | Path, required_bytes: int, purpose: str) -> None:
+    if (not isinstance(required_bytes, int) or isinstance(required_bytes, bool)
+            or required_bytes < 0 or not isinstance(purpose, str) or not purpose):
+        raise ValueError("Disk alanı ön kontrolü geçersiz.")
+    if shutil.disk_usage(directory).free < required_bytes:
+        raise OSError(errno.ENOSPC, f"{purpose} için yeterli disk alanı yok.")
 
 
 class Store:
@@ -44,9 +61,14 @@ class Store:
     _initialized_paths: set[str] = set()
     _initialize_lock = threading.Lock()
     _schedule_protection_lock = threading.RLock()
+    _schedule_sections_lock = threading.RLock()
+    _custom_holidays_lock = threading.RLock()
+    _automatic_backup_cache_lock = threading.Lock()
+    _automatic_backup_verified: dict[str, tuple[int, int, int, int, int]] = {}
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self.history_batch_id: str | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path, timeout=15)
         self.connection.row_factory = sqlite3.Row
@@ -64,10 +86,27 @@ class Store:
                         self.connection.close()
                         raise
                     Store._initialized_paths.add(key)
+        try:
+            import open_shifts
+            import task_points
+            self.connection.execute("BEGIN")
+            try:
+                open_shifts.validate_connection(self.connection)
+                task_points.validate_connection(self.connection)
+            finally:
+                self.connection.rollback()
+        except Exception:
+            self.connection.close()
+            raise
 
     def _schema_present(self) -> bool:
-        return self.connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='form_templates'"
+        return int(self.connection.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION and all(
+            self.connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+            is not None for name in ("form_templates", "pdks_event_reviews", "app_settings", "employees")
+        ) and self.connection.execute(
+            "SELECT 1 FROM app_settings WHERE name='open_shift_offers'"
+        ).fetchone() is not None and self.connection.execute(
+            "SELECT 1 FROM app_settings WHERE name='task_point_assignments'"
         ).fetchone() is not None
 
     def close(self) -> None:
@@ -94,10 +133,13 @@ class Store:
     def _template_backup_path(path: Path) -> Path:
         return path.with_name(path.name + ".templates")
 
-    def _copy_templates(self, source: Path, destination: Path) -> int:
-        if destination.exists():
-            shutil.rmtree(destination)
-        destination.mkdir(parents=True, exist_ok=True)
+    def _copy_templates(self, source: Path, destination: Path, *, replace_existing: bool = True) -> int:
+        if replace_existing:
+            if destination.exists():
+                shutil.rmtree(destination)
+            destination.mkdir(parents=True, exist_ok=True)
+        else:
+            destination.mkdir(parents=True, exist_ok=False)
         count = 0
         if source.is_dir():
             for item in source.iterdir():
@@ -105,6 +147,36 @@ class Store:
                     shutil.copy2(item, destination / item.name)
                     count += 1
         return count
+
+    def _verify_template_copy(self, source: Path, destination: Path) -> None:
+        def templates(directory: Path) -> dict[str, Path]:
+            if not directory.is_dir():
+                return {}
+            return {item.name: item for item in directory.iterdir()
+                    if item.is_file() and item.suffix.lower() == ".xlsx"}
+
+        if not destination.is_dir():
+            raise ValueError("Yedek şablon klasörü doğrulanamadı; yedek tamamlanmadı.")
+        source_files = templates(source)
+        destination_files = templates(destination)
+        if source_files.keys() != destination_files.keys():
+            raise ValueError("Yedek şablon listesi doğrulanamadı; yedek tamamlanmadı.")
+        def identity(stat):
+            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        for name, original in source_files.items():
+            before = original.stat()
+            with original.open("rb") as stream:
+                original_hash = hashlib.file_digest(stream, "sha256").digest()
+            after = original.stat()
+            copied_before = destination_files[name].stat()
+            with destination_files[name].open("rb") as stream:
+                saved_hash = hashlib.file_digest(stream, "sha256").digest()
+            copied_after = destination_files[name].stat()
+            if (identity(before) != identity(after) or identity(copied_before) != identity(copied_after)
+                    or original_hash != saved_hash):
+                raise ValueError("Yedek şablonu doğrulanamadı; yedek tamamlanmadı.")
+        if templates(source).keys() != source_files.keys():
+            raise ValueError("Şablon listesi yedek doğrulaması sırasında değişti; yedek tamamlanmadı.")
 
     def _backup_metadata(self, path: Path) -> dict[str, Any]:
         stat = path.stat()
@@ -128,10 +200,93 @@ class Store:
                 items.append(self._backup_metadata(path))
         return sorted(items, key=lambda item: item["created_at"], reverse=True)
 
+    def _backup_space_required(self) -> int:
+        page_count = self.connection.execute("PRAGMA page_count").fetchone()[0]
+        page_size = self.connection.execute("PRAGMA page_size").fetchone()[0]
+        database_bytes = int(page_count) * int(page_size)
+        template_bytes = sum(
+            item.stat().st_size
+            for item in self.template_directory.iterdir()
+            if item.is_file() and item.suffix.lower() == ".xlsx"
+        ) if self.template_directory.is_dir() else 0
+        return database_bytes + template_bytes + 1024 * 1024
+
+    def _ensure_backup_space(self, directory: str | Path | None = None) -> None:
+        ensure_disk_space(
+            self.backup_directory if directory is None else directory,
+            self._backup_space_required(),
+            "Yedek",
+        )
+
+    @contextmanager
+    def _automatic_backup_lock(self):
+        identity = str(self.backup_directory.resolve())
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            name = "Local\\VardiyaPuantajBackup-" + hashlib.sha256(
+                identity.casefold().encode("utf-8")
+            ).hexdigest()
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = kernel.CreateMutexW
+            create.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+            create.restype = wintypes.HANDLE
+            wait = kernel.WaitForSingleObject
+            wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+            wait.restype = wintypes.DWORD
+            release = kernel.ReleaseMutex
+            release.argtypes = (wintypes.HANDLE,)
+            release.restype = wintypes.BOOL
+            close = kernel.CloseHandle
+            close.argtypes = (wintypes.HANDLE,)
+            close.restype = wintypes.BOOL
+            handle = create(None, False, name)
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            acquired = False
+            try:
+                result = wait(handle, 60000)
+                if result == 258:
+                    raise TimeoutError("Otomatik yedek başka bir işlemde devam ediyor; tekrar deneyin.")
+                if result not in (0, 0x80):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                acquired = True
+                yield
+            finally:
+                try:
+                    if acquired and not release(handle):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                finally:
+                    if not close(handle):
+                        raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            import fcntl
+            self.backup_directory.mkdir(parents=True, exist_ok=True)
+            with (self.backup_directory / ".automatic-backup.lock").open("a+b") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _require_backup_outside_transaction(self) -> None:
+        if self.connection.in_transaction:
+            raise ValueError("Açık işlem sırasında yedek alınamaz; önce işlemi tamamlayın.")
+
     def create_backup(self, reason: str = "manual") -> dict[str, Any]:
+        self._require_backup_outside_transaction()
+        if reason == "automatic":
+            with self._automatic_backup_lock():
+                return self._create_backup(reason)
+        return self._create_backup(reason)
+
+    def _create_backup(self, reason: str) -> dict[str, Any]:
         if reason == "automatic":
             backup_id = f"automatic-{date.today().isoformat()}.sqlite3"
             destination = self._backup_path(backup_id)
+            if destination.with_name(destination.name + ".incomplete").exists():
+                raise ValueError(f"Günlük yedek tamamlanmamış ({backup_id}); yedeği ve şablonlarını kontrol edin.")
             if destination.exists():
                 return self._backup_metadata(destination)
         elif reason in ("manual", "before-restore", "before-update", "before-repair", "before-settings-import"):
@@ -142,6 +297,7 @@ class Store:
             raise ValueError("Yedek türü geçersiz.")
 
         self.backup_directory.mkdir(parents=True, exist_ok=True)
+        self._ensure_backup_space()
         descriptor, temporary_name = tempfile.mkstemp(
             dir=self.backup_directory, prefix=".backup-", suffix=".tmp"
         )
@@ -156,28 +312,43 @@ class Store:
                     raise RuntimeError(f"Oluşturulan yedek doğrulanamadı: {result}")
             finally:
                 target.close()
+            incomplete = destination.with_name(destination.name + ".incomplete")
+            with incomplete.open("x", encoding="utf-8"):
+                pass
             os.replace(temporary, destination)
+            self._copy_templates(self.template_directory, self._template_backup_path(destination), replace_existing=False)
+            self._verify_template_copy(self.template_directory, self._template_backup_path(destination))
+            incomplete.unlink()
         finally:
             if temporary.exists():
                 temporary.unlink()
-        self._copy_templates(self.template_directory, self._template_backup_path(destination))
-        self._mirror_backup(destination)
-        return self._backup_metadata(destination)
+        mirror_status = self._mirror_backup(destination)
+        metadata = self._backup_metadata(destination)
+        metadata["mirror_status"] = mirror_status
+        return metadata
 
-    def _mirror_backup(self, path: Path) -> None:
+    def _mirror_backup(self, path: Path) -> str:
         folder = self.backup_mirror_folder()
         if not folder:
-            return
+            return "disabled"
         try:
             target = Path(folder)
             target.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target / path.name)
             templates = self._template_backup_path(path)
+            template_bytes = sum(item.stat().st_size for item in templates.iterdir() if item.is_file()) \
+                if templates.is_dir() else 0
+            ensure_disk_space(
+                target,
+                path.stat().st_size + template_bytes + 1024 * 1024,
+                "Yedek kopyası",
+            )
+            shutil.copy2(path, target / path.name)
             if templates.is_dir():
                 self._copy_templates(templates, target / templates.name)
-        except OSError:
+            return "copied"
+        except OSError as exc:
             # A missing OneDrive folder must never block the local backup.
-            pass
+            return "insufficient_space" if exc.errno == errno.ENOSPC else "unavailable"
 
     def _setting(self, name: str, default: Any) -> Any:
         row = self.connection.execute(
@@ -205,8 +376,14 @@ class Store:
     def save_manager_chart_note(
         self, month: str, report_version: str, chart_key: str, text: str,
     ) -> dict[str, str]:
-        updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with self.connection:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            previous = self.connection.execute(
+                "SELECT text FROM manager_chart_notes WHERE month=? AND report_version=? AND chart_key=?",
+                (month, report_version, chart_key),
+            ).fetchone()
             self.connection.execute(
                 "INSERT INTO manager_chart_notes(month, report_version, chart_key, text, updated_at) "
                 "VALUES (?, ?, ?, ?, ?) "
@@ -214,6 +391,13 @@ class Store:
                 "DO UPDATE SET text=excluded.text, updated_at=excluded.updated_at",
                 (month, report_version, chart_key, text, updated_at),
             )
+            previous_text = previous["text"] if previous else None
+            if previous_text != text:
+                self.record_change(
+                    "analytics.chart_note", "Yönetici grafik açıklaması değiştirildi",
+                    {"month": month, "report_version": report_version, "chart_key": chart_key,
+                     "before": previous_text, "after": text},
+                )
         return {"text": text, "updated_at": updated_at}
 
     def backup_mirror_folder(self) -> str:
@@ -233,19 +417,33 @@ class Store:
             except OSError as exc:
                 raise ValueError(f"Klasör oluşturulamadı: {exc}") from exc
         with self.connection:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                previous = self._setting("backup_mirror", {})
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("Önceki yedek klasörü ayarı okunamıyor; ayar değiştirilmedi.") from exc
+            if not isinstance(previous, dict) or not isinstance(previous.get("folder", ""), str):
+                raise ValueError("Önceki yedek klasörü ayarı okunamıyor; ayar değiştirilmedi.")
+            previous_folder = previous.get("folder", "")
             self._write_setting("backup_mirror", {"folder": folder})
             self.record_change(
                 "settings.backup_mirror",
                 f"Bulut yedek klasörü: {folder}" if folder else "Bulut yedek klasörü kapatıldı",
+                {"before": previous_folder, "after": folder},
             )
         copied = 0
+        failed = 0
         if folder:
             for item in self.backups():
                 source = self.backup_directory / item["id"]
                 if not (Path(folder) / item["id"]).exists():
-                    self._mirror_backup(source)
-                    copied += 1
-        return {"folder": folder, "copied": copied}
+                    status = self._mirror_backup(source)
+                    if status == "copied":
+                        copied += 1
+                    else:
+                        failed += 1
+        return {"folder": folder, "copied": copied, "failed": failed}
 
     def default_mirror_folder(self) -> str:
         root = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer") or ""
@@ -274,53 +472,83 @@ class Store:
         return bool(self._user_records())
 
     def authenticate(self, username: Any, password: Any) -> dict[str, str] | None:
+        user, _ = self.authenticate_with_guard(username, password)
+        return user
+
+    def authenticate_with_guard(self, username: Any, password: Any) -> tuple[dict[str, Any] | None, str | None]:
         if not isinstance(username, str) or not isinstance(password, str):
-            return None
+            return None, None
         wanted = username.strip().casefold()
         for item in self._user_records():
             if item["username"].casefold() == wanted and access.verify_password(password, item):
-                return {"username": item["username"], "role": item.get("role", "viewer"),
-                        "permissions": item.get("permissions", []) if item.get("role") == "operator" else []}
-        return None
+                return ({"username": item["username"], "role": item.get("role", "viewer"),
+                         "permissions": item.get("permissions", []) if item.get("role") == "operator" else []},
+                        access.account_guard(item))
+        return None, None
 
-    def save_user(self, username: Any, password: Any, role: Any) -> list[dict[str, str]]:
+    def save_user(self, username: Any, password: Any, role: Any, authorize=None) -> list[dict[str, str]]:
         name = access.normalize_username(username)
         if role not in access.ROLES:
             raise ValueError("Rol yönetici veya yalnız görüntüleme olmalıdır.")
-        records = self._user_records()
-        existing = next((item for item in records if item["username"].casefold() == name.casefold()), None)
-        if not records and role != "admin":
-            raise ValueError("İlk kullanıcı yönetici olmalıdır.")
-        if existing is None or password:
-            secret = access.hash_password(access.validate_password(password))
-        else:
-            secret = {key: existing[key] for key in ("salt", "hash", "iterations")}
-        if existing is not None and existing.get("role") == "admin" and role != "admin" \
-                and sum(item.get("role") == "admin" for item in records) == 1:
-            raise ValueError("Son yönetici hesabının rolü değiştirilemez.")
-        record = {"username": existing["username"] if existing else name, "role": role} | secret
-        if role == "operator":
-            record["permissions"] = (existing or {}).get("permissions", []) if (existing or {}).get("role") == "operator" else []
-        records = [record if item is existing else item for item in records] if existing else records + [record]
+        started = not self.connection.in_transaction
+        if started:
+            self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            records = self._user_records()
+            existing = next((item for item in records if item["username"].casefold() == name.casefold()), None)
+            if not records and role != "admin":
+                raise ValueError("İlk kullanıcı yönetici olmalıdır.")
+            if existing is None or password:
+                secret = access.hash_password(access.validate_password(password))
+            else:
+                secret = {key: existing[key] for key in ("salt", "hash", "iterations")}
+            if existing is not None and existing.get("role") == "admin" and role != "admin" \
+                    and sum(item.get("role") == "admin" for item in records) == 1:
+                raise ValueError("Son yönetici hesabının rolü değiştirilemez.")
+            record = {"username": existing["username"] if existing else name, "role": role} | secret
+            if existing is not None and "personnel_view_scope" in existing:
+                record["personnel_view_scope"] = existing["personnel_view_scope"]
+            if role == "operator":
+                record["permissions"] = (existing or {}).get("permissions", []) if (existing or {}).get("role") == "operator" else []
+            records = [record if item is existing else item for item in records] if existing else records + [record]
+        except Exception:
+            if started:
+                self.connection.rollback()
+            raise
         with self.connection:
             self._write_setting("users", records)
-            self.record_change("settings.users", f"Kullanıcı {'güncellendi' if existing else 'eklendi'}: {record['username']} ({access.ROLES[role]})")
+            self.record_change("settings.users", f"Kullanıcı {'güncellendi' if existing else 'eklendi'}: {record['username']} ({access.ROLES[role]})",
+                               {"previous_role": existing.get("role", "viewer") or "invalid" if existing else None,
+                                "role": role, **({"password_updated": True} if existing and password else {})})
         return self.users()
 
-    def delete_user(self, username: Any) -> list[dict[str, str]]:
-        records = self._user_records()
-        target = next((item for item in records if isinstance(username, str) and item["username"].casefold() == username.strip().casefold()), None)
-        if target is None:
-            raise ValueError("Kullanıcı bulunamadı.")
-        remaining = [item for item in records if item is not target]
-        if remaining and not any(item.get("role") == "admin" for item in remaining):
-            raise ValueError("Son yönetici hesabı silinemez; önce başka bir yönetici ekleyin.")
+    def delete_user(self, username: Any, authorize=None) -> list[dict[str, str]]:
+        started = not self.connection.in_transaction
+        if started:
+            self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            records = self._user_records()
+            target = next((item for item in records if isinstance(username, str) and item["username"].casefold() == username.strip().casefold()), None)
+            if target is None:
+                raise ValueError("Kullanıcı bulunamadı.")
+            remaining = [item for item in records if item is not target]
+            if remaining and not any(item.get("role") == "admin" for item in remaining):
+                raise ValueError("Son yönetici hesabı silinemez; önce başka bir yönetici ekleyin.")
+        except Exception:
+            if started:
+                self.connection.rollback()
+            raise
         with self.connection:
             self._write_setting("users", remaining)
-            self.record_change("settings.users", f"Kullanıcı silindi: {target['username']}" + ("" if remaining else " (parola koruması kapandı)"))
+            self.record_change("settings.users", f"Kullanıcı silindi: {target['username']}" + ("" if remaining else " (parola koruması kapandı)"),
+                               {"previous_role": target.get("role", "viewer") or "invalid", "role": None})
         return self.users()
 
-    _PROFILE_FIELDS = ("title", "phone", "hire_date", "birth_date", "notes", "payroll_code", "exit_date", "monthly_wage", "home_section", "rotation", "special_status", "preferences", "skills", "experienced_skills", "training_skills", "duty_required_fields", "fixed_pattern_exceptions", "fixed_pattern_changes", "color_tag", "photo", "documents")
+    _PROFILE_FIELDS = ("title", "phone", "hire_date", "birth_date", "notes", "payroll_code", "exit_date", "monthly_wage", "home_section", "rotation", "special_status", "preferences", "skills", "experienced_skills", "training_skills", "duty_required_fields", "fixed_pattern_exceptions", "fixed_pattern_changes", "title_history", "weekly_hours_history", "color_tag", "photo", "documents")
     _PHOTO_LIMIT = 150_000
 
     @classmethod
@@ -429,20 +657,187 @@ class Store:
 
     _HANDOVER_LIMIT = 2000
 
+    def handover_checklist_templates(self) -> list[dict[str, Any]]:
+        templates = self._setting("handover_checklist_templates", [])
+        if not isinstance(templates, list) or len(templates) > 50:
+            raise ValueError("Görev şablonları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+        ids = set()
+        for item in templates:
+            if (not isinstance(item, dict) or set(item) != {"id", "name", "steps"}
+                    or not isinstance(item["id"], str) or not item["id"] or item["id"] in ids
+                    or not isinstance(item["name"], str) or not item["name"].strip() or len(item["name"]) > 80
+                    or not isinstance(item["steps"], list) or not 1 <= len(item["steps"]) <= 20
+                    or any(not isinstance(step, str) or not step.strip() or len(step) > 100 for step in item["steps"])):
+                raise ValueError("Görev şablonları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+            ids.add(item["id"])
+        return templates
+
+    def add_handover_checklist_template(self, name: Any, steps: Any, authorize=None) -> dict[str, Any]:
+        if (not isinstance(name, str) or not name.strip() or len(name.strip()) > 80
+                or not isinstance(steps, list) or not 1 <= len(steps) <= 20
+                or any(not isinstance(step, str) or not step.strip() or len(step.strip()) > 100 for step in steps)):
+            raise ValueError("Şablon adı ve 1–20 geçerli kontrol adımı gereklidir.")
+        template = {"id": secrets.token_hex(8), "name": name.strip(), "steps": [step.strip() for step in steps]}
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            templates = self.handover_checklist_templates()
+            if len(templates) >= 50:
+                raise ValueError("Görev şablonu sınırına ulaşıldı.")
+            if any(item["id"] == template["id"] for item in templates):
+                raise ValueError("Yeni görev şablonu kimliği mevcut bir kayıtla çakıştı; tekrar deneyin.")
+            if any(item["name"].casefold() == template["name"].casefold() for item in templates):
+                raise ValueError("Bu adla bir görev şablonu zaten var.")
+            templates.append(template)
+            self._write_setting("handover_checklist_templates", templates)
+            self.record_change("handover.template.add", "Görev kontrol şablonu eklendi",
+                               {"id": template["id"], "name": template["name"], "step_count": len(template["steps"])})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return template
+
+    def delete_handover_checklist_template(self, template_id: Any, authorize=None) -> None:
+        if not isinstance(template_id, str) or not template_id:
+            raise ValueError("Görev şablonu seçimi geçersiz.")
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            templates = self.handover_checklist_templates()
+            removed = next((item for item in templates if item["id"] == template_id), None)
+            remaining = [item for item in templates if item["id"] != template_id]
+            if removed is None:
+                raise ValueError("Görev şablonu bulunamadı; panoyu yenileyin.")
+            self._write_setting("handover_checklist_templates", remaining)
+            self.record_change("handover.template.delete", "Görev kontrol şablonu silindi",
+                               {"id": template_id, "name": removed["name"], "step_count": len(removed["steps"])})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    def recurring_handover_templates(self) -> list[dict[str, Any]]:
+        templates = self._setting("handover_recurring_templates", [])
+        if not isinstance(templates, list) or len(templates) > 50:
+            raise ValueError("Tekrarlanan görev şablonları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+        ids, names = set(), set()
+        for item in templates:
+            if (not isinstance(item, dict)
+                    or set(item) != {"id", "name", "section", "shift", "text", "repeat", "checklist"}
+                    or not isinstance(item["id"], str) or not re.fullmatch(r"[a-f0-9]{16}", item["id"])
+                    or item["id"] in ids
+                    or not isinstance(item["name"], str) or not 1 <= len(item["name"].strip()) <= 80
+                    or item["name"] != item["name"].strip()
+                    or item["name"].casefold() in names
+                    or item["repeat"] not in ("daily", "weekly")
+                    or not isinstance(item["checklist"], list)
+                    or len(item["checklist"]) > 20):
+                raise ValueError("Tekrarlanan görev şablonları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+            clean = self._clean_handover({
+                "date": "2000-01-01", "kind": "task", "section": item["section"],
+                "shift": item["shift"], "text": item["text"], "assignee_id": 1,
+                "due_date": "2000-01-01", "checklist": item["checklist"] or None,
+            })
+            if (clean["section"] != item["section"] or clean["shift"] != item["shift"]
+                    or clean["text"] != item["text"]
+                    or [step["text"] for step in clean.get("checklist", [])] != item["checklist"]):
+                raise ValueError("Tekrarlanan görev şablonları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+            ids.add(item["id"])
+            names.add(item["name"].casefold())
+        return templates
+
+    def save_recurring_handover_template(self, payload: Any, authorize=None) -> dict[str, Any]:
+        if (not isinstance(payload, dict)
+                or set(payload) != {"name", "section", "shift", "text", "repeat", "checklist"}):
+            raise ValueError("Tekrarlanan görev şablonu isteği geçersiz.")
+        name = payload["name"]
+        checklist = payload["checklist"]
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+            raise ValueError("Şablon adı 1–80 karakter olmalıdır.")
+        if payload["repeat"] not in ("daily", "weekly"):
+            raise ValueError("Tekrar türü geçersiz.")
+        if not isinstance(checklist, list) or len(checklist) > 20:
+            raise ValueError("Kontrol listesi en fazla 20 adımdan oluşabilir.")
+        clean = self._clean_handover({
+            "date": "2000-01-01", "kind": "task", "section": payload["section"],
+            "shift": payload["shift"], "text": payload["text"], "assignee_id": 1,
+            "due_date": "2000-01-01", "checklist": checklist or None,
+        })
+        template = {
+            "id": secrets.token_hex(8), "name": name.strip(), "section": clean["section"],
+            "shift": clean["shift"], "text": clean["text"], "repeat": payload["repeat"],
+            "checklist": [step["text"] for step in clean.get("checklist", [])],
+        }
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            templates = self.recurring_handover_templates()
+            if len(templates) >= 50:
+                raise ValueError("Tekrarlanan görev şablonu sınırına ulaşıldı.")
+            if any(item["id"] == template["id"] for item in templates):
+                raise ValueError("Yeni görev şablonu kimliği mevcut bir kayıtla çakıştı; tekrar deneyin.")
+            if any(item["name"].casefold() == template["name"].casefold() for item in templates):
+                raise ValueError("Bu adla bir tekrarlanan görev şablonu zaten var.")
+            templates.append(template)
+            self._write_setting("handover_recurring_templates", templates)
+            self.record_change("handover.recurring_template.add", "Tekrarlanan görev şablonu eklendi",
+                               {key: template[key] for key in ("id", "name", "repeat", "section", "shift")})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return template
+
+    def delete_recurring_handover_template(self, template_id: Any, authorize=None) -> None:
+        if not isinstance(template_id, str) or not re.fullmatch(r"[a-f0-9]{16}", template_id):
+            raise ValueError("Tekrarlanan görev şablonu seçimi geçersiz.")
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            templates = self.recurring_handover_templates()
+            removed = next((item for item in templates if item["id"] == template_id), None)
+            remaining = [item for item in templates if item["id"] != template_id]
+            if removed is None:
+                raise ValueError("Tekrarlanan görev şablonu bulunamadı; panoyu yenileyin.")
+            self._write_setting("handover_recurring_templates", remaining)
+            self.record_change("handover.recurring_template.delete", "Tekrarlanan görev şablonu silindi",
+                               {key: removed[key] for key in ("id", "name", "repeat", "section", "shift")})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+
     def handover_notes(self, start: str = "", end: str = "") -> list[dict[str, Any]]:
         value = self._setting("handover_notes", [])
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise ValueError("Devir notları okunamıyor; mevcut kayıtlar değiştirilmedi.")
         notes = []
-        if isinstance(value, list):
-            for item in value:
-                if not isinstance(item, dict):
-                    continue
-                note = dict(item)
-                note.setdefault("status", "completed" if note.get("done") else "open")
-                note.setdefault("claimed_by", "")
-                note.setdefault("assignee_id", None)
-                note.setdefault("due_date", "")
-                note["done"] = note["status"] == "completed"
-                notes.append(note)
+        for item in value:
+            note = dict(item)
+            self._handover_checklist(note)
+            note.setdefault("status", "completed" if note.get("done") else "open")
+            note.setdefault("claimed_by", "")
+            note.setdefault("assignee_id", None)
+            note.setdefault("due_date", "")
+            note["done"] = note["status"] == "completed"
+            notes.append(note)
         return sorted(
             (
                 item for item in notes
@@ -460,13 +855,18 @@ class Store:
     def _clean_handover(payload: Any) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("Devir notu geçersiz.")
-        if set(payload) - {"date", "section", "shift", "text", "assignee_id", "due_date"}:
+        if set(payload) - {"date", "section", "shift", "text", "assignee_id", "due_date", "kind", "shift_link", "checklist", "template_id"}:
             raise ValueError("Devir notu isteği geçersiz.")
+        kind = payload.get("kind", "note")
+        if kind not in ("note", "task"):
+            raise ValueError("Devir kaydı türü geçersiz.")
         day = payload.get("date", "")
         try:
             task_date = date.fromisoformat(day)
         except (TypeError, ValueError) as exc:
             raise ValueError("Devir notu tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+        if task_date.isoformat() != day:
+            raise ValueError("Devir notu tarihi YYYY-AA-GG biçiminde olmalıdır.")
         clean = {"date": day}
         for field, limit in (("section", 60), ("shift", 40), ("text", 500)):
             value = payload.get(field, "") or ""
@@ -478,7 +878,7 @@ class Store:
         assignee_id = payload.get("assignee_id")
         if assignee_id == "":
             assignee_id = None
-        if assignee_id is not None and (type(assignee_id) is not int or assignee_id < 1):
+        if assignee_id is not None and (type(assignee_id) is not int or not 1 <= assignee_id <= 2**53 - 1):
             raise ValueError("Sorumlu personel seçimi geçersiz.")
         due_date = payload.get("due_date", "") or ""
         if not isinstance(due_date, str) or len(due_date) > 10:
@@ -492,41 +892,386 @@ class Store:
                 raise ValueError("Son tarih görev tarihinden önce olamaz.")
         clean["assignee_id"] = assignee_id
         clean["due_date"] = due_date
+        clean["kind"] = kind
+        template_id = payload.get("template_id")
+        if template_id is not None:
+            if (kind != "task" or not isinstance(template_id, str) or not template_id
+                    or payload.get("checklist") is not None):
+                raise ValueError("Görev şablonu seçimi geçersiz.")
+            clean["template_id"] = template_id
+        checklist = payload.get("checklist")
+        if checklist is not None:
+            if (kind != "task" or not isinstance(checklist, list) or not 1 <= len(checklist) <= 20
+                    or any(not isinstance(item, str) or not item.strip() or len(item.strip()) > 100
+                           for item in checklist)):
+                raise ValueError("Görev kontrol listesi 1–20 adet, en fazla 100 karakterlik adımdan oluşmalıdır.")
+            clean["checklist"] = [{"text": item.strip(), "checked": False} for item in checklist]
+        link = payload.get("shift_link")
+        if link is not None:
+            if (kind != "task" or not isinstance(link, dict)
+                    or set(link) not in ({"row_id", "employee_id", "start", "end"},
+                                         {"row_id", "employee_id", "start", "end", "date"})):
+                raise ValueError("Vardiya bağlantısı geçersiz.")
+            if (not isinstance(link["row_id"], str) or not link["row_id"] or len(link["row_id"]) > 80
+                    or type(link["employee_id"]) is not int or not 1 <= link["employee_id"] <= 2**53 - 1
+                    or not isinstance(link["start"], str) or not isinstance(link["end"], str)):
+                raise ValueError("Vardiya bağlantısı geçersiz.")
+            link_day = link.get("date", day)
+            try:
+                parsed_link_day = date.fromisoformat(link_day)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Vardiya bağlantısı tarihi geçersiz.") from exc
+            if (parsed_link_day.isoformat() != link_day
+                    or task_date - parsed_link_day not in (timedelta(0), timedelta(days=1))):
+                raise ValueError("Vardiya bağlantısı seçili gün veya önceki geceden olmalıdır.")
+            clean["shift_link"] = dict(link, date=link_day)
+        if kind == "task" and (not clean["section"] or not clean["shift"] or
+                               assignee_id is None or not due_date):
+            raise ValueError("Görev için bölüm, vardiya, sorumlu ve son tarih gereklidir.")
         return clean
 
-    def add_handover_note(self, payload: Any) -> dict[str, Any]:
+    def handover_shift_is_current(self, note: dict[str, Any], schedules: dict | None = None) -> bool:
+        link = note.get("shift_link")
+        if not isinstance(link, dict):
+            return False
+        day = link.get("date", note["date"])
+        month = day[:7]
+        if schedules is None:
+            rows = self.schedule_month(month)["entries"]
+        else:
+            if month not in schedules:
+                schedules[month] = self.schedule_month(month)["entries"]
+            rows = schedules[month]
+        for row in rows:
+            if (row.get("row_id") == link.get("row_id")
+                    and row.get("employee_id") == link.get("employee_id")
+                    and (row.get("section") or "Diğer") == note.get("section")):
+                shift = row.get("days", {}).get(day, {})
+                return (shift.get("kind") == "work" and shift.get("start") == link.get("start")
+                        and shift.get("end") == link.get("end")
+                        and (day == note["date"] or
+                             ("00:00" < shift.get("end", "") < shift.get("start", ""))))
+        return False
+
+    def add_handover_note(self, payload: Any, authorize=None) -> dict[str, Any]:
         clean = self._clean_handover(payload)
         assignee_id = clean["assignee_id"]
-        if assignee_id is not None and not any(
-            person["id"] == assignee_id and person.get("active", True) for person in self.people()
-        ):
-            raise ValueError("Sorumlu personel bulunamadı veya etkin değil.")
         note = clean | {
             "id": secrets.token_hex(6), "author": self.actor or self.user_name(),
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "status": "open", "claimed_by": "", "done": False,
         }
-        with self.connection:
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            if "template_id" in clean:
+                template = next((item for item in self.handover_checklist_templates()
+                                 if item["id"] == clean["template_id"]), None)
+                if template is None:
+                    raise ValueError("Görev şablonu değişmiş veya silinmiş; panoyu yenileyin.")
+                note["template_name"] = template["name"]
+                note["checklist"] = [{"text": step, "checked": False} for step in template["steps"]]
+            if assignee_id is not None and not any(
+                person["id"] == assignee_id and person.get("active", True) for person in self.people()
+            ):
+                raise ValueError("Sorumlu personel bulunamadı veya etkin değil.")
+            if clean.get("shift_link") is not None and not self.handover_shift_is_current(clean):
+                raise ValueError("Seçilen vardiya değişmiş veya kaldırılmış; panoyu yenileyip tekrar seçin.")
             notes = self.handover_notes()
+            if len(notes) >= self._HANDOVER_LIMIT:
+                raise ValueError("Devir notu sınırına ulaşıldı; mevcut kayıtlar silinmedi.")
+            if any(item.get("id") == note["id"] for item in notes):
+                raise ValueError("Yeni devir notu kimliği mevcut bir kayıtla çakıştı; tekrar deneyin.")
             notes.append(note)
-            notes = notes[-self._HANDOVER_LIMIT:]
             self._write_setting("handover_notes", notes)
-            self.record_change("handover.add", f"{note['date']} devir notu eklendi", {"date": note["date"]})
+            self.record_change("handover.add", f"{note['date']} devir notu eklendi",
+                               {"date": note["date"], "note_id": note["id"],
+                                "previous_status": None, "status": note["status"]})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
         return note
+
+    def _handover_recurring_requests(self) -> dict[str, Any]:
+        requests = self._setting("handover_recurring_requests", {})
+        if (not isinstance(requests, dict) or len(requests) > 1000
+                or any(not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9-]{16,80}", key)
+                       or not isinstance(value, dict) or set(value) != {"digest", "ids"}
+                       or not isinstance(value["digest"], str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", value["digest"])
+                       or not isinstance(value["ids"], list) or not 2 <= len(value["ids"]) <= 31
+                       or any(not isinstance(note_id, str) or not note_id for note_id in value["ids"])
+                       or len(set(value["ids"])) != len(value["ids"])
+                       for key, value in requests.items())):
+            raise ValueError("Tekrarlanan görev işlem kayıtları okunamıyor; mevcut kayıtlar değiştirilmedi.")
+        return requests
+
+    @staticmethod
+    def _recurring_handover_dates(clean: dict[str, Any], repeat: str, until_value: Any) -> list[tuple[str, str]]:
+        if repeat not in ("daily", "weekly"):
+            raise ValueError("Tekrarlanan görev isteği geçersiz.")
+        try:
+            start = date.fromisoformat(clean["date"])
+            until = date.fromisoformat(until_value)
+            due = date.fromisoformat(clean["due_date"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Tekrar bitiş tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+        if until.isoformat() != until_value or not 0 <= (until - start).days <= 90:
+            raise ValueError("Tekrar bitişi başlangıçtan itibaren en fazla 90 gün içinde olmalıdır.")
+        step = 1 if repeat == "daily" else 7
+        offsets = list(range(0, (until - start).days + 1, step))
+        if len(offsets) < 2 or len(offsets) > 31:
+            raise ValueError("Bir seride 2–31 görev oluşturulabilir.")
+        try:
+            return [((start + timedelta(days=offset)).isoformat(),
+                     (due + timedelta(days=offset)).isoformat()) for offset in offsets]
+        except OverflowError as exc:
+            raise ValueError("Görev veya son tarih takvim sınırını aşıyor.") from exc
+
+    def suggest_recurring_handover_assignees(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict) or set(payload) != {"task", "repeat", "until"}:
+            raise ValueError("Tekrarlanan görev önizlemesi geçersiz.")
+        clean = self._clean_handover(payload["task"])
+        link = clean.get("shift_link")
+        if clean["kind"] != "task" or not link or clean["assignee_id"] != link["employee_id"]:
+            raise ValueError("Önce sorumlusu seçili, kayıtlı bir vardiyaya bağlı görev seçin.")
+        dates = self._recurring_handover_dates(clean, payload["repeat"], payload["until"])
+        self.connection.execute("BEGIN")
+        try:
+            schedules = {}
+            if not self.handover_shift_is_current(clean, schedules):
+                raise ValueError("Seçilen vardiya değişmiş veya kaldırılmış; panoyu yenileyin.")
+            people = {item["id"]: item["name"] for item in self.people() if item["active"]}
+            offset = (date.fromisoformat(clean["date"]) - date.fromisoformat(link["date"])).days
+            results = []
+            for task_date, _ in dates:
+                shift_date = (date.fromisoformat(task_date) - timedelta(days=offset)).isoformat()
+                month = shift_date[:7]
+                if month not in schedules:
+                    schedules[month] = self.schedule_month(month)["entries"]
+                matches = [row for row in schedules[month]
+                           if row.get("employee_id") in people
+                           and (row.get("section") or "Diğer") == clean["section"]
+                           and all((row.get("days") or {}).get(shift_date, {}).get(key) == value
+                                   for key, value in (("kind", "work"), ("start", link["start"]),
+                                                      ("end", link["end"])))]
+                if task_date == clean["date"]:
+                    matches = [row for row in matches if row.get("employee_id") == clean["assignee_id"]]
+                    if len(matches) == 1 and matches[0].get("row_id") != link["row_id"]:
+                        matches = []
+                candidate = matches[0]["employee_id"] if len(matches) == 1 else None
+                if candidate is not None and not 1 <= candidate <= 2**53 - 1:
+                    candidate = None
+                results.append({"date": task_date, "employee_id": candidate,
+                                "name": people.get(candidate) if candidate is not None else None,
+                                "matches": len(matches)})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return {"dates": results}
+
+    def add_recurring_handover_tasks(self, payload: Any, authorize=None) -> dict[str, Any]:
+        required = {"request_id", "task", "repeat", "until"}
+        if (not isinstance(payload, dict) or not required <= set(payload)
+                or set(payload) - required - {"assignees_by_date"}
+                or not isinstance(payload["request_id"], str)
+                or not re.fullmatch(r"[A-Za-z0-9-]{16,80}", payload["request_id"])
+                or payload["repeat"] not in ("daily", "weekly")):
+            raise ValueError("Tekrarlanan görev isteği geçersiz.")
+        clean = self._clean_handover(payload["task"])
+        if clean["kind"] != "task":
+            raise ValueError("Tekrarlanan kayıt görev olmalıdır.")
+        seed_link = clean.get("shift_link")
+        if seed_link and seed_link["employee_id"] != clean["assignee_id"]:
+            raise ValueError("Tekrarlanan bağlı görevde sorumlu, seçilen vardiyadaki personel olmalıdır.")
+        dates = self._recurring_handover_dates(clean, payload["repeat"], payload["until"])
+        start = date.fromisoformat(clean["date"])
+        assignees = payload.get("assignees_by_date")
+        if "assignees_by_date" not in payload:
+            assignees = {task_date: clean["assignee_id"] for task_date, _ in dates}
+        elif (not isinstance(assignees, dict)
+              or set(assignees) != {task_date for task_date, _ in dates}
+              or any(type(value) is not int or not 1 <= value <= 2**53 - 1
+                     for value in assignees.values())
+              or assignees[clean["date"]] != clean["assignee_id"]):
+            raise ValueError("Her görev tarihi için geçerli bir sorumlu seçin; ilk tarih ana sorumlu ile eşleşmelidir.")
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                            separators=(",", ":")).encode("utf-8")).hexdigest()
+        if authorize:
+            authorize()
+        backup_taken = False
+        backup_error = None
+        if payload["request_id"] not in self._handover_recurring_requests():
+            try:
+                self._backup_before_change()
+                backup_taken = True
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                backup_error = exc
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            requests = self._handover_recurring_requests()
+            previous = requests.get(payload["request_id"])
+            if previous:
+                if previous["digest"] != digest:
+                    raise ValueError("Bu işlem kimliği farklı bir görev için kullanılmış; yeni işlem başlatın.")
+                self.connection.commit()
+                return {"ids": previous["ids"], "replayed": True}
+            if backup_error is not None:
+                raise backup_error
+            if not backup_taken:
+                raise ValueError("Tekrarlanan görev işlem kaydı değişti; panoyu yenileyip tekrar deneyin.")
+            if len(requests) >= 1000:
+                raise ValueError("Tekrarlanan görev işlem sınırına ulaşıldı; mevcut kayıtlar silinmedi.")
+            active_ids = {person["id"] for person in self.people() if person["active"]}
+            if not set(assignees.values()) <= active_ids:
+                raise ValueError("Sorumlu personel bulunamadı veya etkin değil.")
+            shift_links = {}
+            if seed_link:
+                if not self.handover_shift_is_current(clean):
+                    raise ValueError("Seçilen vardiya değişmiş veya kaldırılmış; panoyu yenileyin.")
+                shift_offset = (start - date.fromisoformat(seed_link["date"])).days
+                schedules = {}
+                for task_date, _ in dates:
+                    shift_date = (date.fromisoformat(task_date) - timedelta(days=shift_offset)).isoformat()
+                    month = shift_date[:7]
+                    if month not in schedules:
+                        schedules[month] = self.schedule_month(month)["entries"]
+                    matches = [row for row in schedules[month]
+                               if row.get("employee_id") == assignees[task_date]
+                               and (row.get("section") or "Diğer") == clean["section"]
+                               and all((row.get("days") or {}).get(shift_date, {}).get(key) == value
+                                       for key, value in (("kind", "work"), ("start", seed_link["start"]),
+                                                          ("end", seed_link["end"])))]
+                    if len(matches) != 1:
+                        raise ValueError(
+                            f"{task_date} görevi için seçilen personelin aynı bölüm ve saatlerde "
+                            "tek bir kayıtlı vardiyası bulunamadı; hiçbir görev oluşturulmadı."
+                        )
+                    shift_links[task_date] = {
+                        "row_id": matches[0]["row_id"], "employee_id": assignees[task_date],
+                        "start": seed_link["start"], "end": seed_link["end"], "date": shift_date,
+                    }
+            template = None
+            if "template_id" in clean:
+                template = next((item for item in self.handover_checklist_templates()
+                                 if item["id"] == clean["template_id"]), None)
+                if template is None:
+                    raise ValueError("Görev şablonu değişmiş veya silinmiş; panoyu yenileyin.")
+            notes = self.handover_notes()
+            if len(notes) + len(dates) > self._HANDOVER_LIMIT:
+                raise ValueError("Devir notu sınırına ulaşılır; hiçbir görev oluşturulmadı.")
+            ids = []
+            existing_ids = {item["id"] for item in notes if isinstance(item.get("id"), str)}
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            for task_date, due_date in dates:
+                note = clean | {
+                    "id": secrets.token_hex(6), "date": task_date, "due_date": due_date,
+                    "assignee_id": assignees[task_date],
+                    "author": self.actor or self.user_name(), "created_at": now,
+                    "status": "open", "claimed_by": "", "done": False,
+                    "recurring_request_id": payload["request_id"],
+                }
+                if note["id"] in existing_ids:
+                    raise ValueError("Yeni görev kimliği mevcut bir kayıtla çakıştı; hiçbir görev oluşturulmadı.")
+                existing_ids.add(note["id"])
+                if seed_link:
+                    note["shift_link"] = shift_links[task_date]
+                if template:
+                    note["template_name"] = template["name"]
+                    note["checklist"] = [{"text": item, "checked": False} for item in template["steps"]]
+                elif "checklist" in clean:
+                    note["checklist"] = [dict(item) for item in clean["checklist"]]
+                ids.append(note["id"])
+                notes.append(note)
+            requests[payload["request_id"]] = {"digest": digest, "ids": ids}
+            self._write_setting("handover_notes", notes)
+            self._write_setting("handover_recurring_requests", requests)
+            self.record_change("handover.recurring.add", "Tekrarlanan görevler eklendi",
+                               {"start": clean["date"], "until": payload["until"], "count": len(ids),
+                                "assignee_id": clean["assignee_id"], "recurring_request_id": payload["request_id"],
+                                "tasks": [{"id": task_id, "date": task_date, "due_date": due_date,
+                                           **({"assignee_id": assignees[task_date]}
+                                              if "assignees_by_date" in payload else {})}
+                                          for task_id, (task_date, due_date) in zip(ids, dates)]})
+            self.connection.commit()
+            return {"ids": ids, "replayed": False}
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    @staticmethod
+    def _handover_checklist(note: dict[str, Any]) -> list[dict[str, Any]]:
+        items = note.get("checklist", [])
+        if (not isinstance(items, list) or len(items) > 20
+                or any(not isinstance(item, dict) or not isinstance(item.get("text"), str)
+                       or not item["text"].strip() or len(item["text"]) > 100
+                       or type(item.get("checked")) is not bool for item in items)):
+            raise ValueError("Görev kontrol listesi okunamıyor; mevcut kayıt değiştirilmedi.")
+        return items
 
     def update_handover_note(
         self, note_id: Any, done: Any = None, delete: bool = False, status: Any = None,
+        checklist_index: Any = None, checked: Any = None, expected_checked: Any = None, receive: bool = False,
+        authorize=None,
     ) -> None:
         if not isinstance(note_id, str) or not note_id:
             raise ValueError("Devir notu seçimi geçersiz.")
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
         with self.connection:
+            if authorize:
+                authorize()
             notes = self.handover_notes()
-            target = next((item for item in notes if item.get("id") == note_id), None)
-            if target is None:
+            matches = [item for item in notes if item.get("id") == note_id]
+            if not matches:
                 raise ValueError("Devir notu bulunamadı.")
+            if len(matches) != 1:
+                raise ValueError("Devir notu kimliği birden fazla kayıtta kullanılıyor; hiçbir kayıt değiştirilmedi.")
+            target = matches[0]
+            checklist = self._handover_checklist(target)
+            previous_status = target["status"]
             if delete:
                 notes.remove(target)
                 action = "handover.delete"
+            elif checklist_index is not None:
+                if (type(checklist_index) is not int or not 0 <= checklist_index < len(checklist)
+                        or type(checked) is not bool or type(expected_checked) is not bool
+                        or checked == expected_checked
+                        or target["status"] == "completed"):
+                    raise ValueError("Kontrol adımı seçimi geçersiz.")
+                item = checklist[checklist_index]
+                if item["checked"] != expected_checked:
+                    raise ValueError("Kontrol adımı başka bir işlemde değişti; panoyu yenileyin.")
+                item["checked"] = checked
+                if checked:
+                    item["checked_by"] = self.actor or self.user_name()
+                    item["checked_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                else:
+                    item.pop("checked_by", None)
+                    item.pop("checked_at", None)
+                target.pop("received_by", None)
+                target.pop("received_at", None)
+                action = "handover.checklist"
+            elif receive:
+                if target.get("kind") != "task" or target["status"] != "claimed" or not checklist:
+                    raise ValueError("Teslim teyidi için kontrol listeli görevi önce üstlenin.")
+                if not all(item["checked"] for item in checklist):
+                    raise ValueError("Teslim teyidinden önce bütün kontrol adımlarını tamamlayın.")
+                if target.get("received_at"):
+                    raise ValueError("Teslim daha önce teyit edildi; panoyu yenileyin.")
+                target["received_by"] = self.actor or self.user_name()
+                target["received_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                action = "handover.receive"
             elif status is not None:
                 transitions = {
                     "open": {"read", "claimed"},
@@ -539,11 +1284,17 @@ class Store:
                     raise ValueError("Devir işi durumu geçersiz.")
                 if status != current and status not in transitions.get(current, set()):
                     raise ValueError("Devir işi okunabilir, üstlenilebilir ve yalnız üstlenildikten sonra tamamlanabilir.")
+                if status == "completed" and checklist and (
+                        not all(item["checked"] for item in checklist) or not target.get("received_at")):
+                    raise ValueError("Tamamlamadan önce kontrol adımlarını ve teslim teyidini tamamlayın.")
                 target["status"] = status
                 target["done"] = status == "completed"
                 if status == "read":
                     target["read_by"] = self.actor or self.user_name()
                     target["read_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                if status == "claimed" and target.get("claimed_by") not in ("", self.actor or self.user_name()):
+                    target.pop("received_by", None)
+                    target.pop("received_at", None)
                 target["claimed_by"] = (
                     (self.actor or self.user_name()) if status == "claimed"
                     else target.get("claimed_by", "") if status == "completed" else ""
@@ -552,15 +1303,26 @@ class Store:
             else:
                 if not isinstance(done, bool):
                     raise ValueError("Devir notu durumu geçersiz.")
+                if done and checklist and (
+                        not all(item["checked"] for item in checklist) or not target.get("received_at")):
+                    raise ValueError("Tamamlamadan önce kontrol adımlarını ve teslim teyidini tamamlayın.")
                 target["done"] = done
                 target["status"] = "completed" if done else "open"
                 target["claimed_by"] = ""
                 if not done:
                     target.pop("read_by", None)
                     target.pop("read_at", None)
+                    target.pop("received_by", None)
+                    target.pop("received_at", None)
                 action = "handover.done"
             self._write_setting("handover_notes", notes)
-            self.record_change(action, f"{target['date']} devir notu güncellendi", {"date": target["date"]})
+            details = {"date": target["date"], "note_id": note_id,
+                       "previous_status": previous_status, "status": None if delete else target["status"]}
+            if target.get("recurring_request_id"):
+                details["recurring_request_id"] = target["recurring_request_id"]
+            if action == "handover.checklist":
+                details.update({"checklist_index": checklist_index, "checked": checked})
+            self.record_change(action, f"{target['date']} devir notu güncellendi", details)
 
     def person_tags(self) -> dict[str, dict[str, str]]:
         return {
@@ -578,14 +1340,30 @@ class Store:
             "monthly_wage": 0, "rotation": [], "rotation_anchor": "", "rotation_resume_mode": "calendar",
             "special_status": [], "skills": [], "documents": [],
             "experienced_skills": [], "training_skills": [], "duty_required_fields": [],
-            "fixed_pattern_exceptions": [], "fixed_pattern_changes": [],
+            "fixed_pattern_exceptions": [], "fixed_pattern_changes": [], "title_history": [],
+            "weekly_hours_history": [],
             "preferences": planning.normalize_preferences({}),
             "staff_type": "shift", "fixed_pattern": list(scheduling.DEFAULT_FIXED_PATTERN),
             "fixed_start": "08:00", "fixed_end": "16:00",
             "daily_limit_hours": 0, "break_exempt": False,
         } | self.employee_profiles().get(str(employee_id), {})
 
-    def save_employee_profile(self, employee_id: Any, profile: Any) -> dict[str, Any]:
+    def save_employee_profile(self, employee_id: Any, profile: Any, authorize=None) -> dict[str, Any]:
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            result = self._save_employee_profile_locked(employee_id, profile)
+            self.connection.commit()
+            return result
+        except Exception:
+            self.connection.rollback()
+            raise
+
+    def _save_employee_profile_locked(self, employee_id: Any, profile: Any) -> dict[str, Any]:
         if not isinstance(employee_id, int) or isinstance(employee_id, bool):
             raise ValueError("Personel seçimi geçersiz.")
         person = self.connection.execute(
@@ -596,7 +1374,8 @@ class Store:
         if not isinstance(profile, dict):
             raise ValueError("Personel kartı geçersiz.")
         # Fields missing from the request keep their saved values (partial updates).
-        profile = self.employee_profiles().get(str(employee_id), {}) | profile
+        saved_profile = self.employee_profiles().get(str(employee_id), {})
+        profile = saved_profile | profile
         clean: dict[str, Any] = {}
         for field in ("title", "phone", "notes", "payroll_code", "home_section"):
             value = profile.get(field, "")
@@ -614,6 +1393,41 @@ class Store:
                 except (TypeError, ValueError) as exc:
                     raise ValueError("Tarihler YYYY-AA-GG biçiminde olmalıdır.") from exc
             clean[field] = value
+        title_history = profile.get("title_history", [])
+        if not isinstance(title_history, list) or len(title_history) > 100:
+            raise ValueError("En fazla 100 tarihli unvan değişikliği saklanabilir.")
+        clean_title_history = []
+        seen_title_dates = set()
+        for item in title_history:
+            if not isinstance(item, dict) or set(item) != {"effective_date", "title"}:
+                raise ValueError("Tarihli unvan değişikliği geçersiz.")
+            effective_text, title = item["effective_date"], item["title"]
+            try:
+                effective = date.fromisoformat(effective_text)
+                if effective.isoformat() != effective_text:
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Unvan yürürlük tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+            if (effective_text in seen_title_dates or not isinstance(title, str)
+                    or len(title.strip()) > 80):
+                raise ValueError("Tarih başına tek, 80 karakteri aşmayan bir unvan kaydedilebilir.")
+            seen_title_dates.add(effective_text)
+            clean_title_history.append({"effective_date": effective_text, "title": title.strip()})
+        if clean["title"] != saved_profile.get("title", ""):
+            effective_text = profile.get("title_effective_date") or date.today().isoformat()
+            try:
+                effective = date.fromisoformat(effective_text)
+                if effective.isoformat() != effective_text:
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Unvan yürürlük tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+            if effective > date.today():
+                raise ValueError("Gelecekteki unvan değişikliğini yürürlüğe girdiğinde kaydedin.")
+            clean_title_history = [
+                item for item in clean_title_history if item["effective_date"] != effective_text
+            ]
+            clean_title_history.append({"effective_date": effective_text, "title": clean["title"]})
+        clean["title_history"] = sorted(clean_title_history, key=lambda item: item["effective_date"])
         wage = profile.get("monthly_wage", 0) or 0
         try:
             wage = round(float(wage), 2)
@@ -730,6 +1544,27 @@ class Store:
             seen_dates.add(effective_text)
             clean_changes.append({"effective_date": effective_text, "pattern": list(changed_pattern)})
         clean["fixed_pattern_changes"] = sorted(clean_changes, key=lambda item: item["effective_date"])
+        weekly_hours_history = profile.get("weekly_hours_history", [])
+        if not isinstance(weekly_hours_history, list) or len(weekly_hours_history) > 100:
+            raise ValueError("En fazla 100 tarihli haftalık çalışma süresi kaydedilebilir.")
+        clean_weekly_hours = []
+        seen_weekly_dates = set()
+        for item in weekly_hours_history:
+            if not isinstance(item, dict) or set(item) != {"effective_date", "hours"}:
+                raise ValueError("Tarihli haftalık çalışma süresi geçersiz.")
+            effective_text, hours = item["effective_date"], item["hours"]
+            try:
+                effective = date.fromisoformat(effective_text)
+                if effective.isoformat() != effective_text:
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Haftalık çalışma süresi yürürlük tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+            if (effective_text in seen_weekly_dates or not isinstance(hours, (int, float))
+                    or isinstance(hours, bool) or not math.isfinite(hours) or not 0 < hours <= 168):
+                raise ValueError("Her tarihte tek, 0-168 saat aralığında pozitif haftalık süre kaydedilebilir.")
+            seen_weekly_dates.add(effective_text)
+            clean_weekly_hours.append({"effective_date": effective_text, "hours": round(float(hours), 2)})
+        clean["weekly_hours_history"] = sorted(clean_weekly_hours, key=lambda item: item["effective_date"])
         for field, default in (("fixed_start", "08:00"), ("fixed_end", "16:00")):
             value = profile.get(field) or default
             if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
@@ -741,14 +1576,19 @@ class Store:
             raise ValueError("Kişiye özel günlük sınır 0-24 saat arasında olmalıdır (0 = genel kural).")
         clean["daily_limit_hours"] = round(float(limit), 2)
         clean["break_exempt"] = bool(profile.get("break_exempt", False))
-        with self.connection:
-            profiles = self.employee_profiles()
-            profiles[str(employee_id)] = clean
-            self._write_setting("employee_profiles", profiles)
-            self.record_change(
-                "employee.profile", f"{person['name']} personel kartı güncellendi",
-                {"employee_id": employee_id},
-            )
+        profiles = self.employee_profiles()
+        profiles[str(employee_id)] = clean
+        self._write_setting("employee_profiles", profiles)
+        defaults = {"home_section": "", "staff_type": "shift", "color_tag": ""}
+        changes = {
+            field: {"before": saved_profile.get(field, default), "after": clean[field]}
+            for field, default in defaults.items()
+            if saved_profile.get(field, default) != clean[field]
+        }
+        self.record_change(
+            "employee.profile", f"{person['name']} personel kartı güncellendi",
+            {"employee_id": employee_id, **({"changes": changes} if changes else {})},
+        )
         return self.employee_profile(employee_id)
 
     def planning_settings(self) -> dict[str, Any]:
@@ -762,17 +1602,40 @@ class Store:
             skills = []
         return {"daily_limit": leave["daily_limit"], "skill_requirements": skills}
 
-    def save_planning_settings(self, value: Any) -> dict[str, Any]:
+    def save_planning_settings(self, value: Any, authorize=None) -> dict[str, Any]:
         if not isinstance(value, dict) or set(value) != {"daily_limit", "skill_requirements"}:
             raise ValueError("Planlama ayarları geçersiz.")
         leave = planning.normalize_leave_settings({"daily_limit": value["daily_limit"]})
         skills = planning.normalize_skill_requirements(value["skill_requirements"])
-        with self.connection:
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            try:
+                previous_leave = self._setting("leave_request_settings", None)
+                if previous_leave is not None and not isinstance(previous_leave, dict):
+                    raise ValueError("İzin ayarları geçersiz.")
+                previous = {
+                    "daily_limit": planning.normalize_leave_settings(previous_leave)["daily_limit"],
+                    "skill_requirements": planning.normalize_skill_requirements(
+                        self._setting("skill_requirements", [])),
+                }
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Önceki planlama ayarları okunamıyor; değişiklik kaydedilmedi.") from exc
             self._write_setting("leave_request_settings", leave)
             self._write_setting("skill_requirements", skills)
             self.record_change("settings.planning", "Planlama kuralları güncellendi",
-                               {"daily_limit": leave["daily_limit"], "skill_rules": len(skills)})
-        return self.planning_settings()
+                               {"daily_limit": leave["daily_limit"], "skill_rules": len(skills),
+                                "before": previous,
+                                "after": {"daily_limit": leave["daily_limit"], "skill_requirements": skills}})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return {"daily_limit": leave["daily_limit"], "skill_requirements": skills}
 
     def leave_requests(self) -> list[dict[str, Any]]:
         value = self._setting("leave_requests", [])
@@ -784,54 +1647,125 @@ class Store:
         except ValueError:
             return dict(compliance.DEFAULT_SETTINGS)
 
-    def save_compliance_settings(self, value: Any) -> dict[str, Any]:
-        merged = {**self.compliance_settings(), **(value if isinstance(value, dict) else {})}
-        clean = compliance.normalize_settings(merged if isinstance(value, dict) else value)
-        with self.connection:
+    def save_compliance_settings(self, value: Any, authorize=None) -> dict[str, Any]:
+        if self.connection.in_transaction:
+            raise ValueError("Açık işlem içinde uyum ayarları yedeklenemez.")
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            try:
+                previous = compliance.normalize_settings(self._setting("compliance_settings", None))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Önceki uyum ayarları okunamıyor; değişiklik kaydedilmedi.") from exc
+            clean = compliance.normalize_settings({**previous, **value} if isinstance(value, dict) else value)
             self._write_setting("compliance_settings", clean)
-            self.record_change("settings.compliance", "Yasal uyum ayarları güncellendi", clean)
+            self.record_change("settings.compliance", "Yasal uyum ayarları güncellendi",
+                               {**clean, "before": previous, "after": clean})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
         return clean
 
     def schedule_sections(self) -> list[dict[str, Any]] | None:
         value = self._setting("schedule_sections", None)
         return value if isinstance(value, list) else None
 
-    def save_schedule_sections(self, sections: list[dict[str, Any]], capacities: dict[str, int]) -> list[dict[str, Any]]:
+    def save_schedule_sections(self, sections: list[dict[str, Any]], capacities: dict[str, int],
+                               authorize=None) -> list[dict[str, Any]]:
         """Persist normalized sections; refuse when a stored month still uses a removed row."""
-        conflicts: dict[tuple[str, str], int] = {}
-        for period, payload, _revision in self.connection.execute(
-            "SELECT period, payload, revision FROM schedule_months"
-        ):
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            previous = self._setting("schedule_sections", None)
+            if previous is not None and not isinstance(previous, list):
+                raise ValueError("Kayıtlı bölüm ayarları okunamıyor; değişiklik kaydedilmedi.")
+            if previous is not None:
+                try:
+                    scheduling.normalize_schedule_sections(previous)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Kayıtlı bölüm ayarları okunamıyor; değişiklik kaydedilmedi.") from exc
+            conflicts: dict[tuple[str, str], int] = {}
+            for period, payload, _revision in self.connection.execute(
+                "SELECT period, payload, revision FROM schedule_months"
+            ):
+                try:
+                    entries = json.loads(payload)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{period} vardiya kaydı okunamıyor; bölüm değişikliği yapılmadı.") from exc
+                if not isinstance(entries, list):
+                    raise ValueError(f"{period} vardiya kaydı geçersiz; bölüm değişikliği yapılmadı.")
+                section_counts: dict[str, int] = {}
+                occupied_slots: dict[str, set[int]] = {}
+                for entry in entries:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("section"), str):
+                        raise ValueError(f"{period} vardiya satırı geçersiz; bölüm değişikliği yapılmadı.")
+                    section, slot = entry["section"], entry.get("slot")
+                    capacity = capacities.get(section, 0)
+                    key = (period, section)
+                    section_counts[section] = section_counts.get(section, 0) + 1
+                    if slot is not None:
+                        if not isinstance(slot, int) or isinstance(slot, bool) or slot < 1:
+                            raise ValueError(f"{period} vardiya satır numarası geçersiz; bölüm değişikliği yapılmadı.")
+                        used = occupied_slots.setdefault(section, set())
+                        if slot in used:
+                            raise ValueError(f"{period} vardiya satır numarası yineleniyor; bölüm değişikliği yapılmadı.")
+                        used.add(slot)
+                        if slot > capacity:
+                            conflicts[key] = conflicts.get(key, 0) + 1
+                    excess = section_counts[section] - capacity
+                    if excess > 0:
+                        conflicts[key] = max(conflicts.get(key, 0), excess)
+            if conflicts:
+                detail = ", ".join(f"{period} {section} ({count} kişi)" for (period, section), count in sorted(conflicts.items())[:6])
+                raise ValueError(
+                    "Bu değişiklik kayıtlı vardiyalarda kullanılan satırları kaldırıyor: "
+                    f"{detail}. Önce bu kişileri tablodan çıkarın veya başka bölüme taşıyın."
+                )
             try:
-                entries = json.loads(payload)
-            except (TypeError, ValueError):
-                continue
-            for entry in entries if isinstance(entries, list) else []:
-                section, slot = entry.get("section"), entry.get("slot")
-                if not isinstance(slot, int):
-                    slot = 1
-                if slot > capacities.get(section, 0):
-                    key = (period, str(section))
-                    conflicts[key] = conflicts.get(key, 0) + 1
-        if conflicts:
-            detail = ", ".join(f"{period} {section} ({count} kişi)" for (period, section), count in sorted(conflicts.items())[:6])
-            raise ValueError(
-                "Bu değişiklik kayıtlı vardiyalarda kullanılan satırları kaldırıyor: "
-                f"{detail}. Önce bu kişileri tablodan çıkarın veya başka bölüme taşıyın."
-            )
-        with self.connection:
+                templates = self.schedule_templates()
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Vardiya şablonları okunamıyor; bölüm değişikliği yapılmadı.") from exc
+            if not isinstance(templates, list):
+                raise ValueError("Vardiya şablonları okunamıyor; bölüm değişikliği yapılmadı.")
+            for template in templates:
+                if (not isinstance(template, dict) or not isinstance(template.get("name"), str)
+                        or not isinstance(template.get("entries"), list)):
+                    raise ValueError("Vardiya şablonları okunamıyor; bölüm değişikliği yapılmadı.")
+                for entry in template["entries"]:
+                    if (not isinstance(entry, dict) or not isinstance(entry.get("section"), str)
+                            or type(entry.get("slot")) is not int or entry["slot"] < 1):
+                        raise ValueError("Vardiya şablon satırı geçersiz; bölüm değişikliği yapılmadı.")
+                    if entry["slot"] > capacities.get(entry["section"], 0):
+                        raise ValueError(
+                            f"“{template['name']}” vardiya şablonu {entry['section']} bölümünün "
+                            "kaldırılacak satırını kullanıyor; önce şablonu düzenleyin."
+                        )
             self._write_setting("schedule_sections", sections)
             self.record_change(
                 "settings.schedule_sections",
                 "Bölümler güncellendi: " + ", ".join(f"{item['name']} {item['rows']} satır" for item in sections),
+                {"before": previous, "after": sections},
             )
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
         return sections
 
     def custom_holidays(self) -> list[dict[str, Any]]:
         value = self._setting("custom_holidays", [])
         return value if isinstance(value, list) else []
 
-    def save_custom_holidays(self, holidays: Any) -> list[dict[str, Any]]:
+    def save_custom_holidays(self, holidays: Any, authorize=None) -> list[dict[str, Any]]:
         if not isinstance(holidays, list) or len(holidays) > 400:
             raise ValueError("Tatil listesi geçersiz.")
         clean = []
@@ -852,9 +1786,19 @@ class Store:
             seen.add(day.isoformat())
             clean.append({"date": day.isoformat(), "kind": kind, "name": name})
         clean.sort(key=lambda item: item["date"])
+        if authorize:
+            authorize()
+        self._backup_before_change()
+        self.connection.execute("BEGIN IMMEDIATE")
         with self.connection:
+            if authorize:
+                authorize()
+            previous = self._setting("custom_holidays", [])
+            if not isinstance(previous, list):
+                raise ValueError("Kayıtlı tatil takvimi okunamıyor; kayıtlar değiştirilmedi.")
             self._write_setting("custom_holidays", clean)
-            self.record_change("settings.holidays", f"Tatil takvimi güncellendi ({len(clean)} gün)")
+            self.record_change("settings.holidays", f"Tatil takvimi güncellendi ({len(clean)} gün)",
+                               {"before": previous, "after": clean})
         return clean
 
     def shift_swaps(self) -> list[dict[str, Any]]:
@@ -867,17 +1811,26 @@ class Store:
         self._write_setting("shift_swaps", swaps[:500])
 
     def _verify_backup_file(self, path: Path) -> None:
+        if path.with_name(path.name + ".incomplete").exists():
+            raise ValueError("Yedek veya şablon kopyası tamamlanmamış; geri yüklenmedi.")
         if not path.is_file():
             raise ValueError("Yedek dosyası bulunamadı.")
         backup = None
         try:
             backup = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
             integrity = backup.execute("PRAGMA integrity_check").fetchone()[0]
+            schema_version = int(backup.execute("PRAGMA user_version").fetchone()[0])
             tables = {
                 row[0] for row in backup.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
+            if schema_version >= 8 and {"app_settings", "employees"} <= tables:
+                import open_shifts
+                open_shifts.validate_connection(backup)
+            if schema_version >= 9 and {"app_settings", "employees"} <= tables:
+                import task_points
+                task_points.validate_connection(backup)
         except sqlite3.DatabaseError as exc:
             raise ValueError("Yedek dosyası okunamıyor veya bozuk.") from exc
         finally:
@@ -885,6 +1838,10 @@ class Store:
                 backup.close()
         if integrity != "ok" or not self._REQUIRED_BACKUP_TABLES.issubset(tables):
             raise ValueError("Yedek doğrulaması başarısız; veriler geri yüklenmedi.")
+        if schema_version > SCHEMA_VERSION:
+            raise ValueError("Yedek bu uygulamanın desteklediğinden daha yeni bir veri şeması kullanıyor.")
+        if schema_version >= 7 and "pdks_event_reviews" not in tables:
+            raise ValueError("Yedekte PDKS inceleme tablosu eksik; geri yüklenmedi.")
 
     def verify_backup(self, backup_id: str) -> dict[str, Any]:
         path = self._backup_path(backup_id)
@@ -900,6 +1857,78 @@ class Store:
             backup.close()
         return {**self._backup_metadata(path), "valid": True,
                 "contents": {"attachment_count": attachment_count, "ui_settings": ui_settings}}
+
+    @staticmethod
+    def _backup_copy_digest(path: Path) -> tuple[str, tuple[int, int, int, int, int]]:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Yedek kopyası veya şablonu eksik ya da sembolik bağlantı.")
+        def identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+            return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        digest = hashlib.sha256()
+        path_before = identity(path.stat())
+        with path.open("rb") as stream:
+            before = identity(os.fstat(stream.fileno()))
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+            after = identity(os.fstat(stream.fileno()))
+        if before != after or before[:4] != path_before[:4] or path_before != identity(path.stat()):
+            raise ValueError("Yedek dosyası karşılaştırma sırasında değişti; yeniden deneyin.")
+        return digest.hexdigest(), path_before
+
+    def verify_backup_copy(self, backup_id: str) -> dict[str, Any]:
+        if not isinstance(backup_id, str) or not self._BACKUP_ID.fullmatch(backup_id):
+            raise ValueError("Yedek seçimi geçersiz.")
+        folder = self.backup_mirror_folder()
+        if not folder:
+            raise ValueError("Yedek kopyası klasörü seçilmemiş.")
+        source = self.backup_directory / backup_id
+        copy = Path(folder) / backup_id
+        try:
+            if source.is_symlink() or copy.is_symlink() or source.resolve() == copy.resolve():
+                raise ValueError("Yedek ve kopyası farklı, sembolik bağlantı olmayan dosyalar olmalıdır.")
+            source_digest, source_state = self._backup_copy_digest(source)
+            copy_digest, copy_state = self._backup_copy_digest(copy)
+            if not source_state[1] or not copy_state[1]:
+                raise ValueError("Yedek dosyalarının ayrı kimlikleri doğrulanamadı.")
+            if source_state[:2] == copy_state[:2]:
+                raise ValueError("Yedek ve kopyası aynı dosyayı gösteriyor; bağımsız kopya seçin.")
+            if source_digest != copy_digest:
+                raise ValueError("Yedek kopyasının içeriği yerel yedekle eşleşmiyor.")
+            states = [(source, source_state), (copy, copy_state)]
+            self._verify_backup_file(source)
+            source_templates = self._template_backup_path(source)
+            copy_templates = self._template_backup_path(copy)
+            if source_templates.is_symlink() or copy_templates.is_symlink():
+                raise ValueError("Şablon klasörü sembolik bağlantı olamaz.")
+            if source_templates.is_dir() != copy_templates.is_dir():
+                raise ValueError("Yedek kopyasının şablon klasörü eksik veya farklı.")
+            def templates(directory: Path) -> dict[str, Path]:
+                return {item.name: item for item in directory.iterdir() if item.suffix.lower() == ".xlsx"}
+            source_items = templates(source_templates) if source_templates.is_dir() else {}
+            copy_items = templates(copy_templates) if copy_templates.is_dir() else {}
+            if source_items.keys() != copy_items.keys():
+                raise ValueError("Yedek kopyasının şablon dosyaları eşleşmiyor.")
+            for name in source_items:
+                source_digest, source_state = self._backup_copy_digest(source_items[name])
+                copy_digest, copy_state = self._backup_copy_digest(copy_items[name])
+                states.extend(((source_items[name], source_state), (copy_items[name], copy_state)))
+                if not source_state[1] or not copy_state[1]:
+                    raise ValueError("Şablon dosyalarının ayrı kimlikleri doğrulanamadı.")
+                if source_state[:2] == copy_state[:2]:
+                    raise ValueError("Yedek şablonu ve kopyası aynı dosyayı gösteriyor.")
+                if source_digest != copy_digest:
+                    raise ValueError("Yedek kopyasının şablon içeriği eşleşmiyor.")
+            if ((source_templates.is_dir() and templates(source_templates).keys() != source_items.keys())
+                    or (copy_templates.is_dir() and templates(copy_templates).keys() != copy_items.keys())):
+                raise ValueError("Şablon listesi karşılaştırma sırasında değişti; yeniden deneyin.")
+            for path, state in states:
+                stat = path.stat()
+                if path.is_symlink() or state != (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns):
+                    raise ValueError("Yedek dosyası karşılaştırma sırasında değişti; yeniden deneyin.")
+        except OSError as exc:
+            raise ValueError("Yedek veya kopyası okunamadı; dosyaları ve klasör erişimini kontrol edin.") from exc
+        return {"id": backup_id, "local_copy_matches": True, "template_count": len(source_items),
+                "cloud_sync": "unknown"}
 
     def restore_backup(self, backup_id: str) -> dict[str, Any]:
         import schedule_protection
@@ -941,11 +1970,36 @@ class Store:
         }
 
     def _backup_before_change(self) -> None:
-        backup_id = f"automatic-{date.today().isoformat()}.sqlite3"
-        is_new = not self._backup_path(backup_id).exists()
-        self.create_backup("automatic")
-        if is_new:
-            self.prune_automatic_backups()
+        self._require_backup_outside_transaction()
+        with self._automatic_backup_lock():
+            backup_id = f"automatic-{date.today().isoformat()}.sqlite3"
+            is_new = not self._backup_path(backup_id).exists()
+            self._create_backup("automatic")
+            path = self.backup_directory / backup_id
+            if path.with_name(path.name + ".incomplete").exists():
+                raise ValueError(f"Günlük yedek tamamlanmamış ({backup_id}); değişiklik yapılmadı.")
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("Günlük yedek dosyası güvenli değil; değişiklik yapılmadı.")
+            def identity() -> tuple[int, int, int, int, int]:
+                stat = path.stat()
+                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            before = identity()
+            key = os.path.normcase(str(path.resolve()))
+            with self._automatic_backup_cache_lock:
+                cached = self._automatic_backup_verified.get(key) == before
+            if not cached:
+                try:
+                    self._verify_backup_file(path)
+                except (ValueError, sqlite3.Error) as exc:
+                    raise ValueError(f"Günlük yedek doğrulanamadı ({backup_id}); değişiklik yapılmadı.") from exc
+                if path.is_symlink() or identity() != before:
+                    raise ValueError("Günlük yedek doğrulama sırasında değişti; değişiklik yapılmadı.")
+                with self._automatic_backup_cache_lock:
+                    if len(self._automatic_backup_verified) >= 128:
+                        self._automatic_backup_verified.clear()
+                    self._automatic_backup_verified[key] = before
+            if is_new:
+                self.prune_automatic_backups()
 
     def backup_settings(self) -> dict[str, int]:
         row = self.connection.execute(
@@ -954,23 +2008,79 @@ class Store:
         keep = json.loads(row["payload"]).get("keep_automatic", 0) if row else 0
         return {"keep_automatic": int(keep)}
 
-    def save_backup_settings(self, keep_automatic: Any) -> dict[str, Any]:
+    def preview_backup_tiers(self, policy: Any, today: date | None = None) -> dict[str, Any]:
+        limits = {"days": 3650, "weeks": 520, "months": 120}
+        if (not isinstance(policy, dict) or set(policy) != set(limits)
+                or any(type(policy[key]) is not int or not 0 <= policy[key] <= limit
+                       for key, limit in limits.items())):
+            raise ValueError("Günlük, haftalık ve aylık süreler geçerli tam sayılar olmalıdır.")
+        today = today or date.today()
+        week_start = today - timedelta(days=today.weekday())
+        month_index = today.year * 12 + today.month
+        candidates, protected = [], []
+        if self.backup_directory.is_dir():
+            for path in self.backup_directory.iterdir():
+                if not path.name.startswith("automatic-") or not self._BACKUP_ID.fullmatch(path.name):
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    protected.append(path.name)
+                    continue
+                try:
+                    day = date.fromisoformat(path.name[len("automatic-"):-len(".sqlite3")])
+                except ValueError:
+                    protected.append(path.name)
+                    continue
+                if day > today:
+                    protected.append(path.name)
+                else:
+                    candidates.append((day, path.name))
+        candidates.sort(reverse=True)
+        keep, remove = [], []
+        weeks, months = set(), set()
+        for index, (day, name) in enumerate(candidates):
+            week = day - timedelta(days=day.weekday())
+            month = day.year * 12 + day.month
+            weekly = 0 <= (week_start - week).days // 7 < policy["weeks"] and week not in weeks
+            monthly = 0 <= month_index - month < policy["months"] and month not in months
+            if weekly:
+                weeks.add(week)
+            if monthly:
+                months.add(month)
+            if index == 0 or (today - day).days < policy["days"] or weekly or monthly:
+                keep.append(name)
+            else:
+                remove.append(name)
+        return {"keep": keep, "candidates": remove, "protected": sorted(protected)}
+
+    def save_backup_settings(self, keep_automatic: Any, authorize=None) -> dict[str, Any]:
         if (not isinstance(keep_automatic, int) or isinstance(keep_automatic, bool)
                 or not 0 <= keep_automatic <= 3650):
             raise ValueError("Saklanacak otomatik yedek sayısı 0 ile 3650 arasında tam sayı olmalıdır.")
         if keep_automatic and keep_automatic < 7:
             raise ValueError("Güvenlik için en az 7 otomatik yedek saklanmalıdır (sınırsız için 0).")
-        with self.connection:
-            self.connection.execute(
-                "INSERT INTO app_settings(name, payload) VALUES ('backup_settings', ?) "
-                "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
-                (json.dumps({"keep_automatic": keep_automatic}),),
-            )
-            self.record_change(
-                "settings.backup",
-                "Otomatik yedek saklama: " + (f"son {keep_automatic}" if keep_automatic else "sınırsız"),
-            )
-        removed = self.prune_automatic_backups()
+        if authorize:
+            authorize()
+        with self._automatic_backup_lock():
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                if authorize:
+                    authorize()
+                previous = self.backup_settings()["keep_automatic"]
+                self.connection.execute(
+                    "INSERT INTO app_settings(name, payload) VALUES ('backup_settings', ?) "
+                    "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
+                    (json.dumps({"keep_automatic": keep_automatic}),),
+                )
+                self.record_change(
+                    "settings.backup",
+                    "Otomatik yedek saklama: " + (f"son {keep_automatic}" if keep_automatic else "sınırsız"),
+                    {"previous_keep_automatic": previous, "keep_automatic": keep_automatic},
+                )
+                self.connection.commit()
+            except Exception:
+                self.connection.rollback()
+                raise
+            removed = self.prune_automatic_backups()
         return {**self.backup_settings(), "removed": removed}
 
     def prune_automatic_backups(self) -> list[str]:
@@ -1008,8 +2118,10 @@ class Store:
         name = " ".join(name.split())
         if len(name) > 60:
             raise ValueError("Kullanıcı adı en fazla 60 karakter olabilir.")
-        previous = self.user_name()
         with self.connection:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            previous = self.user_name()
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('user_settings', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
@@ -1019,13 +2131,19 @@ class Store:
             if current != previous:
                 self.record_change(
                     "settings.user", f"Kullanıcı adı “{current}” olarak ayarlandı",
-                    {"previous": previous},
+                    {"previous": previous, "current": current},
                 )
         return self.user_name()
 
     def record_change(
         self, action: str, summary: str, details: dict[str, Any] | None = None
     ) -> None:
+        details = dict(details or {})
+        batch_id = self.history_batch_id
+        if batch_id is not None:
+            if "batch_id" in details:
+                raise ValueError("İşlem geçmişi grup kimliği çakışıyor.")
+            details["batch_id"] = batch_id
         self.connection.execute(
             "INSERT INTO change_history(occurred_at, actor, action, summary, details) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -1034,22 +2152,64 @@ class Store:
                 self.actor or self.user_name(),
                 action,
                 summary,
-                json.dumps(details or {}, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(details, ensure_ascii=False, separators=(",", ":")),
             ),
         )
 
     def change_history(
-        self, limit: int = 100, query: str = "", action: str = ""
+        self, limit: int = 100, query: str = "", action: str = "", actor: str = "",
+        date_from: str = "", date_to: str = "", period: str = "",
     ) -> list[dict[str, Any]]:
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 500:
             raise ValueError("Geçmiş kayıt sayısı 1-500 arasında olmalıdır.")
+        if not isinstance(actor, str) or len(actor) > 80:
+            raise ValueError("Geçmiş kullanıcı filtresi geçersiz.")
+        date_bounds = []
+        for value in (date_from, date_to):
+            if not isinstance(value, str) or len(value) > 10:
+                raise ValueError("Geçmiş tarih filtresi geçersiz.")
+            if value:
+                try:
+                    parsed = date.fromisoformat(value)
+                except ValueError as exc:
+                    raise ValueError("Geçmiş tarihi YYYY-AA-GG biçiminde olmalıdır.") from exc
+                if parsed.isoformat() != value:
+                    raise ValueError("Geçmiş tarihi YYYY-AA-GG biçiminde olmalıdır.")
+                date_bounds.append(parsed)
+            else:
+                date_bounds.append(None)
+        if date_bounds[0] and date_bounds[1] and date_bounds[0] > date_bounds[1]:
+            raise ValueError("Geçmiş başlangıç tarihi bitiş tarihinden sonra olamaz.")
+        if period:
+            period = scheduling.validate_month(period)
         conditions, parameters = [], []
         if query:
             conditions.append("(summary LIKE ? OR actor LIKE ? OR details LIKE ?)")
             parameters += [f"%{query}%"] * 3
         if action:
-            conditions.append("action LIKE ?")
-            parameters.append(f"{action}%")
+            conditions.append("action LIKE ? ESCAPE '\\'")
+            literal_action = action.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            parameters.append(f"{literal_action}%")
+        if actor:
+            conditions.append("actor LIKE ?")
+            parameters.append(f"%{actor}%")
+        if date_bounds[0]:
+            conditions.append("occurred_at >= ?")
+            parameters.append(f"{date_bounds[0].isoformat()}T00:00:00")
+        if date_bounds[1] and date_bounds[1] < date.max:
+            conditions.append("occurred_at < ?")
+            parameters.append(f"{(date_bounds[1] + timedelta(days=1)).isoformat()}T00:00:00")
+        if period:
+            period_start = date.fromisoformat(f"{period}-01")
+            conditions.append("occurred_at >= ?")
+            parameters.append(f"{period_start.isoformat()}T00:00:00")
+            if period_start < date(9999, 12, 1):
+                if period_start.month == 12:
+                    next_period = date(period_start.year + 1, 1, 1)
+                else:
+                    next_period = date(period_start.year, period_start.month + 1, 1)
+                conditions.append("occurred_at < ?")
+                parameters.append(f"{next_period.isoformat()}T00:00:00")
         where = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         return [
             {
@@ -1111,8 +2271,41 @@ class Store:
         self.close()
 
     def _initialize(self) -> None:
-        if int(self.connection.execute("PRAGMA user_version").fetchone()[0]) > SCHEMA_VERSION:
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version > SCHEMA_VERSION:
             raise ValueError("Veritabanı şeması bu uygulamanın desteklediğinden daha yenidir.")
+        if version >= 7 and self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pdks_event_reviews'"
+        ).fetchone() is None:
+            raise ValueError("PDKS olay inceleme tablosu eksik; veritabanı açılmadı.")
+        if version >= 8:
+            if any(self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+            ).fetchone() is None for name in ("app_settings", "employees")):
+                raise ValueError("Açık vardiya kayıtları için gerekli tablolar eksik; veritabanı açılmadı.")
+            import open_shifts
+            self.connection.execute("BEGIN")
+            try:
+                open_shifts.validate_connection(self.connection)
+            finally:
+                self.connection.rollback()
+        has_settings = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_settings'"
+        ).fetchone() is not None
+        has_task_points = has_settings and self.connection.execute(
+            "SELECT 1 FROM app_settings WHERE name='task_point_assignments'"
+        ).fetchone() is not None
+        if version >= 9 or has_task_points:
+            if self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='employees'"
+            ).fetchone() is None:
+                raise ValueError("Görev noktası kayıtları için personel tablosu eksik; veritabanı açılmadı.")
+            import task_points
+            self.connection.execute("BEGIN")
+            try:
+                task_points.validate_connection(self.connection)
+            finally:
+                self.connection.rollback()
         self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS employees (
@@ -1230,6 +2423,19 @@ class Store:
         schedule_protection.initialize(self.connection)
         import attendance_corrections
         attendance_corrections.initialize(self.connection)
+        if version < 8:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO app_settings(name,payload) VALUES ('open_shift_offers','[]')"
+            )
+        if version < 9:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO app_settings(name,payload) "
+                "VALUES ('task_point_assignments','{\"points\":[],\"assignments\":[]}')"
+            )
+        import open_shifts
+        import task_points
+        open_shifts._offers(self)
+        task_points.validate_connection(self.connection)
         self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.connection.commit()
 
@@ -1243,10 +2449,10 @@ class Store:
             for row in self.connection.execute(query)
         ]
 
-    def add_person(self, name: str) -> dict[str, Any]:
-        return self.add_people([name])[0]
+    def add_person(self, name: str, authorize=None) -> dict[str, Any]:
+        return self.add_people([name], authorize=authorize)[0]
 
-    def add_people(self, names: list[str]) -> list[dict[str, Any]]:
+    def add_people(self, names: list[str], authorize=None) -> list[dict[str, Any]]:
         if not isinstance(names, list) or not names or len(names) > 100:
             raise ValueError("Bir seferde 1-100 personel adı eklenebilir.")
         clean_names = []
@@ -1263,9 +2469,13 @@ class Store:
             seen_names.add(normalized_name)
             clean_names.append(clean_name)
 
+        if authorize:
+            authorize()
         self._backup_before_change()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if authorize:
+                authorize()
             existing_names = {
                 row["name"].casefold()
                 for row in self.connection.execute("SELECT name FROM employees")
@@ -1280,7 +2490,10 @@ class Store:
                 cursor = self.connection.execute(
                     "INSERT INTO employees(name, active) VALUES (?, 1)", (name,)
                 )
-                person_ids.append(int(cursor.lastrowid))
+                person_id = int(cursor.lastrowid)
+                if not 1 <= person_id < 2**53:
+                    raise ValueError("Yeni personel kimliği güvenle okunamıyor; kayıt yapılmadı.")
+                person_ids.append(person_id)
             self.record_change(
                 "employee.create",
                 f"{len(clean_names)} personel eklendi",
@@ -1305,19 +2518,31 @@ class Store:
     def close_exited_people(self, today: date | None = None) -> list[int]:
         """Çıkış tarihi geçmiş aktif personeli pasife alır (kayıtları silinmez)."""
         limit = (today or date.today()).isoformat()
-        profiles = self.employee_profiles()
-        closed = [
-            person["id"] for person in self.people(active_only=True)
-            if (profiles.get(str(person["id"]), {}).get("exit_date") or "9999") < limit
-        ]
-        if closed:
-            with self.connection:
-                self.connection.executemany("UPDATE employees SET active=0 WHERE id=?", [(item,) for item in closed])
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            profiles = self.employee_profiles()
+            closed = [
+                {"employee_id": person["id"], "name": person["name"],
+                 "exit_date": profiles[str(person["id"])]["exit_date"]}
+                for person in self.people(active_only=True)
+                if (profiles.get(str(person["id"]), {}).get("exit_date") or "9999") < limit
+            ]
+            if closed:
+                self.connection.executemany(
+                    "UPDATE employees SET active=0 WHERE id=?",
+                    [(person["employee_id"],) for person in closed],
+                )
                 self.record_change("people.exit_close", f"Çıkış tarihi geçen {len(closed)} personel pasife alındı",
-                                   {"people": closed})
-        return closed
+                                   {"people": [person["employee_id"] for person in closed], "employees": closed})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return [person["employee_id"] for person in closed]
 
-    def set_person_active(self, person_id: int, active: bool) -> None:
+    def set_person_active(self, person_id: int, active: bool, authorize=None) -> None:
+        if authorize:
+            authorize()
         current = self.connection.execute(
             "SELECT name, active FROM employees WHERE id=?", (person_id,)
         ).fetchone()
@@ -1326,17 +2551,31 @@ class Store:
         if bool(current["active"]) == active:
             return
         self._backup_before_change()
-        with self.connection:
-            cursor = self.connection.execute(
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            current = self.connection.execute(
+                "SELECT name, active FROM employees WHERE id=?", (person_id,)
+            ).fetchone()
+            if current is None:
+                raise ValueError("Personel bulunamadı.")
+            previous = bool(current["active"])
+            if previous == active:
+                self.connection.rollback()
+                return
+            self.connection.execute(
                 "UPDATE employees SET active=? WHERE id=?", (int(active), person_id)
             )
             self.record_change(
                 "employee.status",
                 f"{current['name']} {'etkinleştirildi' if active else 'arşivlendi'}",
-                {"employee_id": person_id, "active": active},
+                {"employee_id": person_id, "previous_active": previous, "active": active},
             )
-        if cursor.rowcount == 0:
-            raise ValueError("Personel bulunamadı.")
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
 
     def person_record_summary(self, person_id: int) -> dict[str, int]:
         key = str(person_id)
@@ -1371,12 +2610,39 @@ class Store:
         return (key in (payload.get("deductions") or {}) or key in (payload.get("overtime") or {})
                 or any(person_id in (roster.get(name) or []) for name in ("added", "removed", "order")))
 
-    def delete_person(self, person_id: int, force: bool = False) -> dict[str, Any]:
+    def _check_person_deletion(self, person_id: int, force: bool) -> tuple[Any, dict[str, int]]:
         current = self.connection.execute(
             "SELECT name FROM employees WHERE id=?", (person_id,)
         ).fetchone()
         if current is None:
             raise ValueError("Personel bulunamadı.")
+        try:
+            templates = self.schedule_templates()
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Vardiya şablonları okunamıyor; personel silinmedi.") from exc
+        if (not isinstance(templates, list) or any(
+                not isinstance(template, dict) or not isinstance(template.get("entries"), list)
+                or any(not isinstance(entry, dict) or type(entry.get("employee_id")) is not int
+                       or entry["employee_id"] < 1
+                       for entry in template["entries"])
+                for template in templates)):
+            raise ValueError("Vardiya şablonları okunamıyor; personel silinmedi.")
+        if any(entry["employee_id"] == person_id for template in templates for entry in template["entries"]):
+            raise ValueError("Bu personel vardiya şablonunda kullanılıyor; önce şablonu düzenleyin veya personeli pasife alın.")
+        import open_shifts
+        if open_shifts.mentions_employee(self, person_id):
+            raise ValueError("Bu personele bağlı açık vardiya başvurusu var; kaydı korumak için personeli pasife alın.")
+        import task_points
+        if task_points.mentions_employee(self, person_id):
+            raise ValueError("Bu personele bağlı görev noktası ataması var; kaydı korumak için personeli pasife alın.")
+        if self.connection.execute(
+            "SELECT 1 FROM pdks_event_reviews WHERE employee_id=? LIMIT 1", (person_id,)
+        ).fetchone():
+            raise ValueError("Bu personele bağlı PDKS olay incelemesi var; kaydı korumak için personeli pasife alın.")
+        if self.connection.execute(
+            "SELECT 1 FROM operations_training_plans WHERE employee_id=? LIMIT 1", (person_id,)
+        ).fetchone():
+            raise ValueError("Bu personele bağlı eğitim planı geçmişi var; kaydı korumak için personeli pasife alın.")
         if self.connection.execute(
             "SELECT 1 FROM linked_leave_requests WHERE employee_id=? LIMIT 1", (person_id,)
         ).fetchone() or self.connection.execute(
@@ -1402,9 +2668,69 @@ class Store:
             touched |= {row["period"] for row in self.connection.execute("SELECT period, payload FROM attendance_months")
                         if self._attendance_payload_mentions(json.loads(row["payload"]), person_id, key)}
             self.assert_periods_unlocked(touched)
+        return current, summary
+
+    def _person_deletion_token(self, person_id: int) -> str:
+        person = self.connection.execute("SELECT * FROM employees WHERE id=?", (person_id,)).fetchone()
+        if person is None:
+            raise ValueError("Personel bulunamadı.")
+        key = str(person_id)
+        schedules = [dict(row) for row in self.connection.execute(
+            "SELECT period, payload, revision FROM schedule_months ORDER BY period")
+            if any(isinstance(entry, dict) and entry.get("employee_id") == person_id
+                   for entry in json.loads(row["payload"]))]
+        attendance = [dict(row) for row in self.connection.execute(
+            "SELECT period, payload, revision FROM attendance_months ORDER BY period")
+            if self._attendance_payload_mentions(json.loads(row["payload"]), person_id, key)]
+        events = [dict(row) for row in self.connection.execute(
+            "SELECT * FROM attendance_events WHERE employee_id=? ORDER BY id", (person_id,))]
+        openings = [dict(row) for row in self.connection.execute(
+            "SELECT * FROM employee_balance_openings WHERE employee_id=? ORDER BY year", (person_id,))]
+        data = {"person": dict(person), "profile": self.employee_profiles().get(key),
+                "schedule": schedules, "attendance": attendance, "events": events, "openings": openings}
+        encoded = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def person_deletion_preview(self, person_id: int) -> dict[str, Any]:
+        self.connection.execute("BEGIN")
+        try:
+            records = self.person_record_summary(person_id)
+            token = self._person_deletion_token(person_id)
+            name = self.connection.execute("SELECT name FROM employees WHERE id=?", (person_id,)).fetchone()["name"]
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        return {"name": name, "records": records, "confirmation": token}
+
+    def _validate_person_deletion_confirmation(self, person_id: int, confirmation: Any) -> None:
+        if (not isinstance(confirmation, str) or not re.fullmatch(r"[0-9a-f]{64}", confirmation)
+                or not secrets.compare_digest(confirmation, self._person_deletion_token(person_id))):
+            raise PersonDeletionChanged("Personel veya kayıtları değişti; silme bilgilerini yenileyip tekrar onaylayın.")
+
+    def delete_person(self, person_id: int, force: bool = False,
+                      confirmation: str | None = None, authorize=None) -> dict[str, Any]:
+        if authorize:
+            authorize()
+        data_version = self.connection.execute("PRAGMA data_version").fetchone()[0]
+        self._check_person_deletion(person_id, force)
+        if force:
+            self._validate_person_deletion_confirmation(person_id, confirmation)
+        key = str(person_id)
         self._backup_before_change()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if authorize:
+                authorize()
+            current, summary = self._check_person_deletion(person_id, force)
+            if force and self.connection.execute("PRAGMA data_version").fetchone()[0] != data_version:
+                raise ValueError("Kayıtlar silme sırasında değişti; personel bilgilerini yenileyip tekrar deneyin.")
+            import attendance_period_reviews
+            if any(person["id"] == person_id for item in attendance_period_reviews.publications(self)
+                   for person in item["people"]):
+                raise ValueError("Bu personele bağlı dönemlik puantaj teyidi var; kaydı korumak için personeli pasife alın.")
+            if force:
+                self._validate_person_deletion_confirmation(person_id, confirmation)
             for row in list(self.connection.execute("SELECT period, payload FROM schedule_months")):
                 entries = json.loads(row["payload"])
                 kept = [entry for entry in entries
@@ -1573,7 +2899,19 @@ class Store:
         row = self.connection.execute(
             "SELECT payload FROM app_settings WHERE name='locked_periods'"
         ).fetchone()
-        return sorted(json.loads(row["payload"])) if row else []
+        if not row:
+            return []
+        try:
+            periods = json.loads(row["payload"])
+            if not isinstance(periods, list) or not all(isinstance(item, str) for item in periods):
+                raise ValueError
+            for item in periods:
+                scheduling.validate_month(item)
+            if len(periods) != len(set(periods)):
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Kilitli dönem listesi okunamıyor; kayıtlar değiştirilmedi.") from exc
+        return sorted(periods)
 
     def assert_periods_unlocked(self, periods) -> None:
         locked = set(self.locked_periods())
@@ -1592,21 +2930,26 @@ class Store:
             cursor = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
         self.assert_periods_unlocked(periods)
 
-    def set_period_locked(self, month: str, locked: bool, reason: str = "") -> None:
+    def set_period_locked(self, month: str, locked: bool, reason: str = "", *,
+                          authorize=None, require_archive: bool = False) -> bool:
         if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
             raise ValueError("Arşiv ayı geçersiz.")
         if not isinstance(locked, bool):
             raise ValueError("Dönem kilit durumu geçersiz.")
+        if authorize:
+            authorize()
         self._backup_before_change()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
-            row = self.connection.execute(
-                "SELECT payload FROM app_settings WHERE name='locked_periods'"
-            ).fetchone()
-            periods = set(json.loads(row["payload"])) if row else set()
-            if bool(month in periods) == locked:
+            if authorize:
+                authorize()
+            if require_archive and not any(item["month"] == month for item in self.archive_months()):
+                raise ValueError("Bu ay için arşiv kaydı bulunamadı.")
+            periods = set(self.locked_periods())
+            previous_locked = month in periods
+            if previous_locked == locked:
                 self.connection.commit()
-                return
+                return False
             if locked:
                 periods.add(month)
             else:
@@ -1620,19 +2963,22 @@ class Store:
                 "archive.period_lock",
                 f"{month} dönemi {'kilitlendi' if locked else 'kilidi açıldı'}"
                 + (f" — gerekçe: {reason}" if reason else ""),
-                {"month": month, "locked": locked, "reason": reason},
+                {"month": month, "previous_locked": previous_locked, "locked": locked, "reason": reason},
             )
             self.connection.commit()
+            return True
         except Exception:
             self.connection.rollback()
             raise
 
     def matching_archive_months(
         self, kind: str, month: str = "", employee: str = "",
-        section: str = "", record_type: str = "",
+        section: str = "", record_type: str = "", *, employee_id_filter: int | None = None,
     ) -> list[str]:
         if kind not in ("schedule", "attendance"):
             raise ValueError("Arşiv türü geçersiz.")
+        if employee_id_filter is not None and (type(employee_id_filter) is not int or employee_id_filter < 1):
+            raise ValueError("Personel seçimi geçersiz.")
         filters = [value.strip().casefold() for value in (employee, section, record_type)]
         employee_filter, section_filter, type_filter = filters
         if any(len(value) > 80 for value in (*filters, month)):
@@ -1665,6 +3011,8 @@ class Store:
             record_day: str, code: str, record_kind: str,
         ) -> bool:
             if month and not period.startswith(month):
+                return False
+            if employee_id_filter is not None and employee_id != employee_id_filter:
                 return False
             name = people.get(employee_id, "")
             if employee_filter and employee_filter not in name.casefold():
@@ -1797,12 +3145,17 @@ class Store:
         merge_attendance_codes: bool = False,
         attendance_restore: tuple[str, int, str] | None = None,
         prepare_payload=None,
+        authorize=None,
     ) -> str | None:
         revision = secrets.token_hex(16)
         self.assert_periods_unlocked([month])
+        if authorize:
+            authorize()
         self._backup_before_change()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if authorize:
+                authorize()
             self.assert_periods_unlocked([month])
             row = self.connection.execute(
                 f"SELECT payload, revision FROM {table} WHERE period=?", (month,)
@@ -1879,9 +3232,11 @@ class Store:
         return revision
 
     def save_schedule_month(
-        self, month: str, entries: list[dict[str, Any]], expected_revision: str
+        self, month: str, entries: list[dict[str, Any]], expected_revision: str, *,
+        prepare_payload=None, authorize=None,
     ) -> str | None:
-        return self._save_month("schedule_months", month, entries, expected_revision)
+        return self._save_month("schedule_months", month, entries, expected_revision,
+                                prepare_payload=prepare_payload, authorize=authorize)
 
     def save_schedule_months(self, months: dict[str, dict[str, Any]], *,
                              merge_independent: bool = False, exact: bool = False) -> dict[str, str] | None:
@@ -2132,16 +3487,65 @@ class Store:
         ).fetchone()
         return json.loads(row["payload"]) if row else []
 
-    def save_schedule_templates(self, templates: list[dict[str, Any]]) -> None:
+    def save_schedule_templates(self, templates: list[dict[str, Any]], authorize=None) -> None:
+        def summarize(items: Any) -> list[dict[str, Any]]:
+            if not isinstance(items, list) or len(items) > 30:
+                raise ValueError("Vardiya şablonları okunamıyor.")
+            if any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                   or not item["id"] or not isinstance(item.get("name"), str)
+                   or not isinstance(item.get("entries"), list) or len(item["entries"]) > 27
+                   or any(not isinstance(entry, dict) for entry in item["entries"]) for item in items):
+                raise ValueError("Vardiya şablonları okunamıyor.")
+            if len({item["id"] for item in items}) != len(items):
+                raise ValueError("Vardiya şablonları okunamıyor.")
+            return [{"id": item["id"], "name": item["name"], "rows": len(item["entries"])}
+                    for item in items]
+
+        after = summarize(templates)
         encoded = json.dumps(templates, ensure_ascii=False, separators=(",", ":"))
+        if authorize:
+            authorize()
         self._backup_before_change()
-        with self.connection:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            person_ids = {person["id"] for person in self.people()}
+            if any(type(entry.get("employee_id")) is not int or entry["employee_id"] not in person_ids
+                   for template in templates for entry in template["entries"]):
+                raise ValueError("Vardiya şablonundaki personel değişti; kaydetmeden önce yeniden inceleyin.")
+            section_settings = self._setting("schedule_sections", None)
+            try:
+                sections = scheduling.normalize_schedule_sections(
+                    section_settings if section_settings is not None else list(scheduling.DEFAULT_SCHEDULE_SECTIONS))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Bölüm ayarları okunamıyor; vardiya şablonu kaydedilmedi.") from exc
+            capacities = {item["name"]: min(scheduling.MAX_SECTION_ROWS,
+                                           item["rows"] + scheduling.EXTRA_SECTION_ROWS) for item in sections}
+            if any(not isinstance(entry.get("section"), str)
+                   or type(entry.get("slot")) is not int or entry["slot"] < 1
+                   or entry["slot"] > capacities.get(entry.get("section"), 0)
+                   for template in templates for entry in template["entries"]):
+                raise ValueError("Vardiya şablonundaki bölüm veya satır değişti; yeniden inceleyin.")
+            try:
+                previous = self.schedule_templates()
+                before = summarize(previous)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Önceki vardiya şablonları okunamıyor; değişiklik kaydedilmedi.") from exc
+            old_entries = {item["id"]: item["entries"] for item in previous}
+            modified = [item["id"] for item in templates
+                        if item["id"] in old_entries and item["entries"] != old_entries[item["id"]]]
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('schedule_templates', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
                 (encoded,),
             )
-            self.record_change("settings.schedule_templates", "Haftalık vardiya şablonları güncellendi")
+            self.record_change("settings.schedule_templates", "Haftalık vardiya şablonları güncellendi",
+                               {"before": before, "after": after, "modified_entries": modified})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
 
     def schedule_validation_settings(self) -> dict[str, float]:
         row = self.connection.execute(
@@ -2149,15 +3553,27 @@ class Store:
         ).fetchone()
         return json.loads(row["payload"]) if row else {"minimum_rest_hours": 0.0}
 
-    def save_schedule_validation_settings(self, settings: dict[str, float]) -> None:
+    def save_schedule_validation_settings(self, settings: dict[str, float], authorize=None) -> None:
+        if authorize:
+            authorize()
         self._backup_before_change()
-        with self.connection:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            previous = scheduling.normalize_schedule_validation_settings(self.schedule_validation_settings())
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('schedule_validation_settings', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
                 (json.dumps(settings, ensure_ascii=False),),
             )
-            self.record_change("settings.schedule_validation", "Vardiya kontrol ayarları güncellendi")
+            self.record_change("settings.schedule_validation", "Vardiya kontrol ayarları güncellendi",
+                               {"previous_rest_hours": previous["minimum_rest_hours"],
+                                "rest_hours": settings["minimum_rest_hours"]})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
 
     def overtime_settings(self, month: str | None = None) -> dict[str, Any]:
         if month is not None:
@@ -2175,18 +3591,33 @@ class Store:
         settings.setdefault("break_rules", [])
         return settings
 
-    def save_overtime_settings(self, settings: dict[str, Any]) -> None:
+    def save_overtime_settings(self, settings: dict[str, Any], authorize=None) -> None:
+        if authorize:
+            authorize()
         self._backup_before_change()
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            if authorize:
+                authorize()
             if self._setting("overtime_rule_versions", {}):
                 raise ValueError("Sürümlü mesai kuralı etkin; yeni bir yürürlük ayı seçin.")
+            row = self.connection.execute(
+                "SELECT payload FROM app_settings WHERE name='overtime_settings'"
+            ).fetchone()
+            try:
+                previous = scheduling.normalize_overtime_settings(
+                    json.loads(row["payload"]) if row else {"weekly_limit_hours": 0.0, "week_start": 0}
+                )
+            except (ValueError, TypeError) as exc:
+                raise ValueError("Önceki fazla mesai ayarları okunamıyor; kayıt değiştirilmedi.") from exc
+            current = scheduling.normalize_overtime_settings(settings)
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('overtime_settings', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
                 (json.dumps(settings, ensure_ascii=False),),
             )
-            self.record_change("settings.overtime", "Fazla mesai kuralları güncellendi")
+            self.record_change("settings.overtime", "Fazla mesai kuralları güncellendi",
+                               {"before": previous, "after": current})
             self.connection.commit()
         except Exception:
             self.connection.rollback()
@@ -2232,11 +3663,13 @@ class Store:
         overtime = round(float(overtime_hours), 2)
         self._backup_before_change()
         with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
             previous = self.connection.execute(
-                "SELECT annual_leave_days FROM employee_balance_openings WHERE employee_id=? AND year=?",
+                "SELECT annual_leave_days, overtime_hours FROM employee_balance_openings WHERE employee_id=? AND year=?",
                 (employee_id, year),
             ).fetchone()
             previous_leave = float(previous["annual_leave_days"]) if previous else None
+            previous_overtime = float(previous["overtime_hours"]) if previous else None
             actor = self.actor or self.user_name()
             occurred_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             self.connection.execute(
@@ -2263,6 +3696,8 @@ class Store:
                     "employee_id": employee_id, "year": year,
                     "previous_annual_leave_days": previous_leave,
                     "annual_leave_days": leave,
+                    "previous_overtime_hours": previous_overtime,
+                    "overtime_hours": overtime,
                 },
             )
         return {"annual_leave_days": leave, "overtime_hours": overtime}
@@ -2277,12 +3712,25 @@ class Store:
         encoded = json.dumps(profiles, ensure_ascii=False, separators=(",", ":"))
         self._backup_before_change()
         with self.connection:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                previous = self.import_profiles()
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError("Önceki içe aktarma profilleri okunamıyor; ayar değiştirilmedi.") from exc
+            if (not isinstance(previous, list) or len(previous) > 50 or any(
+                    not isinstance(profile, dict) or not isinstance(profile.get("id"), str)
+                    or not profile["id"] or not isinstance(profile.get("name"), str)
+                    or not isinstance(profile.get("mapping"), dict) for profile in previous)
+                    or len({profile["id"] for profile in previous}) != len(previous)):
+                raise ValueError("Önceki içe aktarma profilleri okunamıyor; ayar değiştirilmedi.")
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('import_profiles', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
                 (encoded,),
             )
-            self.record_change("settings.import_profiles", "İçe aktarma profilleri güncellendi")
+            self.record_change("settings.import_profiles", "İçe aktarma profilleri güncellendi",
+                               {"before": previous, "after": profiles})
 
     def form_draft(self) -> dict[str, Any] | None:
         row = self.connection.execute(
@@ -2311,19 +3759,34 @@ class Store:
         ).fetchone()
         return json.loads(row["payload"]) if row else {"sheets": {}, "quick_colors": {}}
 
-    def save_workbook_settings(self, settings: dict[str, Any]) -> None:
-        previous = self.workbook_settings().get("sheets", {})
-        versions = self.template_versions()
-        stamp = datetime.now().isoformat(timespec="seconds")
-        for key in set(previous) | set(settings.get("sheets", {})):
-            if ":template:" not in key or previous.get(key) == settings["sheets"].get(key):
-                continue
-            if key in previous:
-                history = versions.setdefault(key, [])
-                history.insert(0, {"saved_at": stamp, "sheet": previous[key]})
-                del history[20:]
+    def save_workbook_settings(self, settings: dict[str, Any], authorize=None) -> None:
+        if authorize:
+            authorize()
         self._backup_before_change()
         with self.connection:
+            if not self.connection.in_transaction:
+                self.connection.execute("BEGIN IMMEDIATE")
+            if authorize:
+                authorize()
+            previous_settings = self.workbook_settings()
+            if not isinstance(previous_settings, dict) or any(
+                not isinstance(previous_settings.get(key, {}), dict) for key in ("sheets", "quick_colors")
+            ):
+                raise ValueError("Önceki çalışma kitabı ayarları okunamıyor; ayar değiştirilmedi.")
+            previous = previous_settings.get("sheets", {})
+            previous_colors = previous_settings.get("quick_colors", {})
+            current_sheets = settings.get("sheets", {})
+            current_colors = settings.get("quick_colors", {})
+            missing = object()
+            versions = self.template_versions()
+            stamp = datetime.now().isoformat(timespec="seconds")
+            for key in set(previous) | set(current_sheets):
+                if ":template:" not in key or previous.get(key) == current_sheets.get(key):
+                    continue
+                if key in previous:
+                    history = versions.setdefault(key, [])
+                    history.insert(0, {"saved_at": stamp, "sheet": previous[key]})
+                    del history[20:]
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('workbook_settings', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
@@ -2334,7 +3797,14 @@ class Store:
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
                 (json.dumps(versions, ensure_ascii=False),),
             )
-            self.record_change("settings.workbook", "Çalışma kitabı ayarları güncellendi")
+            self.record_change("settings.workbook", "Çalışma kitabı ayarları güncellendi", {
+                "previous_sheets": len(previous), "sheets": len(current_sheets),
+                "changed_sheets": sum(previous.get(key, missing) != current_sheets.get(key, missing)
+                                      for key in set(previous) | set(current_sheets)),
+                "previous_colors": len(previous_colors), "colors": len(current_colors),
+                "changed_colors": sum(previous_colors.get(key, missing) != current_colors.get(key, missing)
+                                      for key in set(previous_colors) | set(current_colors)),
+            })
 
     def template_versions(self) -> dict[str, list[dict[str, Any]]]:
         row = self.connection.execute(
@@ -2342,13 +3812,44 @@ class Store:
         ).fetchone()
         return json.loads(row["payload"]) if row else {}
 
-    def save_quick_entries(self, entries: list[dict[str, str]]) -> None:
-        encoded = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+    def save_quick_entries(self, entries: list[dict[str, str]], authorize=None) -> None:
+        entries = scheduling.normalize_quick_entries(entries)
+        if authorize:
+            authorize()
         self._backup_before_change()
-        with self.connection:
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            try:
+                previous = self.quick_entries()
+                scheduling.normalize_quick_entries(previous)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Önceki hızlı girişler okunamıyor; değişiklik kaydedilmedi.") from exc
             self.connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('quick_entries', ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload",
-                (encoded,),
+                (json.dumps(entries, ensure_ascii=False, separators=(",", ":")),),
             )
-            self.record_change("settings.quick_entries", "Hızlı giriş seçenekleri güncellendi")
+            self.record_change("settings.quick_entries", "Hızlı giriş seçenekleri güncellendi",
+                               {"before": previous, "after": entries})
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+
+
+class ReadOnlySettingsStore:
+    _setting = Store._setting
+    _user_records = Store._user_records
+    users = Store.users
+
+    def __init__(self, path: str | Path):
+        self.connection = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
+        self.connection.row_factory = sqlite3.Row
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        self.connection.close()

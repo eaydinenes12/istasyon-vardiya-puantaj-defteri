@@ -115,6 +115,17 @@ class UsabilityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             usability.bulk_check(self.store, {"month": self.month, "months": months})
 
+    def test_bulk_check_preserves_cycle_value_for_preview_explanation(self):
+        payload = self.schedule_payload()
+        item = {"kind": "work", "start": "08:00", "end": "16:00", "attendance_code": "G.Ç",
+                "shift_label": "Gündüz", "shift_type": "day", "fill_color": "#ffffff"}
+        payload["snapshot"]["entries"][0]["days"]["2026-11-02"] = item
+        months = {period: {"revision": "", "entries": payload["snapshot"]["entries"] if period == self.month else []}
+                  for period in scheduling.adjacent_months(self.month)}
+        result = usability.bulk_check(self.store, {"month": self.month, "months": months})
+        self.assertEqual(result["months"][self.month]["entries"][0]["days"]["2026-11-02"], item)
+        self.assertFalse(result["persisted"])
+
     def test_bulk_replan_preserves_protected_assignment_and_reports_staffing_gap(self):
         ada, bora = self.store.add_people(["Korunan Plan Ada", "Korunan Plan Bora"])
         day = "2026-11-02"

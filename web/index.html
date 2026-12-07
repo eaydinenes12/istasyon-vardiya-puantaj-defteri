@@ -84,6 +84,7 @@
               <h2 id="backup-title">Yedekler</h2>
               <button id="create-backup" class="button button-outline" type="button">Şimdi yedekle</button>
             </div>
+            <p id="backup-operation-result" role="status" aria-live="polite"></p>
             <p>Her gün ilk veri değişikliğinden önce otomatik yedek alınır. Geri yüklemeden önce mevcut veriler de ayrıca yedeklenir.</p>
             <form class="user-name-form backup-retention-form" id="backup-retention-form">
               <label for="backup-keep-input">Saklanacak otomatik yedek sayısı</label>
@@ -91,6 +92,18 @@
               <button class="button button-outline" type="submit">Kaydet</button>
               <small id="backup-keep-help">0 = sınırsız. En az 7. Yalnız en eski otomatik yedekler silinir; elle alınan ve geri yükleme öncesi yedeklere dokunulmaz.</small>
             </form>
+            <details>
+              <summary>Günlük / haftalık / aylık saklama denemesi</summary>
+              <p>Bu yalnız önizlemedir: ayar kaydedilmez ve hiçbir yedek silinmez. Mevcut otomatik yedek sayısı ayarı değişmez. Yedekler değişirse önizlemeyi yeniden çalıştırın.</p>
+              <form class="user-name-form backup-retention-form" id="backup-tier-preview-form">
+                <label>Gün <input name="days" type="number" min="0" max="3650" step="1" value="7" required></label>
+                <label>Hafta <input name="weeks" type="number" min="0" max="520" step="1" value="4" required></label>
+                <label>Ay <input name="months" type="number" min="0" max="120" step="1" value="12" required></label>
+                <button class="button button-outline" type="submit">Önizle</button>
+                <small>Bugün dahil son günlerde tüm yedekler; bu hafta ve bu ay dahil her haftadan ve aydan en yeni yedek seçilir. 0 ilgili katmanı kapatır. En yeni yedek ve tarihi belirsiz veya gelecekteki yedekler korunur.</small>
+              </form>
+              <div id="backup-tier-preview-result" aria-live="polite"></div>
+            </details>
             <div id="backup-list" aria-live="polite"></div>
           </section>
           <section class="backup-manager" aria-labelledby="history-title">
@@ -167,6 +180,7 @@
       </section>
       <section id="schedule-view" class="view active" aria-labelledby="schedule-title">
         <h1 id="schedule-title" class="sr-only">Vardiya Listesi</h1>
+        <p id="schedule-presence" class="controls-hint" role="status" aria-live="polite" hidden></p>
         <div class="control-strip">
           <details class="period-panel">
             <summary id="schedule-period-label">Ay / hafta</summary>
@@ -179,7 +193,7 @@
             <button class="icon-button" id="next-week" type="button" aria-label="Sonraki hafta" title="Sonraki hafta">›</button>
             <button class="button button-light" id="copy-previous-week" type="button" title="Önceki haftanın kayıtlarını bu haftaya kopyala" disabled>Önceki haftayı kopyala</button>
             <button class="button button-light" id="copy-previous-month" type="button" title="Önceki ayın düzenini 4 haftalık döngüyle boş hücrelere kopyala">Önceki aydan doldur</button>
-            <button class="button button-light" id="suggest-week" type="button" title="Bu haftanın boş hücrelerini önceki haftalara göre doldur">Boşları öner</button>
+            <button class="button button-light" id="suggest-week" type="button" title="Ay içindeki seçili günleri ve etkin personel/bölüm filtrelerini kullan; dolu hücreleri ayrıca onaylayarak yeniden hesapla">Kısmi yeniden planla</button>
           </div>
             </div>
           </details>
@@ -345,6 +359,7 @@
 
       <section id="attendance-view" class="view" aria-labelledby="attendance-title">
         <h1 id="attendance-title" class="sr-only">Puantaj Listesi</h1>
+        <p id="attendance-presence" class="controls-hint" role="status" aria-live="polite" hidden></p>
         <div class="control-strip attendance-controls">
           <details class="period-panel">
             <summary id="attendance-period-label">Ay seçimi</summary>
@@ -540,7 +555,7 @@
     </section>
     <section class="report-block" aria-labelledby="person-report-title">
       <h3 id="person-report-title">Personel aylık özeti (PDF)</h3>
-      <p class="reports-note">Takvim görünümünde günlük kodlar, gün dağılımı, saatler, yıllık izin bakiyesi ve imza alanları. Tüm personel seçilirse her kişi ayrı sayfadır.</p>
+      <p class="reports-note">Takvim görünümünde günlük kodlar, gün dağılımı, saatler, yıllık izin bakiyesi ve imza alanları. Her kişi için ayrı özet hazırlanır; sığmayan bilgiler devam sayfasında yer alır.</p>
       <div class="report-actions">
         <label class="report-person"><span>Personel</span><select id="report-person"></select></label>
         <button class="button button-primary" type="button" id="report-person-pdf">PDF kaydet</button>
@@ -653,6 +668,7 @@
       <div><h2 id="guide-title">Başlangıç rehberi</h2><p>Vardiyadan puantaja temel çalışma sırası.</p></div>
       <button class="icon-button dialog-close" type="button" data-close-dialog="guide-dialog" aria-label="Kapat">×</button>
     </div>
+    <p id="guide-context" hidden></p>
     <ol class="guide-steps">
       <li><strong>Personel ekleyin.</strong> Vardiya ekranındaki Personel bölümünden tek tek veya toplu listeyle çalışanları ekleyin.</li>
       <li><strong>Vardiyayı planlayın.</strong> Boş satırda personeli seçin; güne tıklayıp saatli vardiya, haftalık izin veya uygun durumu işleyin. Gerekirse toplu atama ve haftalık şablonu kullanın.</li>

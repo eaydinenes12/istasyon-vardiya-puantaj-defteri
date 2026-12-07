@@ -1052,7 +1052,7 @@
     showExtras(dialog);
     const embedded = dialog.matches(".hub-embedded, .hub-floating");
     dialog.onclose = () => {
-      if (embedded) return;
+      if (embedded || dialog.open || dialog._extrasFocusGuard?.moved) return;
       const target = trigger?.isConnected && trigger.getClientRects().length && trigger !== document.body
         ? trigger : brand || toolsButton;
       target?.focus({ preventScroll: true });
@@ -1235,7 +1235,7 @@
     showExtras(dialog);
     const embedded = dialog.matches(".hub-embedded, .hub-floating");
     dialog.onclose = () => {
-      if (embedded) return;
+      if (embedded || dialog.open || dialog._extrasFocusGuard?.moved) return;
       const target = trigger?.isConnected && trigger.getClientRects().length && trigger !== document.body
         ? trigger : toolsButton;
       target.focus({ preventScroll: true });

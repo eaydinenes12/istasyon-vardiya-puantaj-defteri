@@ -6,6 +6,7 @@ import os
 import base64
 import binascii
 import calendar
+import errno
 import mimetypes
 import re
 import secrets
@@ -32,11 +33,14 @@ import compliance
 import controls
 import payroll
 import analytics
+import custom_reports
+import attendance_period_reviews
 import planning
 import document_import
 import forms
 import reports
 import workspace_tools
+import http_request_safety
 import linked_leave
 import document_workflows
 import output_tracking
@@ -47,9 +51,10 @@ import operations
 import schedule_protection
 import attendance_corrections
 import live_assistant
+import schema_manifest
 import usability
 import version
-from storage import Store
+from storage import Store, ensure_disk_space
 
 
 ATTENDANCE_EVENT_KINDS = {
@@ -59,6 +64,16 @@ ATTENDANCE_EVENT_KINDS = {
 
 def _powershell_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+def _previous_executable(current: Path | None) -> Path | None:
+    if current is None:
+        return None
+    managed = Path(f"{current}.onceki")
+    if managed.is_file():
+        return managed
+    named_backup = current.with_name(f"{current.stem}.onceki{current.suffix}")
+    return named_backup if named_backup.is_file() else managed
 
 
 def _update_powershell_script(
@@ -167,6 +182,11 @@ try {{
         throw "Uygulama işlemi veya EXE dosya kilidi 120 saniye içinde kapanmadı; dosyalar değiştirilmedi."
     }}
 
+    foreach ($image in @($current, $candidate, $previous)) {{
+        if (Test-Path -LiteralPath "$image.schema-inventory.json") {{
+            throw "Şema envanteri bulundu; EXE değiştirilmedi."
+        }}
+    }}
     Assert-ExecutablePair $current $currentManifest $expectedCurrentHash $expectedCurrentManifestHash
     Assert-ExecutablePair $candidate $candidateManifest $expectedCandidateHash $expectedCandidateManifestHash
     [IO.File]::Copy($current, $stageCurrent)
@@ -410,6 +430,9 @@ class ScheduleHTTPServer(ThreadingHTTPServer):
         self.request_exit = None
         self.internal_token = secrets.token_urlsafe(24)
         self.sessions: dict[str, dict] = {}
+        self.absence_simulations = operations.SimulationJobs()
+        import schedule_collaboration
+        self.editing_presence = schedule_collaboration.EditingPresence()
         self.users_cache: tuple[float, bool] | None = None
         self.schedule_normalized_cache = {}
         self.schedule_normalized_cache_lock = threading.Lock()
@@ -442,6 +465,10 @@ class ScheduleHTTPServer(ThreadingHTTPServer):
             self.mail_scheduler_thread.join()
 
 
+class ResponseDeliveryError(Exception):
+    """The client disconnected while an HTTP response was being sent."""
+
+
 class ScheduleRequestHandler(BaseHTTPRequestHandler):
     server: ScheduleHTTPServer
 
@@ -451,14 +478,17 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         print(f"[VardiyaPuantaj] {self.address_string()} {format_string % args}")
 
     def _send(self, body: bytes, content_type: str, status: int = 200, filename: str = "") -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError as exc:
+            raise ResponseDeliveryError(type(exc).__name__) from exc
 
     def _json(self, value, status: int = 200) -> None:
         self._send(
@@ -485,8 +515,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         user = getattr(self, "current_user", None)
         if user:
             store.actor = user["username"]
-        scheduling.set_custom_holidays(store.custom_holidays())
-        scheduling.set_schedule_sections(store.schedule_sections())
+        store.personnel_view_guard = getattr(self, "personnel_view_guard", None)
+        with store._custom_holidays_lock:
+            scheduling.set_custom_holidays(store.custom_holidays())
+        with store._schedule_sections_lock:
+            scheduling.set_schedule_sections(store.schedule_sections())
         return store
 
     def _generate_form(self, payload):
@@ -975,6 +1008,49 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         attendance, entries, _ = self._attendance_for(store, month)
         return attendance, entries
 
+    def _schedule_scenario_metrics(self, store, month, entries, cost_payload):
+        periods = scheduling.adjacent_months(month)
+        all_entries = [
+            entry
+            for period in periods
+            for entry in (entries if period == month else store.schedule_month(period)["entries"])
+        ]
+        people = store.people()
+        names = {int(person["id"]): person["name"] for person in people}
+        profiles = store.employee_profiles()
+        compliance_settings = store.compliance_settings()
+        planning_settings = store.planning_settings()
+        coverage_findings = compliance.staffing_items(
+            month, all_entries, compliance_settings.get("min_staffing", {}),
+            compliance_settings.get("min_staffing_windows", []),
+        )
+        coverage_findings += planning.skill_items(
+            month, all_entries, names, profiles, planning_settings.get("skill_requirements", []),
+        )
+        coverage_configured = bool(
+            compliance_settings.get("min_staffing")
+            or compliance_settings.get("min_staffing_windows")
+            or planning_settings.get("skill_requirements")
+        )
+        fairness = planning.fairness({month: entries}, names, profiles)
+        burdens = [person["burden"] for person in fairness["people"]]
+        fairness_spread = round(max(burdens) - min(burdens), 2) if len(burdens) >= 2 else None
+
+        scenario_attendance = {"overrides": {}, "deductions": {}, "overtime": {}, "roster": {}}
+        staff = self._attendance_staff(store, month, all_entries, scenario_attendance, people, profiles)
+        attendance = scheduling.calculate_attendance(
+            month, all_entries, scenario_attendance["overrides"], staff,
+            scenario_attendance["deductions"], store.overtime_settings(month), scenario_attendance["overtime"],
+        )
+        estimate = operations.cost_simulation(attendance, cost_payload)
+        return {
+            "coverage_warnings": len(coverage_findings),
+            "coverage_configured": coverage_configured,
+            "cost_estimate": None if estimate["missing_rates"] else estimate["totals"]["total"],
+            "missing_rates": estimate["missing_rates"],
+            "fairness_spread": fairness_spread,
+        }
+
     def _payroll_data(self, month):
         with self._store() as store:
             attendance, entries = self._month_attendance(store, month)
@@ -1241,7 +1317,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         f"VARDIYA_PROGRAMI_{month}.pdf",
                         reports.person_program_pdf(month, selected_entries, people),
                     )
-                if any(any(row.get("codes", {}).values()) for row in attendance["rows"]):
+                has_attendance = any(any(row.get("codes", {}).values()) for row in attendance["rows"])
+                if has_attendance:
                     output = Path(temp) / f"PUANTAJ_{month}.xlsx"
                     scheduling.export_attendance_xlsx(output, month, attendance, scheduling.repair_workbook_settings(store.workbook_settings()))
                     package.write(output, output.name)
@@ -1262,6 +1339,38 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 for item in check["items"]
             ] or ["Hata veya uyarı yok."]
             package.writestr(f"DONEM_KONTROLU_{month}.txt", "\ufeff" + "\r\n".join(lines))
+            generated_files = package.namelist()
+            # The tracked ZIP response adds this identity file after packaging.
+            generated_files.append("CIKTI_KIMLIGI.json")
+            missing_files = []
+            if not selected_entries:
+                missing_files.extend(
+                    (f"VARDIYA_LISTESI_{month}.xlsx", f"VARDIYA_PROGRAMI_{month}.pdf")
+                )
+            if not has_attendance:
+                missing_files.extend((
+                    f"PUANTAJ_{month}.xlsx", f"BORDRO_{month}.xlsx",
+                    f"BORDRO_{month}.csv", f"PERSONEL_OZET_{month}.pdf",
+                ))
+            summary_lines = [
+                f"AY SONU PAKETİ {month}",
+                "",
+                "Oluşturulan dosyalar:",
+                *[f"- {name}" for name in generated_files],
+                "",
+                "Oluşturulmayan dosyalar:",
+                *(
+                    [f"- {name} — ilgili dönem kaydı bulunmadığından oluşturulmadı."
+                      for name in missing_files]
+                    if missing_files else ["- Yok."]
+                ),
+                "",
+                "Bu özet, ZIP içindeki dosyaları ve veri bulunmadığı için oluşturulmayan çıktıları listeler.",
+            ]
+            package.writestr(
+                f"PAKET_OZETI_{month}.txt",
+                "\ufeff" + "\r\n".join(summary_lines),
+            )
         return archive.getvalue()
 
     def _check_report(self, store, month: str, attendance: dict, entries: list, balances: dict) -> dict:
@@ -1277,7 +1386,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         extra = compliance.compliance_items(month, history + entries, names, profiles, settings, rest)
         plan = store.planning_settings()
         extra += planning.preference_items(month, entries, names, profiles)
-        extra += planning.skill_items(month, entries, names, profiles, plan["skill_requirements"])
+        extra += planning.skill_items(month, history + entries, names, profiles, plan["skill_requirements"])
         requests = store.leave_requests() + linked_leave.calendar_requests(store, month)
         extra += planning.leave_request_items(month, entries, names, requests, plan["daily_limit"])
         extra += compliance.staffing_items(
@@ -1344,6 +1453,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         day_text = day.isoformat()
         previous = (day - scheduling.timedelta(days=1)).isoformat()
         sections: dict[str, list] = {}
+        shift_choices = []
         off = []
         seen = set()
         for entry in (entry for period in scheduling.adjacent_months(month)
@@ -1362,6 +1472,14 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     overnight = item["end"] < item["start"]
                     if target == previous and not overnight:
                         continue
+                    if (isinstance(entry.get("row_id"), str) and entry["row_id"]
+                            and (target == day_text or item["end"] != "00:00")):
+                        shift_choices.append({
+                            "section": entry.get("section") or "Diğer", "name": person["name"],
+                            "date": target,
+                            "row_id": entry["row_id"], "employee_id": employee_id,
+                            "start": item["start"], "end": item["end"],
+                        })
                     sections.setdefault(entry.get("section") or "Diğer", []).append({
                         "employee_id": employee_id, "name": person["name"], "start": item["start"],
                         "end": item["end"], "label": item.get("shift_label", ""),
@@ -1376,9 +1494,20 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                                    else reports.SCHEDULE_KIND_LABELS.get(item["kind"], item["kind"])),
                     })
         order = {name: index for index, name in enumerate(scheduling.section_names())}
+        handover_schedules = {}
+        can_manage_recurring_templates = (
+            not store.users_enabled() or (self.current_user or {}).get("role") == "admin"
+        )
         return {
             "date": day_text,
             "category": scheduling.attendance_day_category(day),
+            "shift_choices": shift_choices,
+            "checklist_templates": store.handover_checklist_templates(),
+            "can_manage_recurring_templates": can_manage_recurring_templates,
+            "recurring_task_templates": (
+                store.recurring_handover_templates() if can_manage_recurring_templates else []
+            ),
+            "available_sections": list(order) + [name for name in sections if name not in order],
             "sections": [
                 {"name": name, "people": sorted(items, key=lambda item: (item["from_previous"] is False, item["start"], item["name"]))}
                 for name, items in sorted(sections.items(), key=lambda pair: (order.get(pair[0], 99), pair[0]))
@@ -1392,7 +1521,9 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 key=lambda item: item["name"],
             ),
             "notes": [
-                note for note in store.handover_notes(end=day_text)
+                note | ({"shift_link_current": store.handover_shift_is_current(note, handover_schedules)}
+                        if note.get("shift_link") is not None else {})
+                for note in store.handover_notes(end=day_text)
                 if note["status"] != "completed" or note["date"] == day_text
             ],
         }
@@ -1482,7 +1613,10 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
     def _read_update_schema_manifest(executable: Path) -> dict:
         manifest_path = Path(f"{executable}.schema.json")
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.stat().st_size > 4_000_000:
+                raise ValueError("Şema uyumluluk bildirimi çok büyük.")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"),
+                                  object_pairs_hook=schema_manifest.unique_json_keys)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"Şema uyumluluk bildirimi bulunamadı veya okunamadı: {manifest_path.name}.") from exc
         fields = {"format", "version", "executable_sha256", "minimum_schema", "maximum_schema"}
@@ -1503,6 +1637,34 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             raise ValueError(f"Şema bildirimi {executable.name} dosyasıyla eşleşmiyor.")
         return manifest
 
+    @staticmethod
+    def _read_update_schema_inventory(executable: Path) -> dict:
+        inventory_path = Path(f"{executable}.schema-inventory.json")
+        try:
+            if inventory_path.stat().st_size > 4_000_000:
+                raise ValueError("Şema envanteri çok büyük.")
+            manifest = json.loads(inventory_path.read_text(encoding="utf-8"),
+                                  object_pairs_hook=schema_manifest.unique_json_keys)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Şema envanteri bulunamadı veya okunamadı: {inventory_path.name}.") from exc
+        fields = {"format", "version", "executable_sha256", "schema_inventory"}
+        if not isinstance(manifest, dict) or set(manifest) != fields \
+                or manifest["format"] != "vardiya-schema-inventory" \
+                or type(manifest["version"]) is not int or manifest["version"] != 1 \
+                or not isinstance(manifest["executable_sha256"], str) \
+                or not re.fullmatch(r"[a-f0-9]{64}", manifest["executable_sha256"]) \
+                or not schema_manifest.validate_inventory(manifest["schema_inventory"]):
+            raise ValueError(f"Şema envanteri geçersiz: {inventory_path.name}.")
+        if manifest["schema_inventory"]["schema_version"] < 0:
+            raise ValueError(f"Şema envanteri geçersiz: {inventory_path.name}.")
+        digest = hashlib.sha256()
+        with executable.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != manifest["executable_sha256"]:
+            raise ValueError(f"Şema envanteri {executable.name} dosyasıyla eşleşmiyor.")
+        return manifest["schema_inventory"]
+
     def _update_schema_compatibility(self, store, current: Path, candidate: Path) -> dict:
         schema = int(store.connection.execute("PRAGMA user_version").fetchone()[0])
         try:
@@ -1516,9 +1678,16 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if not manifest["minimum_schema"] <= schema <= manifest["maximum_schema"]:
                 return {
                     "compatible": False, "database_schema": schema,
+                    "preview_available": False,
                     "reason": f"{path.name} bu veritabanı şemasını desteklemiyor.",
                 }
-        return {"compatible": True, "database_schema": schema, "reason": ""}
+        inventory_path = Path(f"{candidate}.schema-inventory.json")
+        return {
+            "compatible": True,
+            "database_schema": schema,
+            "preview_available": inventory_path.is_file(),
+            "reason": "",
+        }
 
     def _apply_update(self, rollback: bool = False) -> dict:
         import os
@@ -1527,7 +1696,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             info = self._update_info(store)
             if rollback:
                 current_path = self.server.app_executable
-                previous = Path(f"{current_path}.onceki") if current_path else None
+                previous = _previous_executable(current_path)
                 if previous is None or not previous.is_file():
                     raise ValueError("Geri dönülecek önceki sürüm bulunamadı.")
                 info = {"current": {"path": str(current_path)}, "candidate": {"path": str(previous)}}
@@ -1541,6 +1710,49 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     "Veri şeması uyumluluk ön denetimi başarısız; EXE değiştirilmedi. "
                     + compatibility["reason"]
                 )
+            current_manifest_path = Path(f"{current}.schema.json")
+            candidate_manifest_path = Path(f"{candidate}.schema.json")
+            previous = Path(f"{current}.onceki")
+            previous_manifest_path = Path(f"{previous}.schema.json")
+            for executable in {current, candidate, previous}:
+                inventory = Path(f"{executable}.schema-inventory.json")
+                try:
+                    inventory.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ValueError("Şema envanteri kontrol edilemedi; EXE değiştirilmedi.") from exc
+                raise ValueError(
+                    "Şema envanteri bulunan sürümler uygulama içinden güvenle güncellenemez "
+                    "veya geri alınamaz; EXE değiştirilmedi. Uygulamayı kapatın, mevcut EXE "
+                    "ve şema yan dosyalarını yedekleyin; yalnız özeti doğrulanmış EXE ve ona "
+                    "ait yan dosyaları elle kurun."
+                )
+            current_manifest = self._read_update_schema_manifest(current)
+            candidate_manifest = self._read_update_schema_manifest(candidate)
+            stage_sources = [
+                current, current_manifest_path, candidate, candidate_manifest_path,
+            ]
+            if previous.is_file():
+                stage_sources.append(previous)
+            if previous_manifest_path.is_file():
+                stage_sources.append(previous_manifest_path)
+            requirements_by_device: dict[int, tuple[Path, int]] = {}
+            for directory, required_bytes in (
+                (current.parent, sum(path.stat().st_size for path in stage_sources) + 1024 * 1024),
+                (store.backup_directory.parent, store._backup_space_required()),
+                (Path(tempfile.gettempdir()), 1024 * 1024),
+            ):
+                device = os.stat(directory).st_dev
+                previous_requirement = requirements_by_device.get(device)
+                if previous_requirement is None:
+                    requirements_by_device[device] = (directory, required_bytes)
+                else:
+                    requirements_by_device[device] = (
+                        previous_requirement[0], previous_requirement[1] + required_bytes,
+                    )
+            for directory, required_bytes in requirements_by_device.values():
+                ensure_disk_space(directory, required_bytes, "Uygulama güncellemesi")
             backup = store.create_backup("before-update")
             verified_backup = store.verify_backup(backup["id"])
             if not verified_backup.get("valid"):
@@ -1552,12 +1764,6 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 backup_connection.close()
             if backup_schema != compatibility["database_schema"]:
                 raise ValueError("Güvenlik yedeğinin şeması değişti; EXE değiştirilmedi.")
-        current_manifest_path = Path(f"{current}.schema.json")
-        candidate_manifest_path = Path(f"{candidate}.schema.json")
-        previous = Path(f"{current}.onceki")
-        previous_manifest_path = Path(f"{previous}.schema.json")
-        current_manifest = self._read_update_schema_manifest(current)
-        candidate_manifest = self._read_update_schema_manifest(candidate)
         operation_id = secrets.token_hex(8)
         status_path = Path(tempfile.gettempdir()) / f"vardiya-update-{operation_id}.json"
         script = _update_powershell_script(
@@ -1610,19 +1816,35 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/api/diagnostics/errors":
             operations._require_admin(self)
             with self._store() as store:
-                self._json({"events": store.technical_error_history()})
+                self._json({
+                    "events": store.technical_error_history(),
+                    "startup": store._setting("startup_performance", []),
+                    "startup_status": getattr(self.server, "startup_profile_status", None),
+                })
             return True
         if method == "GET" and path == "/api/health":
             with self._store() as store:
                 result = health.check(store)
                 info = store._setting("app_version", {})
                 executable = self.server.app_executable
-                previous = Path(f"{executable}.onceki") if executable else None
+                previous = _previous_executable(executable)
                 result["rollback_compatibility"] = (
                     self._update_schema_compatibility(store, executable, previous)
                     if executable and executable.is_file() and previous and previous.is_file()
                     else {"compatible": False, "reason": "Önceki EXE veya şema bildirimi bulunamadı."}
                 )
+            diagnostics = getattr(self.server, "mobile_diagnostics", {})
+            service = diagnostics.get("service", {}) if isinstance(diagnostics, dict) else {}
+            status = service.get("status") if isinstance(service, dict) else None
+            if not isinstance(status, str) or status not in {"ok", "info", "warning", "error"}:
+                status = "unknown"
+            result["integrations"].append({
+                "id": "mobile-https",
+                "name": "Mobil HTTPS başlangıç tanısı",
+                "status": status,
+                "message": "Başlangıçta kaydedilen durumdur; mevcut hizmet veya dış ağ erişimi doğrulanmaz.",
+                "latency_measured": False,
+            })
             result["version"] = APP_VERSION
             result["version_info"] = info if isinstance(info, dict) else {}
             result["rollback_available"] = bool(
@@ -1651,13 +1873,19 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 store._write_setting("app_version", info)
             self._json({"ok": True})
             return True
+        if path == "/api/personnel-views" and method in ("GET", "PUT"):
+            import personnel_views
+            with self._store() as store:
+                result = personnel_views.load(store) if method == "GET" else personnel_views.save(store, self._read_json())
+            self._json(result)
+            return True
         if path == "/api/ui-settings" and method in ("GET", "PUT"):
             import ui_settings
             with self._store() as store:
                 if method == "GET":
                     result = ui_settings.load(store)
                 else:
-                    result = ui_settings.save(store, self._read_json())
+                    result = ui_settings.save(store, self._read_json(), authorize=operations._manager_authorizer(self, store))
             self._json({"settings": result})
             return True
         if path == "/api/export-name" and method == "GET":
@@ -1716,9 +1944,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             query = parse_qs(urlparse(self.path).query)
             month = scheduling.validate_month(query.get("month", [""])[0])
             weeks_text = query.get("weeks", [""])[0]
+            if weeks_text and not re.fullmatch(r"[0-9]{1,3}", weeks_text):
+                raise ValueError("Denkleştirme hafta sayısı geçersiz.")
             with self._store() as store:
                 configured = int(store.compliance_settings().get("balancing_weeks") or 0)
-                weeks = int(weeks_text) if weeks_text.isdigit() else (configured or 4)
+                weeks = int(weeks_text) if weeks_text else (configured or 4)
                 first, last = payroll_extras.balancing_period(month, weeks)
                 attendances = {
                     other: self._month_attendance(store, other)[0]
@@ -1735,9 +1965,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     payload = self._read_json()
                     if not isinstance(payload, dict):
                         raise ValueError("Uyarı kuralı isteği geçersiz.")
-                    rules = warning_rules.ignore(store, payload.get("scope"), payload.get("item"))
+                    rules = warning_rules.ignore(
+                        store, payload.get("scope"), payload.get("item"),
+                        authorize=operations._manager_authorizer(self, store))
                 elif path == "/api/warning-rules" and method == "PUT":
-                    rules = warning_rules.save(store, self._read_json())
+                    rules = warning_rules.save(store, self._read_json(), authorize=operations._manager_authorizer(self, store))
                 else:
                     raise ValueError("Uyarı kuralı isteği geçersiz.")
             self._json({"rules": rules})
@@ -1751,7 +1983,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     payload = self._read_json()
                     if set(payload) != {"items"}:
                         raise ValueError("Şablon kitaplığı isteği geçersiz.")
-                    items = ui_settings.save_library(store, payload["items"])
+                    items = ui_settings.save_library(store, payload["items"], authorize=operations._manager_authorizer(self, store))
             self._json({"items": items, "ready": ui_settings.READY_LIBRARY})
             return True
         if method == "GET" and path == "/api/personnel-overview":
@@ -1791,6 +2023,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             raw_id = query.get("employee_id", [""])[0]
             if not raw_id.isdigit():
                 raise ValueError("Personel seçimi geçersiz.")
+            attendance_corrections.validate_safe_employee_id(int(raw_id))
             with self._store() as store:
                 assets = personnel_assets.list_assets(store, int(raw_id))
             self._json({"assets": assets})
@@ -1798,31 +2031,64 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/personnel/bulk":
             payload = self._read_json()
             ids, action = payload.get("ids"), payload.get("action")
-            if (not set(payload) <= {"ids", "action", "value", "force"} or not isinstance(ids, list)
+            if (not set(payload) <= {"ids", "action", "value", "force", "confirmations"} or not isinstance(ids, list)
                     or not 1 <= len(ids) <= 500
                     or any(not isinstance(item, int) or isinstance(item, bool) for item in ids)
+                    or len(set(ids)) != len(ids)
+                    or not isinstance(payload.get("force", False), bool)
                     or action not in ("activate", "deactivate", "delete", "color", "section", "staff_type")):
                 raise ValueError("Toplu personel işlemi geçersiz.")
-            done, blocked = [], []
+            for employee_id in ids:
+                attendance_corrections.validate_safe_employee_id(employee_id)
+            force = payload.get("force", False)
+            confirmations = payload.get("confirmations", {})
+            if force and (action != "delete" or not isinstance(confirmations, dict)
+                          or set(confirmations) != {str(item) for item in ids}
+                          or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                                 for value in confirmations.values())):
+                raise ValueError("Her personel için güncel silme onayı gereklidir.")
+            if not force and "confirmations" in payload:
+                raise ValueError("Silme onayı geçersiz.")
+            done, blocked, previews, errors = [], [], {}, {}
             with self._store() as store:
+                store.history_batch_id = secrets.token_hex(16)
+                authorize = operations._manager_authorizer(self, store)
                 for employee_id in ids:
-                    if action in ("activate", "deactivate"):
-                        store.set_person_active(employee_id, action == "activate")
-                    elif action == "delete":
-                        try:
-                            store.delete_person(employee_id, bool(payload.get("force", False)))
-                        except PermissionError:
+                    try:
+                        if action in ("activate", "deactivate"):
+                            store.set_person_active(employee_id, action == "activate", authorize=authorize)
+                        elif action == "delete":
+                            store.delete_person(employee_id, force, confirmations.get(str(employee_id)), authorize=authorize)
+                        else:
+                            field = {"color": "color_tag", "section": "home_section", "staff_type": "staff_type"}[action]
+                            store.save_employee_profile(employee_id, {field: payload.get("value", "")},
+                                                        authorize=authorize)
+                    except PermissionError:
+                        if action == "delete":
                             blocked.append(employee_id)
+                            try:
+                                previews[str(employee_id)] = store.person_deletion_preview(employee_id)
+                            except ValueError as exc:
+                                errors[str(employee_id)] = str(exc)
                             continue
-                    else:
-                        field = {"color": "color_tag", "section": "home_section", "staff_type": "staff_type"}[action]
-                        store.save_employee_profile(employee_id, {field: payload.get("value", "")})
+                        raise
+                    except ValueError as exc:
+                        blocked.append(employee_id)
+                        errors[str(employee_id)] = str(exc)
+                        continue
                     done.append(employee_id)
-            self._json({"done": done, "blocked": blocked})
+            self._json({"done": done, "blocked": blocked, "previews": previews, "errors": errors})
             return True
         if method == "POST" and path == "/api/update/rollback":
             self._read_json()
-            self._json(self._apply_update(rollback=True))
+            try:
+                result = self._apply_update(rollback=True)
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                self._json({"error": str(exc)}, 507)
+                return True
+            self._json(result)
             return True
         return False
 
@@ -1919,7 +2185,53 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 "errors": sum(item["status"] == "error" for item in steps),
                 "warnings": sum(item["status"] == "warning" for item in steps)}
 
-    def _extra_get(self, path: str, query) -> bool:
+    def _extra_get(self, path: str, query, save_to_desktop: bool = False) -> bool:
+        if path in {"/api/attendance-period-reviews", "/api/attendance-period-reviews/preview"}:
+            with self._store() as store:
+                store.connection.execute("BEGIN")
+                if path.endswith("/preview"):
+                    month = scheduling.validate_month(query.get("month", [""])[0])
+                    result = attendance_period_reviews.preview(self, store, month)
+                else:
+                    result = {"publications": attendance_period_reviews.publications(store)}
+                self._json(result)
+            return True
+        if path == "/api/custom-reports":
+            with self._store() as store:
+                self._json({"reports": custom_reports.definitions(store),
+                            "people": [{"id": person["id"], "name": person["name"], "active": person["active"]}
+                                       for person in store.people()],
+                            "fields": [{"id": key, "label": value} for key, value in custom_reports.FIELDS.items()],
+                            "count_codes": [{"code": "X", "label": "Çalışma · X"}] + [
+                                {"code": code, "label": f"{scheduling.CODE_LABELS[kind]} · {code}"}
+                                for kind, code in scheduling.KIND_CODES.items()]})
+            return True
+        if path in {"/api/custom-reports/run", "/api/custom-reports/xlsx"}:
+            month = scheduling.validate_month(query.get("month", [""])[0])
+            report_id = query.get("id", [""])[0]
+            filters = custom_reports.parse_filters(query)
+            with self._store() as store:
+                store.connection.execute("BEGIN")
+                attendance, _ = self._month_attendance(store, month)
+                comparison = self._month_attendance(store, filters["compare_month"])[0] if "compare_month" in filters else None
+                result = custom_reports.run(store, report_id, month, attendance, filters, comparison)
+                fingerprint = operations._fingerprint(result)
+                if path.endswith("/xlsx"):
+                    if query.get("fingerprint") != [fingerprint]:
+                        raise ValueError("Rapor değişti; dışa aktarmadan önce yeniden çalıştırın.")
+                    content = custom_reports.workbook(result)
+                else:
+                    self._json({**result, "fingerprint": fingerprint})
+            if path.endswith("/xlsx"):
+                filename = f"OZEL_RAPOR_{month}.xlsx"
+                if save_to_desktop:
+                    if self.server.save_form is None:
+                        raise ValueError("Masaüstü kaydetme penceresi kullanılamıyor.")
+                    self._json(self.server.save_form("xlsx", content, filename))
+                else:
+                    self._send(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               filename=filename)
+            return True
         if path == "/api/month-end-check":
             month = scheduling.validate_month(query.get("month", [date.today().strftime("%Y-%m")])[0])
             with self._store() as store:
@@ -1974,6 +2286,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if not raw_id.isdigit():
                 raise ValueError("Personel seçimi geçersiz.")
             employee_id = int(raw_id)
+            attendance_corrections.validate_safe_employee_id(employee_id)
             with self._store() as store:
                 person = next((item for item in store.people() if item["id"] == employee_id), None)
                 if person is None:
@@ -2014,9 +2327,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("Yıl seçimi geçersiz.")
             year = int(raw_year)
             with self._store() as store:
+                custom = store.custom_holidays()
                 self._json({
                     "year": year, "builtin": scheduling.builtin_holidays(year),
-                    "custom": store.custom_holidays(), "labels": scheduling.HOLIDAY_KIND_LABELS,
+                    "custom": custom, "revision": workspace_tools.settings_value_revision(custom),
+                    "labels": scheduling.HOLIDAY_KIND_LABELS,
                     "religious_years": list(scheduling.RELIGIOUS_CALENDAR_YEARS),
                     "religious_known": scheduling.RELIGIOUS_CALENDAR_YEARS[0] <= year <= scheduling.RELIGIOUS_CALENDAR_YEARS[1],
                 })
@@ -2029,13 +2344,27 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             text = query.get("q", [""])[0].strip()
             if len(text) > 60:
                 raise ValueError("Arama metni çok uzun.")
+            offset_text = query.get("offset", ["0"])[0]
+            if not re.fullmatch(r"[0-9]{1,10}", offset_text):
+                raise ValueError("Arama sayfası geçersiz.")
+            offset = int(offset_text)
             key = _search_key(text)
             with self._store() as store:
-                matches = [person for person in store.people() if key and key in _search_key(person["name"])][:8]
-                self._json({"results": [
-                    {**person, "months": store.matching_archive_months("schedule", "", person["name"], "", "")[:24]}
-                    for person in matches
-                ]})
+                store.connection.execute("BEGIN")
+                matches = [person for person in store.people() if key and key in _search_key(person["name"])]
+                schedule_revisions = [tuple(row) for row in store.connection.execute(
+                    "SELECT period, revision FROM schedule_months ORDER BY period"
+                )]
+                page = matches[offset:offset + 8]
+                results = []
+                for person in page:
+                    months = store.matching_archive_months("schedule", employee_id_filter=person["id"])
+                    results.append({**person, "months": months[:24], "months_total": len(months)})
+                next_offset = offset + len(page)
+                response = {"results": results, "total": len(matches),
+                            "next_offset": next_offset if page and next_offset < len(matches) else None,
+                            "people_revision": operations._fingerprint([matches, schedule_revisions])}
+            self._json(response)
             return True
         if path == "/api/backup-mirror":
             with self._store() as store:
@@ -2047,7 +2376,9 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 })
             return True
         if path == "/api/update":
-            with self._store() as store:
+            from storage import ReadOnlySettingsStore
+            with ReadOnlySettingsStore(self.server.data_path) as store:
+                store.connection.execute("BEGIN")
                 self._json(self._update_info(store))
             return True
         return self._controls_get(path, query)
@@ -2058,14 +2389,25 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             "attendance": store.attendance_month(month)["revision"],
         }
 
+    @staticmethod
+    def _pdks_source_revision(saved) -> str:
+        content = json.dumps(saved, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     def _pdks_result(self, store, month: str, tolerance: int) -> dict:
-        saved = store._setting("pdks_records", {}).get(month)
-        if not saved:
+        sources = store._setting("pdks_records", {})
+        controls.validate_pdks_sources(sources)
+        if month not in sources:
             return {"month": month, "imported": None}
-        result = controls.pdks_compare(
-            month, store.schedule_month(month)["entries"], store.people(), saved["records"], tolerance,
-        )
+        saved = sources[month]
+        if (not isinstance(saved, dict) or not isinstance(saved.get("records"), list)
+                or not {"file", "imported_at", "actor"} <= saved.keys()):
+            raise ValueError("Seçilen dönemin PDKS kaynağı geçersiz; kayıtlar değiştirilmedi.")
+        schedule = store.schedule_month(month)
+        result = controls.pdks_compare(month, schedule["entries"], store.people(), saved["records"], tolerance)
+        attendance_corrections.pdks_event_fingerprints(result, saved, schedule["revision"])
         result["imported"] = {key: saved[key] for key in ("file", "imported_at", "actor")}
+        result["source_revision"] = self._pdks_source_revision(saved)
         result["source_health"] = saved.get("source_health")
         result["punch_records"] = saved["records"]
         return result
@@ -2100,19 +2442,38 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/planning/fairness":
             first = scheduling.validate_month(query.get("from", [""])[0])
             last = scheduling.validate_month(query.get("to", [""])[0])
-            months, cursor = [], date.fromisoformat(f"{first}-01")
-            while cursor.strftime("%Y-%m") <= last:
-                months.append(cursor.strftime("%Y-%m"))
-                if len(months) > 12:
-                    raise ValueError("Adil dağılım en fazla 12 ay için hesaplanır.")
-                cursor = (cursor + scheduling.timedelta(days=32)).replace(day=1)
-            if not months:
+            first_year, first_month = map(int, first.split("-"))
+            last_year, last_month = map(int, last.split("-"))
+            first_index = first_year * 12 + first_month - 1
+            last_index = last_year * 12 + last_month - 1
+            if first_index > last_index:
                 raise ValueError("Başlangıç ayı bitiş ayından sonra olamaz.")
+            if last_index - first_index >= 36:
+                raise ValueError("Adil dağılım en fazla 36 ay için hesaplanır.")
+            months = [f"{index // 12:04d}-{index % 12 + 1:02d}"
+                      for index in range(first_index, last_index + 1)]
             with self._store() as store:
+                store.connection.execute("BEGIN")
                 names = {person["id"]: person["name"] for person in store.people()}
                 data = {month: store.schedule_month(month)["entries"] for month in months}
                 profiles = store.employee_profiles()
-            self._json(planning.fairness(data, names, profiles))
+                saved = {row["period"] for row in store.connection.execute(
+                    "SELECT period FROM schedule_months WHERE period >= ? AND period <= ?", (first, last)
+                )}
+            result = planning.fairness(data, names, profiles)
+            result["missing_months"] = [month for month in months if month not in saved]
+            result["empty_months"] = [month for month in months if month in saved and not data[month]]
+            missing_months = set(result["missing_months"])
+            empty_months = set(result["empty_months"])
+            for person in result["people"]:
+                for monthly in person["monthly"]:
+                    monthly["status"] = (
+                        "missing" if monthly["month"] in missing_months
+                        else "empty" if monthly["month"] in empty_months
+                        else "recorded"
+                    )
+            result["religious_calendar_years"] = list(scheduling.RELIGIOUS_CALENDAR_YEARS)
+            self._json(result)
             return True
         if path == "/api/planning/borrowed":
             month = scheduling.validate_month(query.get("month", [""])[0])
@@ -2165,6 +2526,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             exit_day = payroll._date(query.get("exit_date", [""])[0])
             if not raw_id.isdigit() or not exit_day:
                 raise ValueError("Personel ve çıkış tarihi seçin.")
+            attendance_corrections.validate_safe_employee_id(int(raw_id))
             with self._store() as store:
                 balance = self._balance_summary(store, exit_day.strftime("%Y-%m"))
                 person = next((item for item in balance["people"] if item["employee_id"] == int(raw_id)), None)
@@ -2186,6 +2548,29 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             with self._store() as store:
                 self._json(self._pdks_result(store, month, tolerance))
             return True
+        if path == "/api/pdks/event-reviews":
+            operations._require_admin(self)
+            if set(query) != {"month"} or len(query["month"]) != 1:
+                raise ValueError("PDKS olay inceleme sorgusu geçersiz.")
+            with self._store() as store:
+                self._json({"items": attendance_corrections.list_pdks_event_reviews(store, query["month"][0])})
+            return True
+        if path == "/api/pdks/late-imports":
+            with self._store() as store:
+                if not self._has_permission("attendance.write", store):
+                    self._json({"error": "Geç PDKS kayıtlarını görmek için puantaj düzenleme yetkisi gerekir."}, 403)
+                    return True
+                if set(query) == {"month"}:
+                    self._json({
+                        "items": attendance_corrections.list_late_pdks_imports(
+                            store, query["month"][0],
+                        ),
+                    })
+                elif set(query) == {"id"}:
+                    self._json(attendance_corrections.late_pdks_import_details(store, query["id"][0]))
+                else:
+                    raise ValueError("Geç PDKS sorgusu geçersiz.")
+            return True
         if path == "/api/schedule/plan-diff":
             month = scheduling.validate_month(query.get("month", [""])[0])
             with self._store() as store:
@@ -2196,6 +2581,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     "published": {key: published[key] for key in ("at", "actor")} if published else None,
                     "changes": comparison["changes"],
                     "revision": comparison["revision"],
+                    "retention": comparison["retention"],
                 })
             return True
         if path == "/api/approvals":
@@ -2210,31 +2596,46 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if method == "PUT" and path == "/api/compliance-settings":
             payload = self._read_json()
             with self._store() as store:
-                self._json(store.save_compliance_settings(payload))
+                self._json(store.save_compliance_settings(payload, authorize=operations._manager_authorizer(self, store)))
             return True
         if method == "PUT" and path == "/api/planning-settings":
             payload = self._read_json()
             with self._store() as store:
-                self._json(store.save_planning_settings(payload))
+                self._json(store.save_planning_settings(payload, authorize=operations._manager_authorizer(self, store)))
             return True
         if method != "POST":
             return False
         if path == "/api/leave-requests":
             payload = self._read_json()
             with self._store() as store, store.connection:
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
+                store._backup_before_change()
+                store.connection.execute("BEGIN IMMEDIATE")
+                authorize()
                 records = store.leave_requests()
                 action = payload.get("action")
                 if action == "add" and set(payload) == {"action", "request"}:
+                    if len(records) >= 3000:
+                        raise ValueError("İzin talebi kayıt sınırına ulaşıldı; eski kayıtlar silinmedi.")
                     record = planning.normalize_leave_request(payload["request"], {item["id"] for item in store.people()})
+                    attendance_corrections.validate_safe_employee_id(record["employee_id"])
                     record["id"] = secrets.token_hex(6)
                     record["created_at"] = scheduling.datetime.now().isoformat(timespec="seconds")
                     records.append(record)
                     store.record_change("leave_request.add", f"İzin talebi eklendi ({record['start']} – {record['end']})",
-                                        {"employee_id": record["employee_id"], "code": record["code"]})
+                                        {"id": record["id"], "employee_id": record["employee_id"], "code": record["code"],
+                                         "previous_status": None, "status": record["status"]})
                 elif action in ("status", "delete") and set(payload) == ({"action", "id", "status"} if action == "status" else {"action", "id"}):
-                    target = next((item for item in records if item.get("id") == payload["id"]), None)
-                    if target is None:
+                    matches = [item for item in records if item.get("id") == payload["id"]]
+                    if not matches:
                         raise ValueError("İzin talebi bulunamadı.")
+                    if len(matches) > 1:
+                        raise ValueError("İzin talebi kimliği birden fazla kayıtta kullanılıyor; hiçbir kayıt değiştirilmedi.")
+                    target = matches[0]
+                    previous_status = target.get("status")
+                    if not isinstance(previous_status, str) or previous_status not in planning.LEAVE_REQUEST_STATUSES:
+                        previous_status = "unknown"
                     if action == "delete":
                         records.remove(target)
                     else:
@@ -2242,10 +2643,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                             raise ValueError("Talep durumu geçersiz.")
                         target["status"] = payload["status"]
                     store.record_change(f"leave_request.{action}", "İzin talebi güncellendi",
-                                        {"id": payload["id"], "status": payload.get("status")})
+                                        {"id": payload["id"], "previous_status": previous_status,
+                                         "status": payload.get("status")})
                 else:
                     raise ValueError("İzin talebi isteği geçersiz.")
-                store._write_setting("leave_requests", records[-3000:])
+                store._write_setting("leave_requests", records)
             self._json({"ok": True})
             return True
         if path == "/api/import/attendance-excel":
@@ -2293,24 +2695,37 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/sick-reports":
             payload = self._read_json()
             with self._store() as store, store.connection:
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
+                store._backup_before_change()
+                store.connection.execute("BEGIN IMMEDIATE")
+                authorize()
                 records = store._setting("sick_reports", [])
                 if payload.get("action") == "delete" and set(payload) == {"action", "id"}:
+                    matches = [item for item in records if item.get("id") == payload["id"]]
+                    if len(matches) > 1:
+                        raise ValueError("Rapor kimliği birden fazla kayıtta kullanılıyor; hiçbir kayıt silinmedi.")
                     kept = [item for item in records if item.get("id") != payload["id"]]
                     if len(kept) == len(records):
                         raise ValueError("Rapor kaydı bulunamadı.")
                     records = kept
-                    store.record_change("sick_report.delete", "Rapor kaydı silindi", {"id": payload["id"]})
+                    store.record_change("sick_report.delete", "Rapor kaydı silindi",
+                                        {"id": payload["id"], "previous_status": "active", "status": None})
                 elif payload.get("action") == "add" and set(payload) == {"action", "report"}:
+                    if len(records) >= 2000:
+                        raise ValueError("Rapor kayıt sınırına ulaşıldı; eski kayıtlar silinmedi.")
                     record = payroll.normalize_sick_report(payload["report"], {item["id"] for item in store.people()})
+                    attendance_corrections.validate_safe_employee_id(record["employee_id"])
                     record["id"] = secrets.token_hex(6)
                     records.append(record)
                     store.record_change(
                         "sick_report.add", f"Rapor kaydı eklendi ({record['start']} – {record['end']})",
-                        {"employee_id": record["employee_id"], "report_no": record["report_no"]},
+                        {"id": record["id"], "employee_id": record["employee_id"], "report_no": record["report_no"],
+                         "previous_status": None, "status": "active"},
                     )
                 else:
                     raise ValueError("Rapor isteği geçersiz.")
-                store._write_setting("sick_reports", records[-2000:])
+                store._write_setting("sick_reports", records)
             self._json({"ok": True})
             return True
         if path == "/api/leave/carry-over":
@@ -2365,39 +2780,96 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 raise ValueError("PDKS dosyası okunamadı; .xlsx veya .csv kaydedip tekrar deneyin.") from exc
             with self._store() as store:
-                with store.connection:
-                    saved = store._setting("pdks_records", {})
-                    saved[month] = {
-                        "file": Path(payload["filename"]).name[:120],
-                        "imported_at": scheduling.datetime.now().isoformat(timespec="minutes"),
-                        "actor": store.user_name(), "records": records, "source_health": source_health,
-                    }
-                    for old in sorted(saved)[:-6]:
-                        saved.pop(old)
-                    store._write_setting("pdks_records", saved)
-                    store.record_change(
-                        "pdks.import", f"{month} PDKS verisi alındı ({len(records)} kayıt)",
-                        {"month": month, "file": saved[month]["file"]},
-                    )
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
+                store._backup_before_change()
+                connection = store.connection
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    authorize()
+                    if month in store.locked_periods():
+                        result = attendance_corrections.queue_late_pdks_import_in_transaction(
+                            store, month, payload["filename"], records, source_health,
+                        )
+                    else:
+                        controls.validate_pdks_identity(month, store.people(), records)
+                        saved = store._setting("pdks_records", {})
+                        controls.validate_pdks_source_capacity(saved, month)
+                        previous_source, previous_records = controls.pdks_source_count(saved, month)
+                        saved[month] = {
+                            "file": Path(payload["filename"]).name[:120],
+                            "imported_at": scheduling.datetime.now().isoformat(timespec="minutes"),
+                            "actor": store.user_name(), "records": records, "source_health": source_health,
+                        }
+                        store._write_setting("pdks_records", saved)
+                        store.record_change(
+                            "pdks.import", f"{month} PDKS verisi alındı ({len(records)} kayıt)",
+                            {"month": month, "file": saved[month]["file"], "previous_source": previous_source,
+                             "previous_records": previous_records, "records": len(records)},
+                        )
+                        result = None
+                    connection.commit()
+                except Exception:
+                    connection.rollback()
+                    raise
+                if result is not None:
+                    self._json(result)
+                    return True
                 self._json(self._pdks_result(store, month, tolerance))
             return True
         if path == "/api/pdks/clear":
             payload = self._read_json()
-            month = scheduling.validate_month(payload.get("month", "") if set(payload) == {"month"} else "")
-            with self._store() as store, store.connection:
-                saved = store._setting("pdks_records", {})
-                saved.pop(month, None)
-                store._write_setting("pdks_records", saved)
-                store.record_change("pdks.clear", f"{month} PDKS verisi silindi", {"month": month})
+            if not isinstance(payload, dict) or set(payload) != {"month", "source_revision"} \
+                    or not isinstance(payload["source_revision"], str) \
+                    or not re.fullmatch(r"[a-f0-9]{64}", payload["source_revision"]):
+                raise ValueError("PDKS kaynağı doğrulanamadı; ekranı yenileyip tekrar deneyin.")
+            month = scheduling.validate_month(payload["month"])
+            with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
+                store._backup_before_change()
+                with store.connection:
+                    store.connection.execute("BEGIN IMMEDIATE")
+                    authorize()
+                    saved = store._setting("pdks_records", {})
+                    controls.validate_pdks_sources(saved)
+                    current = saved.get(month)
+                    if not current or self._pdks_source_revision(current) != payload["source_revision"]:
+                        raise ValueError("PDKS kaynağı değişti; silinmedi. Ekranı yenileyip tekrar inceleyin.")
+                    previous_source, previous_records = controls.pdks_source_count(saved, month)
+                    saved.pop(month, None)
+                    store._write_setting("pdks_records", saved)
+                    store.record_change("pdks.clear", f"{month} PDKS verisi silindi", {
+                        "month": month, "previous_source": previous_source, "previous_records": previous_records,
+                        "records": None,
+                    })
             self._json({"month": month, "imported": None})
+            return True
+        if path == "/api/pdks/event-reviews":
+            operations._require_admin(self)
+            with self._store() as store:
+                self._json(attendance_corrections.review_pdks_event(
+                    self, store, self._read_json(8192),
+                    authorize=operations._manager_authorizer(self, store)))
+            return True
+        if path == "/api/pdks/late-imports":
+            with self._store() as store:
+                operations._require_admin(self)
+                self._json(attendance_corrections.review_late_pdks_import(
+                    store, self._read_json(8192), authorize=operations._manager_authorizer(self, store),
+                ))
             return True
         if path == "/api/schedule/publish":
             payload = self._read_json()
-            if set(payload) != {"month", "revision"} or not isinstance(payload["revision"], str):
+            if (not isinstance(payload, dict) or set(payload) - {"month", "revision", "retention"}
+                    or not {"month", "revision"}.issubset(payload) or not isinstance(payload["revision"], str)):
                 raise ValueError("Yayın için önizlenen kayıt sürümü gereklidir.")
             month = scheduling.validate_month(payload["month"])
             with self._store() as store:
-                result = operations.publish_in_transaction(store, month, payload["revision"])
+                result = operations.publish_in_transaction(store, month, payload["revision"],
+                                                           retention=payload.get("retention"),
+                                                           authorize=operations._session_authorizer(
+                                                               self, store, "schedule.write"))
                 published = store._setting("published_plans", {})[month]
             self._json({**result, "published": {"at": published["at"], "actor": published["actor"]}})
             return True
@@ -2455,6 +2927,36 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         return self.server.phone
 
     def _extra_write(self, method: str, path: str) -> bool:
+        if method == "POST" and path in {"/api/attendance-period-reviews/publish",
+                                           "/api/attendance-period-reviews/decision"}:
+            payload = self._read_json(8192)
+            with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
+                store._backup_before_change()
+                store.connection.execute("BEGIN IMMEDIATE")
+                with store.connection:
+                    authorize()
+                    if path.endswith("/publish"):
+                        result = attendance_period_reviews.publish(self, store, payload)
+                    else:
+                        attendance_period_reviews.decide(store, payload)
+                        result = {"ok": True}
+                self._json(result)
+            return True
+        if method == "POST" and path == "/api/custom-reports":
+            payload = self._read_json()
+            with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
+                if set(payload) == {"delete"}:
+                    custom_reports.delete(store, payload["delete"], authorize=authorize)
+                    self._json({"ok": True})
+                elif set(payload) == {"id", "expected", "update"}:
+                    self._json({"report": custom_reports.update(store, payload["id"],
+                                                                  payload["expected"], payload["update"], authorize=authorize)})
+                else:
+                    self._json({"report": custom_reports.create(store, payload, authorize=authorize)})
+            return True
         if method == "POST" and path == "/api/analytics/chart-note":
             payload = self._read_json()
             if not isinstance(payload, dict) or set(payload) != {
@@ -2508,7 +3010,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             return True
         if method == "POST" and path == "/api/workspace/settings-import":
             payload = self._read_json()
-            if set(payload) - {"data", "keys", "backup"} or "data" not in payload:
+            if set(payload) - {"data", "keys", "backup", "expected_revision"} or "data" not in payload:
                 raise ValueError("Ayar içe aktarma isteği geçersiz.")
             staged_backup = payload.get("backup")
             keys = payload.get("keys")
@@ -2516,10 +3018,22 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 not isinstance(staged_backup, str) or not isinstance(keys, list) or len(keys) != 1
             ):
                 raise ValueError("Aşamalı ayar aktarımı için doğrulanmış yedek ve tek bir grup seçilmelidir.")
-            with self._store() as store:
-                result = workspace_tools.import_settings(
-                    store, payload["data"], keys, backup_id=staged_backup,
-                )
+            try:
+                with self._store() as store:
+                    result = workspace_tools.import_settings(
+                        store, payload["data"], keys, backup_id=staged_backup,
+                        authorize=operations._manager_authorizer(self, store),
+                        expected_revision=payload.get("expected_revision"),
+                    )
+            except workspace_tools.SettingsImportAuthorizationError as exc:
+                self._json({"error": str(exc)}, 403)
+                return True
+            except workspace_tools.SettingsImportConflictError as exc:
+                self._json({"error": str(exc)}, 409)
+                return True
+            except workspace_tools.SettingsImportError as exc:
+                self._internal_error(method, path, exc, public_message=str(exc))
+                return True
             self._json(result)
             return True
         if method == "POST" and path == "/api/workspace/sample-data":
@@ -2531,11 +3045,18 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             return True
         if method == "POST" and path == "/api/workspace/new-month":
             payload = self._read_json()
-            if set(payload) != {"month", "copy_roster", "fill_pattern", "lock_previous"}:
+            if not isinstance(payload, dict) or set(payload) != {"month", "copy_roster", "fill_pattern", "lock_previous"}:
                 raise ValueError("Yeni ay isteği geçersiz.")
-            with self._store() as store:
-                self._json(workspace_tools.new_month(
-                    store, payload["month"], payload["copy_roster"], payload["fill_pattern"], payload["lock_previous"]))
+            try:
+                with self._store() as store:
+                    result = workspace_tools.new_month(
+                        store, payload["month"], payload["copy_roster"], payload["fill_pattern"],
+                        payload["lock_previous"], authorize=operations._manager_authorizer(self, store),
+                    )
+            except workspace_tools.NewMonthPartialError as exc:
+                self._internal_error(method, path, exc.__cause__ or exc, public_message=str(exc))
+                return True
+            self._json(result)
             return True
         if method == "POST" and path == "/api/workspace/branches":
             payload = self._read_json()
@@ -2557,26 +3078,75 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             phone = self._phone_server()
             self._json(phone.start(port) if payload["action"] == "start" else phone.stop())
             return True
+        if method == "POST" and path == "/api/handover-checklist-templates":
+            payload = self._read_json()
+            with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
+                if set(payload) == {"name", "steps"}:
+                    self._json({"template": store.add_handover_checklist_template(payload["name"], payload["steps"], authorize=authorize)})
+                elif set(payload) == {"delete"}:
+                    store.delete_handover_checklist_template(payload["delete"], authorize=authorize)
+                    self._json({"ok": True})
+                else:
+                    raise ValueError("Görev şablonu isteği geçersiz.")
+            return True
+        if method == "POST" and path == "/api/handover/recurring-templates":
+            operations._require_admin(self)
+            payload = self._read_json()
+            with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
+                if set(payload) == {"name", "section", "shift", "text", "repeat", "checklist"}:
+                    self._json({"template": store.save_recurring_handover_template(payload, authorize=authorize)})
+                elif set(payload) == {"delete"}:
+                    store.delete_recurring_handover_template(payload["delete"], authorize=authorize)
+                    self._json({"ok": True})
+                else:
+                    raise ValueError("Tekrarlanan görev şablonu isteği geçersiz.")
+            return True
+        if method == "POST" and path == "/api/handover/recurring-assignees-preview":
+            operations._require_admin(self)
+            payload = self._read_json()
+            with self._store() as store:
+                self._json(store.suggest_recurring_handover_assignees(payload))
+            return True
+        if method == "POST" and path == "/api/handover/recurring":
+            payload = self._read_json()
+            with self._store() as store:
+                self._json(store.add_recurring_handover_tasks(payload, authorize=operations._manager_authorizer(self, store)))
+            return True
         if method == "POST" and path == "/api/handover":
             payload = self._read_json()
             with self._store() as store:
+                authorize = operations._manager_authorizer(self, store)
                 if isinstance(payload, dict) and "id" in payload:
-                    if set(payload) - {"id", "done", "delete", "status"}:
+                    if set(payload) == {"id", "checklist_index", "checked", "expected_checked"}:
+                        if type(payload["checklist_index"]) is not int:
+                            raise ValueError("Kontrol adımı seçimi geçersiz.")
+                        store.update_handover_note(payload["id"], checklist_index=payload["checklist_index"],
+                                                   checked=payload["checked"], expected_checked=payload["expected_checked"],
+                                                   authorize=authorize)
+                    elif set(payload) == {"id", "receive"} and payload["receive"] is True:
+                        store.update_handover_note(payload["id"], receive=True, authorize=authorize)
+                    elif not set(payload) - {"id", "done", "delete", "status"}:
+                        store.update_handover_note(
+                            payload["id"], payload.get("done"), payload.get("delete") is True,
+                            payload.get("status"), authorize=authorize,
+                        )
+                    else:
                         raise ValueError("Devir notu isteği geçersiz.")
-                    store.update_handover_note(
-                        payload["id"], payload.get("done"), payload.get("delete") is True,
-                        payload.get("status"),
-                    )
                     self._json({"ok": True})
                 else:
-                    self._json({"note": store.add_handover_note(payload)})
+                    self._json({"note": store.add_handover_note(payload, authorize=authorize)})
             return True
         if method == "PUT" and path == "/api/employee-profile":
             payload = self._read_json()
             if set(payload) != {"employee_id", "profile"}:
                 raise ValueError("Personel kartı isteği geçersiz.")
+            attendance_corrections.validate_safe_employee_id(payload["employee_id"])
             with self._store() as store:
-                self._json({"profile": store.save_employee_profile(payload["employee_id"], payload["profile"])})
+                self._json({"profile": store.save_employee_profile(
+                    payload["employee_id"], payload["profile"],
+                    authorize=operations._manager_authorizer(self, store))})
             return True
         if method == "POST" and path == "/api/personnel-assets":
             import personnel_assets
@@ -2584,10 +3154,12 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("Zimmet isteği geçersiz.")
             with self._store() as store:
+                authorize = operations._session_authorizer(self, store, "documents")
                 if payload.get("action") == "issue":
-                    asset = personnel_assets.issue_asset(store, payload)
+                    attendance_corrections.validate_safe_employee_id(payload.get("employee_id"))
+                    asset = personnel_assets.issue_asset(store, payload, authorize=authorize)
                 elif payload.get("action") == "return":
-                    asset = personnel_assets.return_asset(store, payload)
+                    asset = personnel_assets.return_asset(store, payload, authorize=authorize)
                 else:
                     raise ValueError("Zimmet işlemi teslim veya iade olmalıdır.")
             self._json({"asset": asset})
@@ -2598,24 +3170,41 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 raise ValueError("Bölüm ayarı isteği geçersiz.")
             sections = scheduling.normalize_schedule_sections(payload["sections"])
             with self._store() as store:
-                previous = store.schedule_sections()
-                scheduling.set_schedule_sections(sections)
-                capacities = {name: scheduling.section_capacity(name) for name in scheduling.section_names()}
-                try:
-                    store.save_schedule_sections(sections, capacities)
-                except ValueError:
-                    scheduling.set_schedule_sections(previous)
-                    raise
+                capacities = {item["name"]: min(scheduling.MAX_SECTION_ROWS,
+                                                item["rows"] + scheduling.EXTRA_SECTION_ROWS)
+                              for item in sections}
+                with store._schedule_sections_lock:
+                    store.save_schedule_sections(sections, capacities, authorize=operations._manager_authorizer(self, store))
+                    scheduling.set_schedule_sections(sections)
             self._json({"sections": scheduling.schedule_sections()})
             return True
         if method == "PUT" and path == "/api/holidays":
             payload = self._read_json()
-            if set(payload) != {"holidays"}:
+            if set(payload) - {"holidays", "expected_revision"} or "holidays" not in payload:
                 raise ValueError("Tatil takvimi isteği geçersiz.")
+            revision = payload.get("expected_revision")
+            if "expected_revision" in payload and (
+                not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+            ):
+                raise ValueError("Tatil takvimi sürümü geçersiz.")
             with self._store() as store:
-                custom = store.save_custom_holidays(payload["holidays"])
-            scheduling.set_custom_holidays(custom)
-            self._json({"custom": custom})
+                with store._custom_holidays_lock:
+                    authorize_manager = operations._manager_authorizer(self, store)
+                    def authorize_holidays():
+                        authorize_manager()
+                        if revision is not None and store.connection.in_transaction:
+                            actual = workspace_tools.settings_value_revision(store.custom_holidays())
+                            if not secrets.compare_digest(actual, revision):
+                                raise workspace_tools.SettingsImportConflictError(
+                                    "Tatil takvimi değişti; kayıt yapılmadı. Taslağınızı not edip güncel takvimi yeniden açın."
+                                )
+                    try:
+                        custom = store.save_custom_holidays(payload["holidays"], authorize=authorize_holidays)
+                    except workspace_tools.SettingsImportConflictError as exc:
+                        self._json({"error": str(exc)}, 409)
+                        return True
+                    scheduling.set_custom_holidays(custom)
+            self._json({"custom": custom, "revision": workspace_tools.settings_value_revision(custom)})
             return True
         if method == "PUT" and path == "/api/backup-mirror":
             payload = self._read_json()
@@ -2638,10 +3227,42 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     store.record_change("settings.update", f"Güncelleme klasörü: {folder or 'kapalı'}")
                 self._json(self._update_info(store))
             return True
+        if method == "POST" and path == "/api/update/preview":
+            if self._read_json() != {}:
+                raise ValueError("Geçiş önizlemesi isteği geçersiz.")
+            from storage import ReadOnlySettingsStore
+            with ReadOnlySettingsStore(self.server.data_path) as store:
+                store.connection.execute("BEGIN")
+                info = self._update_info(store)
+                if not info.get("available") or not info.get("candidate"):
+                    raise ValueError("Önizlenecek uyumlu bir güncelleme yok.")
+                compatibility = info.get("schema_compatibility") or {}
+                if not compatibility.get("compatible"):
+                    raise ValueError("Veri şeması uyumluluk ön denetimi başarısız.")
+                if not compatibility.get("preview_available"):
+                    raise ValueError("Aday EXE şema envanteri içermiyor; geçiş önizlemesi yapılamadı.")
+                candidate = Path(info["candidate"]["path"])
+                compatibility_manifest = self._read_update_schema_manifest(candidate)
+                target_inventory = self._read_update_schema_inventory(candidate)
+                if target_inventory["schema_version"] != compatibility_manifest["maximum_schema"]:
+                    raise ValueError("Aday EXE şema bildirimiyle envanteri eşleşmiyor.")
+                preview = schema_manifest.preview_changes(
+                    schema_manifest.inventory_from_connection(store.connection),
+                    target_inventory,
+                )
+                self._json(preview)
+            return True
         if method == "POST" and path == "/api/update/apply":
             if self._read_json() != {}:
                 raise ValueError("Güncelleme isteği geçersiz.")
-            self._json(self._apply_update())
+            try:
+                result = self._apply_update()
+            except OSError as exc:
+                if exc.errno != errno.ENOSPC:
+                    raise
+                self._json({"error": str(exc)}, 507)
+                return True
+            self._json(result)
             return True
         if method == "POST" and path == "/api/swaps":
             payload = self._read_json()
@@ -2734,9 +3355,10 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
 
     # --- Grup G: kullanıcılar, oturum, kayıt kilidi, e-posta taslağı ---------
     VIEWER_POSTS = {
+        "/api/schedule/presence", "/api/attendance/presence",
         "/api/save-jpeg", "/api/save-excel", "/api/forms/preview", "/api/forms/generate",
         "/api/forms/save", "/api/forms/history", "/api/import-preview", "/api/import-extract",
-        "/api/import-mapped-preview", "/api/import-profile-headers", "/api/backups/verify",
+        "/api/import-mapped-preview", "/api/import-profile-headers", "/api/backups/verify", "/api/backups/verify-copy", "/api/backup-retention-preview",
         "/api/mail-draft", "/api/open-whatsapp",
         "/api/whats-new/seen", "/api/assistant/chat",
         "/api/schedule/compare-plans",
@@ -2807,6 +3429,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             return True
         blocked = self._request_origin_error(method, path)
         if blocked:
+            http_request_safety.discard_rejected_body(self)
             self._json({"error": blocked[1]}, blocked[0])
             return False
         internal = self.headers.get("X-VP-Internal", "")
@@ -2821,6 +3444,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             status = self.server.lock.status()
             if status["read_only"]:
                 holder = status["holder"]
+                http_request_safety.discard_rejected_body(self)
                 self._json({
                     "error": f"Kayıtlar şu anda {holder['user']} ({holder['host']}) tarafından düzenleniyor; "
                              "değişiklik kaydedilemedi. Araçlar → Kayıt kilidi menüsünden devralabilirsiniz.",
@@ -2830,20 +3454,26 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _auth_status(self) -> dict:
-        with Store(self.server.data_path) as store:
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute("BEGIN")
             enabled = store.users_enabled()
             cached = self.server.sessions.get(self._session_token())
             user = next((item for item in store.users()
                          if cached and item["username"].casefold() == cached.get("username", "").casefold()), None)
-            if user is None:
+            record = next((item for item in store._user_records()
+                           if user and item["username"].casefold() == user["username"].casefold()), None)
+            from access import account_guard
+            guard = cached.get("_account_guard") if cached else None
+            if record is None or not isinstance(guard, str) or not secrets.compare_digest(guard, account_guard(record)):
                 self.server.sessions.pop(self._session_token(), None)
+                user = None
             else:
-                self.server.sessions[self._session_token()] = user
+                self.server.sessions[self._session_token()] = {**user, "_account_guard": guard}
         return {"enabled": enabled, "user": user, "lock": self.server.lock.status()}
 
-    def _start_session(self, user: dict) -> str:
+    def _start_session(self, user: dict, guard: str) -> str:
         token = secrets.token_urlsafe(32)
-        self.server.sessions[token] = user
+        self.server.sessions[token] = {**user, "_account_guard": guard}
         return token
 
     def _json_cookie(self, value, token: str | None) -> None:
@@ -2859,6 +3489,16 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _access_routes(self, method: str, path: str) -> bool:
+        if method == "POST" and path in ("/api/schedule/presence", "/api/attendance/presence"):
+            payload = self._read_json(2048)
+            with Store(self.server.data_path) as store:
+                records = store._user_records()
+            sessions = self.server.sessions.copy()
+            kind = "schedule" if path == "/api/schedule/presence" else "attendance"
+            self._json(self.server.editing_presence.update(
+                self._session_token(), self.current_user, sessions, records, kind, payload,
+            ))
+            return True
         if method == "GET" and path == "/api/auth/status":
             self._json(self._auth_status())
             return True
@@ -2873,11 +3513,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if method == "POST" and path == "/api/auth/login":
             payload = self._read_json()
             with Store(self.server.data_path) as store:
-                user = store.authenticate(payload.get("username"), payload.get("password"))
+                user, guard = store.authenticate_with_guard(payload.get("username"), payload.get("password"))
             if user is None:
                 time.sleep(0.4)
                 raise ValueError("Kullanıcı adı veya parola hatalı.")
-            self._json_cookie({"user": user}, self._start_session(user))
+            self._json_cookie({"user": user}, self._start_session(user, guard))
             return True
         if method == "POST" and path == "/api/auth/logout":
             self.server.sessions.pop(self._session_token(), None)
@@ -2894,24 +3534,36 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     return True
                 payload = self._read_json()
                 token = None
+                authorize = operations._manager_authorizer(self, store)
+                authorize()
                 if method == "PUT":
                     if set(payload) - {"username", "password", "role", "confirm_admin"} \
                             or not {"username", "password", "role"} <= set(payload) \
                             or ("confirm_admin" in payload and type(payload["confirm_admin"]) is not bool):
                         raise ValueError("Kullanıcı bilgisi geçersiz.")
-                    previous = next((user for user in store.users()
-                                     if user["username"].casefold() == str(payload["username"]).strip().casefold()), None)
-                    if enabled and payload["role"] == "admin" and (previous or {}).get("role") != "admin" \
-                            and payload.get("confirm_admin") is not True:
-                        raise ValueError("Yeni yönetici yetkisini ayrıca onaylayın.")
-                    users = store.save_user(payload["username"], payload["password"], payload["role"])
+                    def authorize_user_change():
+                        authorize()
+                        previous = next((user for user in store.users()
+                                         if user["username"].casefold() == str(payload["username"]).strip().casefold()), None)
+                        if store.users_enabled() and payload["role"] == "admin" and (previous or {}).get("role") != "admin" \
+                                and payload.get("confirm_admin") is not True:
+                            raise ValueError("Yeni yönetici yetkisini ayrıca onaylayın.")
+                    users = store.save_user(payload["username"], payload["password"], payload["role"],
+                                            authorize=authorize_user_change)
                     if not enabled:
-                        user = next(item for item in users if item["role"] == "admin")
-                        token = self._start_session(user)
+                        user, guard = store.authenticate_with_guard(payload["username"], payload["password"])
+                        if user is None:
+                            raise ValueError("Hesap değişti; tekrar oturum açın.")
+                        token = self._start_session(user, guard)
+                    elif payload["password"] and (self.current_user or {}).get("username", "").casefold() == str(payload["username"]).strip().casefold():
+                        user, guard = store.authenticate_with_guard(payload["username"], payload["password"])
+                        session = self.server.sessions.get(self._session_token())
+                        if user is not None and session is not None:
+                            self.server.sessions[self._session_token()] = {**user, "_account_guard": guard}
                 elif method == "POST" and path == "/api/users/delete":
                     if set(payload) != {"username"}:
                         raise ValueError("Silme isteği geçersiz.")
-                    users = store.delete_user(payload["username"])
+                    users = store.delete_user(payload["username"], authorize=authorize)
                     names = {item["username"] for item in users}
                     for key, value in list(self.server.sessions.items()):
                         if value["username"] not in names:
@@ -3086,7 +3738,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         if steps is not None and step not in steps:
             steps.append(step)
 
-    def _internal_error(self, method: str, path: str, error: Exception) -> None:
+    def _internal_error(
+        self, method: str, path: str, error: Exception, public_message: str = "İstek tamamlanamadı.",
+    ) -> None:
+        if isinstance(error, ResponseDeliveryError):
+            raise error
         parts = path.strip("/").split("/")
         family = parts[1] if len(parts) > 1 and parts[0] == "api" else "request"
         stage = f"{method} /api/{family}" if family != "request" else f"{method} request"
@@ -3094,33 +3750,67 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         error_code = "VP-" + hashlib.sha256(
             f"{version.APP_VERSION}:{stage}:{error_type}".encode("utf-8")
         ).hexdigest()[:10].upper()
+        operation_labels = {
+            "attendance": "puantaj işlemi",
+            "backup": "yedekleme",
+            "dashboard": "yönetici özeti",
+            "export": "dışa aktarma",
+            "health": "veri sağlığı denetimi",
+            "people": "personel işlemi",
+            "reports": "rapor oluşturma",
+            "schedule": "vardiya işlemi",
+        }
         operation_id = secrets.token_hex(8)
         steps = list(getattr(self, "_technical_error_steps", ()))
         for step in ("operation_failed", "error_code_assigned", "diagnostic_record_prepared"):
             if step not in steps:
                 steps.append(step)
-        try:
-            with Store(self.server.data_path) as store, store.connection:
-                store.record_technical_error(
-                    operation_id, version.APP_VERSION, stage, error_code, error_type, steps,
-                )
-        except (OSError, sqlite3.Error, ValueError) as log_error:
-            self.log_error("Technical error event could not be persisted (%s).", type(log_error).__name__)
+        if (method, path) not in access_services.READ_ONLY_UPDATE_ROUTES:
+            try:
+                with Store(self.server.data_path) as store, store.connection:
+                    store.record_technical_error(
+                        operation_id, version.APP_VERSION, stage, error_code, error_type, steps,
+                    )
+            except (OSError, sqlite3.Error, ValueError) as log_error:
+                self.log_error("Technical error event could not be persisted (%s).", type(log_error).__name__)
         self.log_error("%s failed [%s] (%s)", stage, error_code, error_type)
         self._json({
-            "error": "İstek tamamlanamadı.",
+            "error": public_message,
+            "operation": operation_labels.get(family, "uygulama sunucusu işlemi"),
             "error_code": error_code,
             "operation_id": operation_id,
         }, 500)
 
+    @staticmethod
+    def _backup_failure_message(error: Exception) -> str:
+        if isinstance(error, OSError):
+            if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+                return "Yedek alınamadı: hedef diskte yeterli alan yok. Alan açıp yeniden deneyin."
+            if error.errno in (errno.EACCES, errno.EPERM):
+                return "Yedek alınamadı: yedek klasörüne yazma izni yok. Klasör izinlerini kontrol edin."
+            if error.errno in (errno.ENOENT, errno.ENOTDIR):
+                return "Yedek alınamadı: yedek klasörü yolu kullanılamıyor. Yolu erişilebilir hale getirip yeniden deneyin."
+            return "Yedek alınamadı: dosya sistemi işlemi başarısız oldu. Klasör ve disk durumunu kontrol edin."
+        if isinstance(error, sqlite3.Error):
+            return "Yedek alınamadı: veritabanı kopyası oluşturulamadı. Veri sağlığını denetleyip yeniden deneyin."
+        return "Yedek alınamadı: kopyanın bütünlük doğrulaması başarısız oldu. Veri sağlığını denetleyin."
+
     def do_GET(self) -> None:
-        self._dispatch("GET", self._route_GET)
+        self._dispatch_with_delivery_check("GET", self._route_GET)
 
     def do_POST(self) -> None:
-        self._dispatch("POST", self._route_POST)
+        self._dispatch_with_delivery_check("POST", self._route_POST)
 
     def do_PUT(self) -> None:
-        self._dispatch("PUT", self._route_PUT)
+        self._dispatch_with_delivery_check("PUT", self._route_PUT)
+
+    def _dispatch_with_delivery_check(self, method: str, route) -> None:
+        try:
+            self._dispatch(method, route)
+        except ResponseDeliveryError as exc:
+            self.close_connection = True
+            self.log_error("%s response delivery failed (%s); operation outcome must be checked before retrying",
+                           method, str(exc))
 
     def _dispatch(self, method: str, route) -> None:
         path = unquote(urlparse(self.path).path)
@@ -3128,8 +3818,9 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         self._technical_step("request_received")
         try:
             self._technical_step("route_resolved")
-            if re.fullmatch(r"/employee-portal/[A-Za-z0-9_-]{43}(/requests|/swaps|/read|/attendance-corrections)?", urlparse(self.path).path):
+            if access_services.is_public_path(urlparse(self.path).path):
                 if self.server.lock.status()["read_only"]:
+                    http_request_safety.discard_rejected_body(self)
                     access_services._public_send(self, 423, "Kayıt alanı başka bilgisayarda kullanılıyor; daha sonra deneyin.")
                     return
                 if access_services.handle_public(self, self.path, method):
@@ -3167,12 +3858,116 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._json(result)
                 return
+            if path == "/api/schedule/scenarios/evaluate" and method == "GET":
+                operations._require_admin(self)
+                query = parse_qs(urlparse(self.path).query)
+                month = scheduling.validate_month(query.get("month", [""])[0])
+                cost_scenario_id = query.get("cost_scenario_id", [""])[0]
+                if not re.fullmatch(r"[a-f0-9]{24}", cost_scenario_id):
+                    raise ValueError("Kaydedilmiş maliyet varsayımı geçersiz.")
+                import schedule_scenarios
+                with self._store() as store:
+                    store.connection.execute("BEGIN")
+                    try:
+                        scenarios = schedule_scenarios.list_scenarios(store, month)
+                        if not scenarios:
+                            raise ValueError("Önce bu ay için en az bir alternatif vardiya senaryosu kaydedin.")
+                        cost_row = store.connection.execute(
+                            "SELECT month,name,payload FROM operations_cost_scenarios WHERE id=?",
+                            (cost_scenario_id,),
+                        ).fetchone()
+                        if cost_row is None or cost_row["month"] != month:
+                            raise ValueError("Aynı ay için kaydedilmiş bir maliyet senaryosu seçin.")
+                        try:
+                            cost_payload = json.loads(cost_row["payload"])
+                        except (TypeError, json.JSONDecodeError):
+                            raise ValueError("Kaydedilmiş maliyet varsayımları okunamıyor; kayıt korunuyor.") from None
+                        candidates = [{
+                            "id": "current", "name": "Mevcut plan",
+                            "entries": store.schedule_month(month)["entries"],
+                        }, *scenarios]
+                        results = []
+                        for candidate in candidates:
+                            metrics = self._schedule_scenario_metrics(
+                                store, month, candidate["entries"], cost_payload,
+                            )
+                            results.append({
+                                "id": candidate["id"], "name": candidate["name"], **metrics,
+                                "rankable": metrics["coverage_configured"]
+                                and metrics["cost_estimate"] is not None
+                                and metrics["fairness_spread"] is not None,
+                                "pareto": None,
+                            })
+                        rankable = [item for item in results if item["rankable"]]
+
+                        def dominates(left, right):
+                            left_values = (
+                                left["coverage_warnings"], left["cost_estimate"], left["fairness_spread"],
+                            )
+                            right_values = (
+                                right["coverage_warnings"], right["cost_estimate"], right["fairness_spread"],
+                            )
+                            return all(a <= b for a, b in zip(left_values, right_values)) \
+                                and any(a < b for a, b in zip(left_values, right_values))
+
+                        pareto_available = len(rankable) >= 2
+                        if pareto_available:
+                            for item in rankable:
+                                item["pareto"] = not any(
+                                    other is not item and dominates(other, item) for other in rankable
+                                )
+                        reasons = []
+                        if not any(item["coverage_configured"] for item in results):
+                            reasons.append("Asgari kadro veya yetkinlik kapsama kuralı tanımlı değil.")
+                        if any(item["missing_rates"] for item in results):
+                            reasons.append("Seçilen ücret varsayımı bazı senaryo çalışanlarını kapsamıyor.")
+                        if any(item["fairness_spread"] is None for item in results):
+                            reasons.append("Bazı senaryolarda adalet karşılaştırması için en az iki çalışan yok.")
+                        if len(rankable) < 2:
+                            reasons.append("Pareto karşılaştırması için en az iki tam ölçütlü seçenek gerekli.")
+                        self._json({
+                            "month": month, "cost_scenario": cost_row["name"],
+                            "pareto_available": pareto_available, "reasons": reasons, "candidates": results,
+                            "notice": (
+                                "Maliyet, kayıtlı çizelgeden türetilen plan saatleri ve seçtiğiniz ücret varsayımıyla "
+                                "tahmindir; gerçek bordro, vergi veya hukuk hesabı değildir. Kapsama yalnız kayıtlı "
+                                "asgari kadro ve yetkinlik kurallarını; adalet ise gece, hafta sonu ve tatil yük "
+                                "farkını ölçer. Adalet yalnız o senaryoda vardiyası olan kişileri karşılaştırır; "
+                                "karşılaştırılan kişiler senaryolar arasında değişebilir. Sonuç planı değiştirmez."
+                            ),
+                        })
+                    finally:
+                        store.connection.rollback()
+                return
+            if path == "/api/schedule/scenarios" and method in ("GET", "POST"):
+                import schedule_scenarios
+                with self._store() as store:
+                    if method == "GET":
+                        month = parse_qs(urlparse(self.path).query).get("month", [""])[0]
+                        self._json({"scenarios": schedule_scenarios.list_scenarios(store, month)})
+                    else:
+                        self._json({"scenario": schedule_scenarios.create_scenario(
+                            store, self._read_json(), authorize=operations._session_authorizer(
+                                self, store, "schedule.write"),
+                        )}, 201)
+                return
+            if path == "/api/schedule/scenarios/delete" and method == "POST":
+                import schedule_scenarios
+                with self._store() as store:
+                    schedule_scenarios.delete_scenario(
+                        store, self._read_json(8192), authorize=operations._session_authorizer(
+                            self, store, "schedule.write"),
+                    )
+                self._json({"ok": True})
+                return
             if path == "/api/schedule/protection" and method in ("GET", "PUT"):
                 if method == "PUT":
                     operations._require_admin(self)
                     payload = self._read_json(8192)
                     with Store._schedule_protection_lock, self._store() as store:
-                        result = schedule_protection.set_lock(store, payload)
+                        result = schedule_protection.set_lock(
+                            store, payload, authorize=operations._manager_authorizer(self, store),
+                        )
                 else:
                     month = scheduling.validate_month(parse_qs(urlparse(self.path).query).get("month", [""])[0])
                     with self._store() as store:
@@ -3191,17 +3986,26 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                                 "error": "Puantaj düzeltme talebi için puantaj düzenleme yetkisi gerekir.",
                             }, 403)
                             return
-                        self._json(attendance_corrections.create(self, store, self._read_json(8192)), 201)
+                        payload = self._read_json(8192)
+                        authorize = operations._session_authorizer(self, store, "attendance.write")
+                        authorize()
+                        store._backup_before_change()
+                        self._json(attendance_corrections.create(self, store, payload, authorize=authorize), 201)
                     elif method == "PUT":
                         operations._require_admin(self)
-                        self._json(attendance_corrections.decide(self, store, self._read_json(8192)))
+                        self._json(attendance_corrections.decide(
+                            self, store, self._read_json(8192),
+                            authorize=operations._manager_authorizer(self, store)))
                     else:
                         query = parse_qs(urlparse(self.path).query)
                         month = scheduling.validate_month(query.get("month", [""])[0])
                         admin = not self.current_user or self.current_user["role"] == "admin"
                         if set(query) == {"month"}:
                             self._json({"requests": attendance_corrections.list_requests(store, month, admin=admin)})
-                        elif set(query) == {"month", "date", "employee_id"}:
+                        elif set(query) in (
+                            {"month", "date", "employee_id"},
+                            {"month", "date", "employee_id", "code"},
+                        ):
                             if not self._has_permission("attendance.write", store):
                                 self._json({
                                     "error": "Kaynak ayrıntılarını yalnız puantaj düzenleme yetkisi olanlar görebilir.",
@@ -3211,9 +4015,13 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                             employee_id = int(raw_id) if re.fullmatch(r"[0-9]{1,19}", raw_id) else 0
                             day = query["date"][0]
                             attendance_corrections.validate_cell(month, day, employee_id)
+                            attendance_corrections.validate_safe_employee_id(employee_id)
                             store.connection.execute("BEGIN")
                             try:
-                                result = attendance_corrections.evidence(self, store, month, day, employee_id)
+                                proposed_code = query["code"][0] if "code" in query else None
+                                result = attendance_corrections.evidence(
+                                    self, store, month, day, employee_id, proposed_code,
+                                )
                             finally:
                                 store.connection.rollback()
                             self._json(result)
@@ -3488,7 +4296,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/backups":
                 with self._store() as store:
-                    self._json({"backups": store.backups(), "settings": store.backup_settings()})
+                    self._json({"backups": store.backups(), "settings": store.backup_settings(),
+                                "mirror_configured": bool(store.backup_mirror_folder())})
                 return
             if path == "/api/history":
                 query = parse_qs(parsed.query)
@@ -3499,10 +4308,17 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Geçmiş kayıt sayısı geçersiz.") from exc
                 with self._store() as store:
                     self._json({"history": store.change_history(
-                        limit, query.get("q", [""])[0][:80], query.get("action", [""])[0][:40],
-                    )})
+                        limit,
+                        query.get("q", [""])[0][:80],
+                        query.get("action", [""])[0][:40],
+                        query.get("actor", [""])[0],
+                        query.get("date_from", [""])[0],
+                        query.get("date_to", [""])[0],
+                        query.get("period", [""])[0],
+                    ), "permission_labels": access_services.PERMISSIONS})
                 return
-            if self._extra_get(path, parse_qs(parsed.query)):
+            if self._extra_get(path, parse_qs(
+                    parsed.query, keep_blank_values=path in {"/api/custom-reports/run", "/api/custom-reports/xlsx"})):
                 return
             if path == "/api/attendance-events":
                 month = scheduling.validate_month(parse_qs(parsed.query).get("month", [""])[0])
@@ -3724,12 +4540,16 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 history.extend(store.schedule_month(previous.strftime("%Y-%m"))["entries"])
 
             def suggestion_counts(entries):
-                skills = planning.skill_items(month, entries, names, profiles, plan["skill_requirements"])
+                skills = planning.skill_items(month, history + entries, names, profiles, plan["skill_requirements"])
+                preferences = planning.preference_items(month, entries, names, profiles)
                 staffing = compliance.staffing_items(
                     month, history + entries, settings.get("min_staffing", {}),
                     settings.get("min_staffing_windows", []),
                 )
-                return {"skill_coverage": len(skills), "staffing": len(staffing)}
+                return {
+                    "skill_coverage": len(skills), "staffing": len(staffing),
+                    "preferences": len(preferences),
+                }
 
             self._json({
                 "baseline": suggestion_counts(baseline_entries),
@@ -3747,12 +4567,21 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         with self._store() as store:
             store.connection.execute("BEGIN IMMEDIATE" if save else "BEGIN")
             try:
-                versions = store._setting("overtime_rule_versions", {})
+                try:
+                    versions = store._setting("overtime_rule_versions", {})
+                    if not isinstance(versions, dict):
+                        raise ValueError("Mesai kuralı geçmişi geçersiz.")
+                    for period in versions:
+                        scheduling.validate_month(period)
+                    prior = (versions[max(versions)] if versions else
+                             store._setting("overtime_settings", {"weekly_limit_hours": 0.0, "week_start": 0}))
+                    previous = scheduling.normalize_overtime_settings(prior)
+                except (TypeError, ValueError) as error:
+                    raise ValueError("Önceki fazla mesai ayarları okunamadı; değişiklik yapılmadı.") from error
                 if versions and month <= max(versions):
                     raise ValueError("Yürürlük ayı son kayıtlı kuraldan sonra olmalıdır.")
                 if any(period >= month for period in store.locked_periods()):
                     raise ValueError("Bu geçiş kilitli bir dönemi etkiliyor.")
-                previous = scheduling.normalize_overtime_settings(store.overtime_settings(month))
                 if previous == proposed:
                     raise ValueError("Mesai kuralında değişiklik yok.")
                 first = date.fromisoformat(f"{month}-01")
@@ -3773,7 +4602,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         raise ValueError("Önizlemenin kaynağı değişti; geçişi yeniden önizleyin.")
                     store._write_setting("overtime_rule_versions", {**versions, month: proposed})
                     store.record_change("settings.overtime_transition", "Yürürlük tarihli mesai kuralı kaydedildi",
-                                        {"effective_date": first.isoformat()})
+                                        {"effective_date": first.isoformat(), "before": previous, "after": proposed})
                     store.connection.commit()
                 else:
                     store.connection.rollback()
@@ -3843,6 +4672,14 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 return
             if self._extra_write("POST", path):
                 return
+            if path == "/api/custom-reports/xlsx":
+                if self._read_json() != {}:
+                    raise ValueError("Rapor isteği geçersiz.")
+                query = parse_qs(parsed.query, keep_blank_values=True)
+                if query.pop("save", None) != ["1"]:
+                    raise ValueError("Rapor kaydetme isteği geçersiz.")
+                self._extra_get(path, query, save_to_desktop=True)
+                return
             if path in ("/api/reports/payroll", "/api/reports/person-pdf", "/api/reports/yearly",
                         "/api/reports/person-program", "/api/reports/month-package",
                         "/api/reports/payroll-program", "/api/reports/manager-summary",
@@ -3857,9 +4694,20 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/backups":
                 if self._read_json() != {}:
                     raise ValueError("Yedekleme isteği geçersiz.")
-                with self._store() as store:
-                    backup = store.create_backup("manual")
+                try:
+                    with self._store() as store:
+                        backup = store.create_backup("manual")
+                except (OSError, sqlite3.Error, RuntimeError) as exc:
+                    self._internal_error(
+                        "POST", path, exc, public_message=self._backup_failure_message(exc),
+                    )
+                    return
                 self._json({"backup": backup}, 201)
+                return
+            if path == "/api/backup-retention-preview":
+                policy = self._read_json()
+                with self._store() as store:
+                    self._json(store.preview_backup_tiers(policy))
                 return
             if path == "/api/backups/verify":
                 payload = self._read_json()
@@ -3868,6 +4716,14 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 with self._store() as store:
                     backup = store.verify_backup(payload["id"])
                 self._json({"backup": backup})
+                return
+            if path == "/api/backups/verify-copy":
+                payload = self._read_json()
+                if not isinstance(payload, dict) or set(payload) != {"id"}:
+                    raise ValueError("Yedek seçimi geçersiz.")
+                with self._store() as store:
+                    result = store.verify_backup_copy(payload["id"])
+                self._json(result)
                 return
             if path == "/api/backups/restore":
                 payload = self._read_json()
@@ -3934,12 +4790,17 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 payload = self._read_json(7_000_000)
                 with self._store() as store:
                     store.create_backup("automatic")
-                    template_id = forms.save_template(store.connection, payload)
                     with store.connection:
+                        store.connection.execute("BEGIN IMMEDIATE")
+                        if not isinstance(payload, dict):
+                            raise ValueError("Form bilgisi geçersiz.")
+                        before = forms.get_template(store.connection, payload["id"]) if payload.get("id") else None
+                        template_id = forms.save_template(store.connection, payload)
+                        after = forms.get_template(store.connection, template_id)
                         store.record_change(
                             "form_template.save",
                             "Form şablonu kaydedildi",
-                            {"template_id": template_id},
+                            {"template_id": template_id, **forms.template_history_details(before, after)},
                         )
                 self._json({"id": template_id})
                 return
@@ -3949,12 +4810,16 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Form şablonu durumu geçersiz.")
                 with self._store() as store:
                     store.create_backup("automatic")
-                    status = forms.set_template_status(store.connection, payload["id"], payload["status"])
                     with store.connection:
+                        store.connection.execute("BEGIN IMMEDIATE")
+                        before = forms.get_template(store.connection, payload["id"])
+                        status = forms.set_template_status(store.connection, payload["id"], payload["status"])
+                        after = forms.get_template(store.connection, payload["id"])
                         store.record_change(
                             "form_template.status",
                             f"Form şablonu durumu: {payload['status']}",
-                            {"template_id": payload["id"], "status": status},
+                            {"template_id": payload["id"], "status": status,
+                             **forms.template_history_details(before, after)},
                         )
                 self._json({"id": payload["id"], "status": status})
                 return
@@ -3964,12 +4829,14 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Form seçimi geçersiz.")
                 with self._store() as store:
                     store.create_backup("automatic")
-                    forms.delete_template(store.connection, payload["id"])
                     with store.connection:
+                        store.connection.execute("BEGIN IMMEDIATE")
+                        before = forms.get_template(store.connection, payload["id"])
+                        forms.delete_template(store.connection, payload["id"])
                         store.record_change(
                             "form_template.delete",
                             "Form şablonu silindi",
-                            {"template_id": payload["id"]},
+                            {"template_id": payload["id"], **forms.template_history_details(before, None)},
                         )
                 self._json({"ok": True})
                 return
@@ -4106,7 +4973,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/archive/period-lock":
                 payload = self._read_json()
                 if (
-                    set(payload) not in ({"month", "locked"}, {"month", "locked", "reason"})
+                    not isinstance(payload, dict)
+                    or set(payload) not in ({"month", "locked"}, {"month", "locked", "reason"})
                     or not isinstance(payload["locked"], bool)
                     or not isinstance(payload.get("reason", ""), str)
                 ):
@@ -4116,9 +4984,10 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 if not payload["locked"] and len(reason) < 5:
                     raise ValueError("Kapanmış dönemi yeniden açmak için gerekçe yazın (en az 5 karakter).")
                 with self._store() as store:
-                    if not any(item["month"] == month for item in store.archive_months()):
-                        raise ValueError("Bu ay için arşiv kaydı bulunamadı.")
-                    store.set_period_locked(month, payload["locked"], reason)
+                    store.set_period_locked(
+                        month, payload["locked"], reason,
+                        authorize=operations._manager_authorizer(self, store), require_archive=True,
+                    )
                 self._json({"month": month, "locked": payload["locked"]})
                 return
             if path == "/api/attendance-events":
@@ -4164,7 +5033,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 if set(payload) != {"names"} or not isinstance(payload["names"], list):
                     raise ValueError("Toplu personel listesi geçersiz.")
                 with self._store() as store:
-                    people = store.add_people(payload["names"])
+                    people = store.add_people(payload["names"], authorize=operations._manager_authorizer(self, store))
                 self._json({"people": people}, 201)
                 return
             if path == "/api/people":
@@ -4172,7 +5041,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 if set(payload) != {"name"} or not isinstance(payload["name"], str):
                     raise ValueError("Personel bilgisi geçersiz.")
                 with self._store() as store:
-                    person = store.add_person(payload["name"])
+                    person = store.add_person(payload["name"], authorize=operations._manager_authorizer(self, store))
                 self._json({"person": person}, 201)
                 return
             person_path = path.removeprefix("/api/people/")
@@ -4180,15 +5049,20 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 person_id_text = person_path.removesuffix("/delete").rstrip("/")
                 if not person_id_text.isdigit():
                     raise ValueError("Personel numarası geçersiz.")
+                attendance_corrections.validate_safe_employee_id(int(person_id_text))
                 payload = self._read_json()
-                if not set(payload) <= {"force"} or not isinstance(payload.get("force", False), bool):
+                if not set(payload) <= {"force", "confirmation"} or not isinstance(payload.get("force", False), bool):
                     raise ValueError("Silme isteği geçersiz.")
+                if not payload.get("force", False) and "confirmation" in payload:
+                    raise ValueError("Silme onayı geçersiz.")
                 with self._store() as store:
                     try:
-                        result = store.delete_person(int(person_id_text), payload.get("force", False))
+                        result = store.delete_person(int(person_id_text), payload.get("force", False),
+                                                     payload.get("confirmation"),
+                                                     authorize=operations._manager_authorizer(self, store))
                     except PermissionError as exc:
                         self._json({"error": str(exc), "has_records": True,
-                                    "records": store.person_record_summary(int(person_id_text))}, 409)
+                                    **store.person_deletion_preview(int(person_id_text))}, 409)
                         return
                 self._json(result)
                 return
@@ -4196,11 +5070,13 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 person_id_text = person_path.removesuffix("/active").rstrip("/")
                 if not person_id_text.isdigit():
                     raise ValueError("Personel numarası geçersiz.")
+                attendance_corrections.validate_safe_employee_id(int(person_id_text))
                 payload = self._read_json()
                 if set(payload) != {"active"} or not isinstance(payload["active"], bool):
                     raise ValueError("Personel durumu geçersiz.")
                 with self._store() as store:
-                    store.set_person_active(int(person_id_text), payload["active"])
+                    store.set_person_active(int(person_id_text), payload["active"],
+                                            authorize=operations._manager_authorizer(self, store))
                 self._json({"ok": True})
                 return
             self._json({"error": "İstek yolu bulunamadı."}, 404)
@@ -4287,7 +5163,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/workbook-settings":
                 settings = scheduling.normalize_workbook_settings(self._read_json())
                 with self._store() as store:
-                    store.save_workbook_settings(settings)
+                    store.save_workbook_settings(settings, authorize=operations._manager_authorizer(self, store))
                 self._json(settings)
                 return
             if path == "/api/backup-settings":
@@ -4295,7 +5171,12 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 if set(payload) != {"keep_automatic"}:
                     raise ValueError("Yedek ayarı isteği geçersiz.")
                 with self._store() as store:
-                    self._json(store.save_backup_settings(payload["keep_automatic"]))
+                    try:
+                        result = store.save_backup_settings(payload["keep_automatic"], authorize=operations._manager_authorizer(self, store))
+                    except OSError as exc:
+                        self._json({"error": f"Yedek işlemi tamamlanamadı: {exc}. Ayar kaydedilmiş veya bazı yedekler temizlenmiş olabilir; yeniden denemeden önce ayarı ve yedekleri kontrol edin."}, 500)
+                        return
+                    self._json(result)
                 return
             if path == "/api/user-settings":
                 payload = self._read_json()
@@ -4308,13 +5189,13 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/schedule-validation-settings":
                 settings = scheduling.normalize_schedule_validation_settings(self._read_json())
                 with self._store() as store:
-                    store.save_schedule_validation_settings(settings)
+                    store.save_schedule_validation_settings(settings, authorize=operations._manager_authorizer(self, store))
                 self._json(settings)
                 return
             if path == "/api/overtime-settings":
                 settings = scheduling.normalize_overtime_settings(self._read_json())
                 with self._store() as store:
-                    store.save_overtime_settings(settings)
+                    store.save_overtime_settings(settings, authorize=operations._manager_authorizer(self, store))
                 self._json(settings)
                 return
             if path == "/api/balances":
@@ -4381,7 +5262,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Hızlı giriş listesi geçersiz.")
                 normalized = scheduling.normalize_quick_entries(payload["entries"])
                 with self._store() as store:
-                    store.save_quick_entries(normalized)
+                    store.save_quick_entries(normalized, authorize=operations._manager_authorizer(self, store))
                 self._json({"entries": normalized})
                 return
             if path == "/api/schedule-templates":
@@ -4392,7 +5273,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     normalized = scheduling.normalize_schedule_templates(
                         payload["templates"], store.people()
                     )
-                    store.save_schedule_templates(normalized)
+                    store.save_schedule_templates(normalized, authorize=operations._manager_authorizer(self, store))
                 self._json({"templates": normalized})
                 return
             if path not in ("/api/schedule", "/api/attendance"):

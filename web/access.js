@@ -374,6 +374,7 @@ async function openMailDraft(options = {}) {
     <details class="mail-automation-panel">
       <summary>SMTP hesabı ve otomatik rapor gönderimi</summary>
       <p class="extras-note">Plan etkinleştirildiğinde uygulama açık olduğu sürece rapor seçilen aralıkta gönderilir. Parola bu Windows kullanıcı hesabıyla şifrelenerek saklanır.</p>
+      <p class="extras-note">Bekleyen plan süresi, bu liste son yüklendiğindeki sunucu saatine göre ölçülür; bağlantı kontrolü veya alıcıya teslim doğrulaması değildir.</p>
       <p class="mail-automation-warning" role="note">Otomatik gönderimler yalnız uygulama açıkken çalışır; uygulama kapalıyken kaçan son gönderim uygulama açıldığında bir kez gönderilir.</p>
       <p class="extras-note" data-mail-retry-note>Sonucu belirsiz veya kısmen kabul edilen bir gönderim otomatik olarak tekrarlanmaz.</p>
       <form class="mail-settings forms-fields" data-mail-settings>
@@ -430,6 +431,8 @@ async function openMailDraft(options = {}) {
       <p class="extras-note" data-mail-auto-status role="status"></p>
       <section class="mail-history">
         <h3>Gönderim geçmişi</h3>
+        <p class="extras-note">Yalnız kayıtlı son gönderim denemeleri gösterilir; sunucunun kabulü alıcıya teslimi doğrulamaz.</p>
+        <label class="extras-check"><input type="checkbox" data-mail-history-problems> Yalnız sorunlu ve belirsiz sonuçlar</label>
         <div class="mail-history-scroll" data-mail-history><p class="archive-empty">Yükleniyor…</p></div>
         <button class="button button-light" type="button" data-mail-history-toggle hidden>Tümünü göster</button>
       </section>
@@ -637,18 +640,24 @@ async function openMailDraft(options = {}) {
   };
   const renderHistory = () => {
     const history = mailAutomation.history || [];
+    const problemsOnly = body.querySelector("[data-mail-history-problems]").checked;
+    const visibleHistory = problemsOnly
+      ? history.filter((entry) => ["error", "unknown", "partial", "revised", "expired"].includes(entry.status))
+      : history;
     const container = body.querySelector("[data-mail-history]");
     const toggle = body.querySelector("[data-mail-history-toggle]");
-    toggle.hidden = history.length <= historyPreviewRows;
-    toggle.textContent = historyExpanded ? `Son ${historyPreviewRows} kaydı göster` : `Tümünü göster (${history.length})`;
-    if (!history.length) {
-      container.innerHTML = '<p class="archive-empty">Henüz otomatik veya elle gönderim yapılmadı.</p>';
+    toggle.hidden = visibleHistory.length <= historyPreviewRows;
+    toggle.textContent = historyExpanded ? `Son ${historyPreviewRows} kaydı göster` : `Tümünü göster (${visibleHistory.length})`;
+    if (!visibleHistory.length) {
+      container.innerHTML = problemsOnly && history.length
+        ? '<p class="archive-empty">Gösterilen geçmişte sorunlu veya belirsiz sonuç yok.</p>'
+        : '<p class="archive-empty">Henüz otomatik veya elle gönderim yapılmadı.</p>';
       return;
     }
     const jobsById = new Map(mailAutomation.jobs.map((job) => [job.id, job]));
     const newestByJob = new Map();
     history.forEach((entry) => { if (!newestByJob.has(entry.job_id)) newestByJob.set(entry.job_id, entry.id); });
-    const rows = (historyExpanded ? history : history.slice(0, historyPreviewRows)).map((entry) => {
+    const rows = (historyExpanded ? visibleHistory : visibleHistory.slice(0, historyPreviewRows)).map((entry) => {
       const job = jobsById.get(entry.job_id);
       const canResend = ["error", "unknown", "partial"].includes(entry.status) && job?.can_resend
         && newestByJob.get(entry.job_id) === entry.id && entry.attempted_at === job.last_attempt_at;
@@ -669,6 +678,10 @@ async function openMailDraft(options = {}) {
       <tbody>${rows}</tbody>
     </table>`;
   };
+  body.querySelector("[data-mail-history-problems]").addEventListener("change", () => {
+    historyExpanded = false;
+    if (mailAutomation) renderHistory();
+  });
   const renderAutomation = () => {
     const settings = mailAutomation.settings;
     settingsForm.elements.namedItem("host").value = settings.host || "";
@@ -700,6 +713,9 @@ async function openMailDraft(options = {}) {
         }
         if (job.last_attempt_at) times.push(`Son deneme: ${formatMailTime(job.last_attempt_at)}`);
         if (job.last_sent_at) times.push(`Son başarılı: ${formatMailTime(job.last_sent_at)}`);
+        if (job.pending_since && Number.isInteger(job.pending_minutes)) {
+          times.push(`Bekleyen plan: ${formatMailTime(job.pending_since)} · ${job.pending_minutes} dakika`);
+        }
         const sendButton = job.can_resend
           ? `<button class="button button-primary" type="button" data-mail-send-now="${escapeHtml(job.id)}" data-mail-resend>Yeniden gönder</button>`
           : job.can_send_now
@@ -901,7 +917,7 @@ async function openMailDraft(options = {}) {
         recipientPreview.hidden = false;
         recipientPreview.textContent = "Alıcıya ait ekler hazırlanıyor…";
         const result = await request("/api/mail-automation/preview-recipient", {
-          method: "POST",
+          method: "POST", vpSuppressSaved: true,
           body: JSON.stringify({
             job_id: job.id, recipient, month: reportMonth, week: state.weekIndex || 0,
           }),
@@ -953,13 +969,17 @@ async function openMailDraft(options = {}) {
   updateCadenceFields();
   updateAutomationPreview();
   request("/api/mail-automation").then((result) => {
+    if (!settingsForm.isConnected || !dialog.open) return;
     mailAutomation = result;
     renderAutomation();
     saveSettingsButton.disabled = false;
     saveJobButton.disabled = false;
   }).catch((error) => {
-    jobsList.textContent = error.message || "E-posta otomasyon ayarları yüklenemedi.";
-    autoStatus.textContent = "Ayarlar kaydedilemedi.";
+    if (!settingsForm.isConnected || !dialog.open) return;
+    const detail = error.message || "E-posta otomasyon bilgileri okunamadı.";
+    jobsList.textContent = detail;
+    body.querySelector("[data-mail-history]").textContent = `Gönderim geçmişi okunamadı: ${detail}`;
+    autoStatus.textContent = "Bilgiler yüklenemedi. Pencereyi kapatıp yeniden açın.";
   });
   loadRecipientPermissions().catch((error) => {
     recipientList.textContent = error.message || "Sunucu alıcı izinleri yüklenemedi.";

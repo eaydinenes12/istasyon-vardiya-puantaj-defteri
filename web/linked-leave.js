@@ -45,14 +45,14 @@
       "Onaylanan kayıtlar uygun boş günlere işlenir; dolu hücreler ve kilitli dönemler korunur.");
     const body = dialog.querySelector(".extras-body");
     const contextualIds = Array.isArray(context.employee_ids)
-      ? context.employee_ids.map(Number).filter(Number.isInteger)
-      : Number.isInteger(Number(context.employee_id)) && Number(context.employee_id) > 0
+      ? context.employee_ids.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
+      : Number.isSafeInteger(Number(context.employee_id)) && Number(context.employee_id) > 0
         ? [Number(context.employee_id)] : null;
     const selected = Array.isArray(context.cells)
       ? context.cells
       : (contextualIds ? [] : (typeof window.easyAssistant?.selectedCells === "function" ? window.easyAssistant.selectedCells() : []));
     const selectedIds = [...new Set((contextualIds || selected.map((cell) => Number(cell.employee_id)))
-      .filter(Number.isInteger))];
+      .filter((id) => Number.isSafeInteger(id) && id > 0))];
     const selectedDates = selected.map((cell) => dateValue(cell.date)).filter(Boolean).sort();
     const onePerson = selectedIds.length === 1 ? selectedIds[0] : "";
     const uniqueDates = [...new Set(selectedDates)];
@@ -63,25 +63,47 @@
     const end = safeSelection ? (uniqueDates[uniqueDates.length - 1] || start) : "";
     const patternValue = onePerson && contiguous ? "range" : "single";
     const selectedPeople = new Set(selectedIds);
-    const employeeOptions = state.people.filter((person) => person.active)
+    const employeeOptions = state.people.filter((person) => person.active && Number.isSafeInteger(person.id) && person.id > 0)
       .sort((left, right) => left.name.localeCompare(right.name, "tr"))
       .map((person) => `<option value="${person.id}"${selectedPeople.has(person.id) ? " selected" : ""}>${escapeHtml(person.name)}</option>`)
       .join("");
     let editingRequest = null;
     let listedRequests = [];
+    function approvalPrompt(preview, excludedDates = []) {
+      const details = preview.people.map((person) => {
+        if (!person.shifts.length) {
+          return `${person.name}: Kayıtlı çalışma vardiyası yok; kalan kişi sayısı hesaplanamadı.`;
+        }
+        const sameDuty = Boolean(person.duty_title);
+        const remainingKey = sameDuty ? "same_duty_headcount_remaining" : "section_headcount_remaining";
+        const beforeKey = sameDuty ? "same_duty_headcount_before" : "section_headcount_before";
+        const worst = person.shifts.reduce((selected, shift) =>
+          Number(shift[remainingKey] ?? 0) < Number(selected[remainingKey] ?? 0) ? shift : selected);
+        const dutyLabel = sameDuty ? `aynı görev (${person.duty_title})` : "aynı bölüm";
+        return `${person.name}: ${person.shifts.length} vardiya; en düşük kalan ${dutyLabel} sayısı ${worst[beforeKey]} → ${worst[remainingKey]} (${worst.date} ${worst.section} ${worst.start}–${worst.end}).`;
+      }).join("\n");
+      const exclusions = excludedDates.length
+        ? `\nDışarıda bırakılan tarihler: ${excludedDates.join(", ")}.`
+        : "";
+      return `İzin onaylanmadan önce kayıtlı vardiyalardaki en düşük eşzamanlı kalan personel sayısı:\n${details}${exclusions}\n\nSayı, vardiyanın tamamındaki en düşük eşzamanlı kadrodur; görev eşleşmesi personel kartındaki pozisyon/görev ve aynı bölüme göre yapılır. Görev bilgisi yoksa bölüm sayısı gösterilir. Onaylayıp izinleri kaydetmek istiyor musunuz?`;
+    }
     body.innerHTML = `
       <form class="dialog-grid" data-linked-form>
-        <label class="linked-leave-people">Personel (birden çok kişi için Ctrl/Shift ile seçin)
+        <label class="linked-leave-people">İşleme katılacak personel (seçilmeyenler dışarıda kalır; Ctrl/Shift ile çoklu seçim)
           <select name="employee_ids" multiple size="5" required aria-label="İzin atanacak aktif personeller">${employeeOptions}</select></label>
         <div class="linked-leave-selection-actions">
           <button class="button button-light" type="button" data-linked-select-all>Tüm aktifleri seç</button>
           <button class="button button-light" type="button" data-linked-clear-selection>Seçimi temizle</button>
           <span data-linked-selection-count aria-live="polite"></span>
         </div>
-        <label>İzin türü<select name="kind">${Object.entries(kindLabels).map(([key, label]) => `<option value="${key}">${escapeHtml(label)}</option>`).join("")}</select></label>
+        <label>İzin türü<select name="kind" required>${context.require_kind ? '<option value="" selected>İzin türünü seçin</option>' : ""}${Object.entries(kindLabels).map(([key, label]) => `<option value="${key}">${escapeHtml(label)}</option>`).join("")}</select>${context.require_kind ? '<span>İzin türü talep açıklamasından otomatik belirlenmez; devam etmeden uygun türü seçin.</span>' : ""}</label>
         <label>Yinelenme<select name="pattern"><option value="single"${patternValue === "single" ? " selected" : ""}>Tek gün</option><option value="range"${patternValue === "range" ? " selected" : ""}>Tarih aralığı</option><option value="weekdays">Haftanın seçili günleri</option></select></label>
         <label>Başlangıç<input name="start" type="date" required value="${escapeHtml(start)}"></label>
         <label>Bitiş<input name="end" type="date" required value="${escapeHtml(end)}"></label>
+        <label class="dialog-help">Toplu işlemden çıkarılacak tarihler
+          <textarea name="excluded_dates" rows="3" placeholder="YYYY-AA-GG, her satıra bir tarih">${escapeHtml(
+    (Array.isArray(context.excluded_dates) ? context.excluded_dates : []).join("\n"))}</textarea>
+          <span>Bu tarihler seçili izin günlerine denk gelmelidir. Virgül veya satır sonuyla ayırabilirsiniz.</span></label>
         <fieldset data-linked-weekdays hidden><legend>Tekrar günleri</legend>
           ${["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"].map((label, index) =>
     `<label class="extras-check"><input type="checkbox" name="weekday" value="${index}">${label}</label>`).join("")}
@@ -247,7 +269,6 @@
           toast(error.message, true);
           return;
         }
-        if (!window.confirm(`${employeeIds.length} personel için izin oluşturulup hemen onaylanacak ve kayıtlı aylardaki uygun boş günlere işlenecek. Dolu hücreler ve kilitli dönemler değişmeyecek. Devam edilsin mi?`)) return;
       }
       extrasRun(event.submitter || form.querySelector("[data-linked-submit]"), async () => {
         const values = {
@@ -257,8 +278,39 @@
             end: data.get("pattern") === "single" ? data.get("start") : data.get("end"),
             weekdays: weekdayValues,
             note: data.get("note") || "",
+            excluded_dates: String(data.get("excluded_dates") || "")
+              .split(/[,\s;]+/).filter(Boolean),
         };
+        let overlapReview = null;
+        if (!editingRequest && context.require_active &&
+            typeof accessCanAdmin === "function" && accessCanAdmin()) {
+          const preview = await request("/api/linked-leave/overlap-preview", {
+            method: "POST", vpSuppressSaved: true, vpPreview: true,
+            body: JSON.stringify({ ...values, employee_ids: employeeIds }),
+          });
+          let confirmed = false;
+          if (preview.overlaps.length) {
+            const lines = preview.overlaps.slice(0, 12).map((item) => {
+              const person = state.people.find((row) => row.id === item.employee_id)?.name || `Personel #${item.employee_id}`;
+              return `${person} · ${kindLabels[item.kind] || item.kind} · ${statusLabels[item.status] || item.status} · ${item.start}–${item.end} · ${item.overlap_days.length} ortak gün`;
+            });
+            if (preview.overlaps.length > lines.length) lines.push(`${preview.overlaps.length - lines.length} başka kayıt daha var.`);
+            confirmed = window.confirm(`Seçilen günlerde mevcut bağlı izin kayıtları bulundu:\n${lines.join("\n")}\n\nBu inceleme personel talebiyle kalıcı eşleştirme yapmaz. Yine de yeni kayıt oluşturulsun mu?`);
+            if (!confirmed) return;
+          }
+          overlapReview = { preview_hash: preview.preview_hash, confirmed };
+        }
+        let approvalHashes = new Map();
+        if (approveNow) {
+          const preview = await request("/api/linked-leave/impact-preview", {
+            method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify({ ...values, employee_ids: employeeIds }),
+          });
+          approvalHashes = new Map(preview.people.map((person) => [person.employee_id, person.preview_hash]));
+          if (!window.confirm(approvalPrompt(preview, values.excluded_dates))) return;
+        }
         if (editingRequest) values.employee_id = employeeIds[0];
+        if (!editingRequest && context.require_active) values.require_active = true;
+        if (overlapReview) values.overlap_review = overlapReview;
         const saved = await request(editingRequest
           ? `/api/linked-leave/requests/${encodeURIComponent(editingRequest.id)}`
           : employeeIds.length > 1 ? "/api/linked-leave/requests/bulk" : "/api/linked-leave/requests", {
@@ -275,7 +327,9 @@
           for (const item of created) {
             try {
               const result = await request(`/api/linked-leave/requests/${encodeURIComponent(item.id)}/approve`, {
-                method: "POST", body: JSON.stringify({ revision: item.revision, status: "approved" }),
+                method: "POST", body: JSON.stringify({
+                  revision: item.revision, status: "approved", preview_hash: approvalHashes.get(item.employee_id),
+                }),
               });
               total.applied += Number(result.applied || 0);
               total.conflicts.push(...(result.conflicts || []));
@@ -291,7 +345,7 @@
           return;
         }
         await refreshRequests();
-        toast(`${employeeIds.length} personel için bekleyen izin talebi kaydedildi.`);
+        toast(`${employeeIds.length} personel için bekleyen izin talebi kaydedildi; ${values.excluded_dates.length} tarih istisnası uygulandı.`);
       });
     });
 
@@ -309,7 +363,8 @@
         const recurrence = item.pattern === "weekdays"
           ? ` · her ${item.weekdays.map((day) => ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"][day]).join(", ")}`
           : "";
-        const actions = [
+        const safeEmployee = Number.isSafeInteger(item.employee_id) && item.employee_id > 0;
+        const actions = safeEmployee ? [
           item.status !== "cancelled" && !(item.applied_months || []).length
             ? `<button class="button button-light" type="button" data-linked-action="edit" data-id="${escapeHtml(item.id)}">Düzenle</button>`
             : "",
@@ -331,8 +386,11 @@
             : "",
           ...(item.applied_months || []).map((month) =>
             `<button class="button button-light" type="button" data-linked-action="undo" data-id="${escapeHtml(item.id)}" data-month="${escapeHtml(month)}">${escapeHtml(month)} · İlişkili hücreleri geri al</button>`),
-        ].filter(Boolean).join("");
-        return `<li><div><strong>${escapeHtml(state.people.find((person) => person.id === item.employee_id)?.name || `Personel ${item.employee_id}`)}</strong>
+        ].filter(Boolean).join("") : '<span>Personel kimliği güvenle okunamadığı için işlem yapılamaz.</span>';
+        const personName = safeEmployee
+          ? state.people.find((person) => person.id === item.employee_id)?.name || `Personel ${item.employee_id}`
+          : "Personel kimliği güvenle okunamıyor";
+        return `<li><div><strong>${escapeHtml(personName)}</strong>
           <span>${escapeHtml(kindLabels[item.kind] || item.kind)} · ${escapeHtml(item.start)}${item.end !== item.start ? ` – ${escapeHtml(item.end)}` : ""}${recurrence}</span>
           <span>Durum: ${escapeHtml(statusLabels[item.status] || item.status)} · Sürüm ${item.revision}</span>
           ${item.note ? `<span>${escapeHtml(item.note)}</span>` : ""}</div><div class="dialog-actions">${actions}</div></li>`;
@@ -345,6 +403,10 @@
       const action = button.dataset.linkedAction;
       const id = button.dataset.id;
       extrasRun(button, async () => {
+        const selectedRequest = listedRequests.find((item) => item.id === id);
+        if (!selectedRequest || !Number.isSafeInteger(selectedRequest.employee_id) || selectedRequest.employee_id < 1) {
+          throw new Error("Personel kimliği güvenle okunamadı; işlem yapılmadı.");
+        }
         if (action === "edit") {
           const item = listedRequests.find((request) => request.id === id);
           if (!item) throw new Error("İzin listesi değişti; pencereyi yeniden açın.");
@@ -355,6 +417,7 @@
           for (const key of ["pattern", "start", "end", "kind", "note"]) {
             requestForm.elements.namedItem(key).value = String(item[key] ?? "");
           }
+          requestForm.elements.namedItem("excluded_dates").value = (item.excluded_dates || []).join("\n");
           requestForm.querySelectorAll('[name="weekday"]').forEach((input) => {
             input.checked = item.weekdays.includes(Number(input.value));
           });
@@ -397,7 +460,7 @@
               start: String(values.get("start")), end: String(values.get("end")),
             };
             const preview = await request("/api/linked-leave/move-preview", {
-              method: "POST", body: JSON.stringify(latestMove),
+              method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify(latestMove),
             });
             result.innerHTML = `<h4>${escapeHtml(item.start)}–${escapeHtml(item.end)} → ${escapeHtml(preview.start)}–${escapeHtml(preview.end)}</h4>
               <p>Eski ilişkili gün: ${preview.old_removals} · Yeni ilişkili gün: ${preview.new_applications}</p>
@@ -435,7 +498,10 @@
           const shifts = impact.shifts.map((shift) => {
             const names = shift.candidates.map((person) => escapeHtml(person.name)).join(", ");
             const more = shift.candidate_count - shift.candidates.length;
-            return `<li>${escapeHtml(shift.date)} · ${escapeHtml(shift.section)} · ${escapeHtml(shift.start)}–${escapeHtml(shift.end)}: ${names || "Uygun yedek bulunamadı"}${more ? ` ve ${more} kişi daha` : ""}</li>`;
+            const sameDuty = shift.duty_title
+              ? `Vardiya boyunca en az aynı görev (${escapeHtml(shift.duty_title)}): ${shift.same_duty_headcount_before} → ${shift.same_duty_headcount_remaining}; aynı bölümde kalan: ${shift.section_headcount_remaining}.`
+              : `Görev bilgisi personel kartında yok; vardiya boyunca en az aynı bölümde kalan: ${shift.section_headcount_remaining}.`;
+            return `<li>${escapeHtml(shift.date)} · ${escapeHtml(shift.section)} · ${escapeHtml(shift.start)}–${escapeHtml(shift.end)}: ${sameDuty} ${names || "Uygun yedek bulunamadı"}${more ? ` ve ${more} kişi daha` : ""}</li>`;
           }).join("");
           const gaps = impact.gaps.map((gap) =>
             `<li>${escapeHtml(gap.date)} · ${escapeHtml(gap.section)} · ${escapeHtml(gap.start)}–${escapeHtml(gap.end)}: eksik ${gap.before} → ${gap.after}</li>`).join("");
@@ -485,6 +551,11 @@
                 <tbody>${[
                   ["İzin gün sayısı", (item) => item.requested_days],
                   ["Etkilenen vardiya", (item) => item.shifts.length],
+                  ["En az aynı görevde kalan", (item) => {
+                    const counts = item.shifts.map((shift) => shift.same_duty_headcount_remaining)
+                      .filter(Number.isInteger);
+                    return counts.length ? Math.min(...counts) : "Hesaplanamadı";
+                  }],
                   ["Uygun yedek toplamı", (item) => item.shifts.reduce((sum, shift) => sum + shift.candidate_count, 0)],
                   ["Yeni/büyüyen kadro açığı aralığı", (item) => item.gaps.length],
                 ].map(([label, value]) => `<tr><th>${escapeHtml(label)}</th>${columns.map(([, item]) =>
@@ -492,7 +563,7 @@
               </table></div>${columns.slice(1).map(([label, item]) => `<section>
                 <h5>${escapeHtml(label)} · vardiya/yedek ayrıntısı</h5>
                 ${item.shifts.length ? `<ul>${item.shifts.map((shift) =>
-                  `<li>${escapeHtml(shift.date)} · ${escapeHtml(shift.section)} · ${escapeHtml(shift.start)}–${escapeHtml(shift.end)}: ${shift.candidate_count} uygun yedek</li>`).join("")}</ul>` : "<p>Etkilenen vardiya yok.</p>"}
+                  `<li>${escapeHtml(shift.date)} · ${escapeHtml(shift.section)} · ${escapeHtml(shift.start)}–${escapeHtml(shift.end)}: vardiya boyunca en az ${shift.same_duty_headcount_remaining ?? "görev bilgisi yok"} aynı görevde kalan · ${shift.candidate_count} uygun yedek</li>`).join("")}</ul>` : "<p>Etkilenen vardiya yok.</p>"}
                 ${item.gaps.length ? `<ul>${item.gaps.map((gap) =>
                   `<li>${escapeHtml(gap.date)} · ${escapeHtml(gap.section)} · ${escapeHtml(gap.start)}–${escapeHtml(gap.end)}: eksik ${gap.before} → ${gap.after}</li>`).join("")}</ul>` : "<p>Yeni veya büyüyen kadro açığı yok.</p>"}
               </section>`).join("")}<p>Bu karşılaştırma hiçbir talebi veya çizelgeyi değiştirmedi.</p>`;
@@ -503,10 +574,26 @@
           outcome.scrollIntoView({ block: "nearest" });
         } else if (action === "approve" || action === "cancel") {
           ensureScheduleClean();
-          if (action === "approve" && !window.confirm("İzin onaylanacak ve kayıtlı tüm aylardaki uygun boş günlere otomatik işlenecek. Dolu hücreler ve kilitli dönemler değişmeyecek. Onaylıyor musunuz?")) return;
+          let approvalPreviewHash = "";
+          if (action === "approve") {
+            const item = listedRequests.find((request) => request.id === id);
+            if (!item || item.status !== "pending") throw new Error("Onaylanacak bekleyen izin bulunamadı.");
+            const preview = await request("/api/linked-leave/impact-preview", {
+              method: "POST", vpSuppressSaved: true, vpPreview: true,
+              body: JSON.stringify({
+                employee_ids: [item.employee_id], pattern: item.pattern, start: item.start, end: item.end,
+                weekdays: item.weekdays, kind: item.kind, note: item.note,
+              }),
+            });
+            approvalPreviewHash = preview.people[0].preview_hash;
+            if (!window.confirm(approvalPrompt(preview))) return;
+          }
           const result = await request(`/api/linked-leave/requests/${encodeURIComponent(id)}/approve`, {
             method: "POST",
-            body: JSON.stringify({ revision: Number(button.dataset.revision), status: action === "approve" ? "approved" : "cancelled" }),
+            body: JSON.stringify({
+              revision: Number(button.dataset.revision), status: action === "approve" ? "approved" : "cancelled",
+              ...(action === "approve" ? { preview_hash: approvalPreviewHash } : {}),
+            }),
           });
           showOutcome(result, action === "approve" ? "İzin onaylandı." : "İzin iptal edildi.");
           if (action === "approve") await refreshLinkedSchedule();
@@ -514,7 +601,7 @@
           const month = linkedMonth();
           ensureScheduleClean();
           const preview = await request("/api/linked-leave/preview", {
-            method: "POST", body: JSON.stringify({ month, request_ids: [id] }),
+            method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify({ month, request_ids: [id] }),
           });
           const summary = `${preview.placements.length} hücre uygulanacak; ${preview.conflicts.length} dolu veya çakışan hücre korunacak.`;
           if (!window.confirm(`${summary}\nÖnizlemeyi onaylayıp uygun boş günlere uygula?`)) return;
@@ -591,12 +678,14 @@
         const target = body.querySelector("[data-linked-candidates]");
         target.innerHTML = result.candidates.length
           ? `<ul>${result.candidates.map((item) =>
-            `<li><strong>${escapeHtml(item.name)}</strong> · ${item.eligible ? "Uygun" : `Uygun değil: ${escapeHtml(item.reasons.join(" "))}`}
+            `<li><strong>${escapeHtml(item.name)}</strong> · ${item.eligible ? "Kayıtlı uygunluk kontrollerinde engel yok" : `Kontrol engeli: ${escapeHtml(item.reasons.join(" "))}`}
+              ${item.advisories?.length ? `<div>Tercih uyarısı: ${escapeHtml(item.advisories.join(" "))}</div>` : ""}
               ${item.hour_projection ? `<div class="candidate-hours"><b>Kaydedilmiş hafta saatleri:</b> ${item.hour_projection.weeks.map((week) =>
                 `${escapeHtml(week.start)}–${escapeHtml(week.end)}: ${week.scheduled_hours_before} → ${week.projected_hours} saat` +
-                (week.configured_limit_hours ? ` · yapılandırılmış sınır ${week.configured_limit_hours} saat (${week.limit_assessment === "exceeds_configured_limit" ? "aşılır" : "içinde"})` : " · sınır yapılandırılmamış")
+                (week.configured_limit_hours ? ` · normal çalışma eşiği ${week.configured_limit_hours} saat (${week.limit_assessment === "exceeds_configured_limit" ? "aşılır" : "içinde"})` : " · normal çalışma eşiği yapılandırılmamış")
               ).join("; ")}<small>${item.hour_projection.unknowns.map(escapeHtml).join(" ")}</small></div>` : ""}</li>`).join("")}</ul>
             <p><b>Kontrol edilen kurallar:</b> ${escapeHtml(result.checked_rules.join(", "))}</p>
+            <p>Engeli olmayan adaylar önce gösterilir; bunlar arasında normal çalışma eşiğini aşmayanlar öndedir. Bu eşik fazla mesai hesabı içindir; tek başına yasal çalışma sınırı değildir. Eksik kayıtlar ve mola düşümü ayrıca değerlendirilmelidir.</p>
             ${result.required_skills.length ? `<p>Gerekli yetkinlikler: ${escapeHtml(result.required_skills.join(", "))}</p>` : ""}`
           : "<p>Etkin personel bulunamadı.</p>";
       });
@@ -609,7 +698,7 @@
       const data = new FormData(hourlyForm);
       extrasRun(hourlyForm.querySelector('[type="submit"]'), async () => {
         const preview = await request("/api/linked-leave/hourly-preview", {
-          method: "POST",
+          method: "POST", vpSuppressSaved: true, vpPreview: true,
           body: JSON.stringify({
             employee_id: Number(data.get("employee_id")), date: data.get("date"),
             start: data.get("start"), end: data.get("end"),

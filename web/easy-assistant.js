@@ -34,7 +34,7 @@
 
   function attendanceTarget(node) {
     const input = node.closest?.('[data-action="attendance-code"]');
-    return input ? {
+    return input && !input.disabled && Number.isSafeInteger(Number(input.dataset.person)) && Number(input.dataset.person) > 0 ? {
       employee_id: Number(input.dataset.person), date: input.dataset.day, code: input.value,
     } : null;
   }
@@ -51,12 +51,17 @@
 
   function selectRectangle(target, add = false) {
     if (!anchor || !state.attendance) anchor = target;
-    if (!add) selected.clear();
     const people = state.attendance.rows.map((row) => row.employee_id);
     const dates = state.attendance.dates;
     const a = people.indexOf(anchor.employee_id), b = people.indexOf(target.employee_id);
     const c = dates.indexOf(anchor.date), d = dates.indexOf(target.date);
     if ([a, b, c, d].some((index) => index < 0)) return;
+    if (people.slice(Math.min(a, b), Math.max(a, b) + 1)
+      .some((id) => !Number.isSafeInteger(id) || id < 1)) {
+      toast("Seçimde güvenle okunamayan personel kimliği var; seçim değiştirilmedi.", true);
+      return;
+    }
+    if (!add) selected.clear();
     for (let row = Math.min(a, b); row <= Math.max(a, b); row += 1) {
       const person = state.attendance.rows[row];
       for (let day = Math.min(c, d); day <= Math.max(c, d); day += 1) {
@@ -334,12 +339,14 @@
   async function openGuide() {
     const settings = state.uiSettings.easy_guide || { step: 0, completed: [], dismissed: false };
     let progress = clone(settings);
+    const context = currentViewHelp();
     const dialog = extrasDialog("easy-detailed-guide", "Adım adım kullanım rehberi",
       "Bölümleri istediğiniz sırada açabilirsiniz. İlerleme bu uygulamanın ayarlarında saklanır.");
     const body = dialog.querySelector(".extras-body");
     const render = () => {
       const lesson = lessons[progress.step];
-      body.innerHTML = `<nav class="easy-guide-index" aria-label="Rehber bölümleri">${lessons.map((item, index) =>
+      body.innerHTML = `${context ? `<p data-guide-context><strong>Bu ekran:</strong> ${escapeHtml(context)}</p>` : ""}
+        <nav class="easy-guide-index" aria-label="Rehber bölümleri">${lessons.map((item, index) =>
         `<button type="button" class="button button-outline" data-lesson="${index}" aria-current="${index === progress.step ? "step" : "false"}">${progress.completed.includes(index) ? "✓ " : ""}${index + 1}. ${escapeHtml(item.title)}</button>`).join("")}</nav>
         <h3>${progress.step + 1}. ${escapeHtml(lesson.title)}</h3>
         <ol>${lesson.steps.map((text) => `<li>${escapeHtml(text)}</li>`).join("")}</ol>
@@ -639,6 +646,7 @@
       add("Kodu kopyala", () => { clipboard = target.code; toast("Puantaj kodu kopyalandı."); });
       if (clipboard !== null) add("Kodu seçili günlere yapıştır", () => {
         const cells = selectedCells();
+        gridRequireSafeAttendancePeople(cells.map((cell) => cell.employee_id));
         if (!window.confirm(`${cells.length} hücreye “${clipboard || "boş"}” kodu girilsin mi? Mevcut kodlar değişebilir.`)) return;
         for (const cell of cells) {
           const input = [...document.querySelectorAll('[data-action="attendance-code"]')].find((item) =>
@@ -815,8 +823,7 @@
 
   const originalCommands = wsCommands;
   wsCommands = function easyCommands(query) {
-    const fold = (text) => text.toLocaleLowerCase("tr-TR").replace(/ı/g, "i").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    const text = fold(query);
+    const text = wsNormalize(query);
     const aliases = [
       [/excel|cikti|yazdir/, "Yazdırma"], [/izinli|izin talep|izin kay|sabit izin/, "Bağlantılı izin"],
       [/rehber|nasil|yardim/, "Başlangıç rehberi"], [/tutanak|belge/, "Belge ve tutanak"],
@@ -824,7 +831,7 @@
     ];
     const matched = aliases.filter(([pattern]) => pattern.test(text)).flatMap(([, prefix]) =>
       EXTRAS_MENU.map(([label, action], index) => ({ label, action, index })).filter((item) => item.label.startsWith(prefix)));
-    return [...new Map([...originalCommands(query), ...matched].map((item) => [item.index, item])).values()].slice(0, 8);
+    return [...new Map([...originalCommands(query), ...matched].map((item) => [item.index, item])).values()];
   };
   const search = openSearch;
   openSearch = function easySearch() {

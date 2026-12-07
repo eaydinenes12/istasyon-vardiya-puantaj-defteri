@@ -59,7 +59,7 @@ def locks(store, month):
     )]
 
 
-def set_lock(store, payload):
+def set_lock(store, payload, authorize=None):
     required = {"month", "row_id", "date", "revision", "protected"}
     if (not isinstance(payload, dict) or not required.issubset(payload)
             or set(payload) - required - {"reason"}):
@@ -78,8 +78,13 @@ def set_lock(store, payload):
         if not 5 <= len(reason) <= 200:
             raise ValueError("Koruma gerekçesi 5-200 karakter olmalıdır.")
     connection = store.connection
+    if authorize:
+        authorize()
+    store._backup_before_change()
     connection.execute("BEGIN IMMEDIATE")
     try:
+        if authorize:
+            authorize()
         current = store.schedule_month(month)
         if current["revision"] != payload["revision"]:
             raise ValueError("Vardiya kaydı değişti; ayı yeniden açın.")

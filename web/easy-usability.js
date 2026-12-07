@@ -307,7 +307,7 @@
     scope.textContent = [...months, ...sections, `${people.size} ${changed ? "etkilenen" : "seçili"} personel`].join(" · ");
   }
 
-  async function previewBulk(kind, cells, values, opener) {
+  async function previewBulk(kind, cells, values, opener, explanation = null) {
     if (!canWrite(kind)) throw new Error("Bu tabloyu düzenleme yetkiniz yok.");
     if (state.formatMode) throw new Error("Önce biçimlendirme modundan çıkın.");
     const month = monthFor(kind);
@@ -338,11 +338,17 @@
       "Yalnız aşağıdaki değişiklikler çalışma taslağına uygulanır. Kalıcı kayıt için ayrıca Kaydet gerekir; tek Geri al ile geri dönebilirsiniz.");
     const changes = changedCells(kind, cells, before, proposed);
     setBulkScope(dialog, kind, changes, true);
+    const reasonFor = (cell) => {
+      const item = explanation?.reasons.get(JSON.stringify([cell.employee_id, cell.section, cell.date]));
+      return item && same(item.value, cellValue(kind, cell, proposed))
+        ? item.text : "Bu hücre için döngü gerekçesi yok; yeni değeri ayrıca inceleyin.";
+    };
     dialog.querySelector(".extras-body").innerHTML = `<p>${changes.length} hücre değişecek. ${kind === "schedule"
       ? "Bağlı izinler dahil tüm değişen günler gösterilir; plan kuralları kontrol edildi."
       : "Manuel puantaj kodları değişir; çalışma ve ücret hesaplama kuralları değişmez."} Kaydet sırasında tekrar doğrulanır.</p>
-      <div class="controls-table-wrap"><table class="extras-table"><thead><tr><th>Personel</th><th>Tarih</th><th>Önce</th><th>Sonra</th></tr></thead><tbody>${changes.map((cell) =>
-        `<tr><td>${escapeHtml(nameFor(cell.employee_id))}</td><td>${escapeHtml(cell.date)}</td><td>${escapeHtml(valueLabel(cellValue(kind, cell, before)))}</td><td>${escapeHtml(valueLabel(cellValue(kind, cell, proposed)))}</td></tr>`).join("")}</tbody></table></div>
+      ${explanation ? `<p>${escapeHtml(explanation.note)}</p>` : ""}
+      <div class="controls-table-wrap"><table class="extras-table"><thead><tr><th>Personel</th><th>Tarih</th><th>Önce</th><th>Sonra</th>${explanation ? "<th>Gerekçe</th>" : ""}</tr></thead><tbody>${changes.map((cell) =>
+        `<tr><td>${escapeHtml(nameFor(cell.employee_id))}</td><td>${escapeHtml(cell.date)}</td><td>${escapeHtml(valueLabel(cellValue(kind, cell, before)))}</td><td>${escapeHtml(valueLabel(cellValue(kind, cell, proposed)))}</td>${explanation ? `<td>${escapeHtml(reasonFor(cell))}</td>` : ""}</tr>`).join("")}</tbody></table></div>
       ${skipped.length ? `<p>${skipped.length} korunan hücre atlandı:</p><ul>${skipped.map((item) =>
         `<li>${escapeHtml(nameFor(item.employee_id))} · ${escapeHtml(item.section)} · ${escapeHtml(item.day)}</li>`).join("")}</ul>` : ""}
       ${findings.length ? `<p>${findings.length} plan bulgusu var. Uyarı, izin veya hukuki onay değildir.</p><ul>${findings.slice(0, 20).map((item) => `<li>${escapeHtml(item.message)}</li>`).join("")}</ul>` : ""}`;

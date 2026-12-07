@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from io import BytesIO, StringIO
+from itertools import islice
 from typing import Any
 
 from openpyxl import load_workbook
@@ -90,13 +91,22 @@ def _parse_time(value: Any) -> str:
     return f"{hour:02}:{minute:02}" if hour < 24 and minute < 60 else ""
 
 
+def _limited_rows(rows) -> list[list[Any]]:
+    limit = PDKS_MAX_RECORDS + 20
+    result = [list(row) for row in islice(rows, limit + 1)]
+    if len(result) > limit:
+        raise ValueError(f"PDKS dosyası {limit} satır sınırını aşıyor; aktarım yapılmadı. "
+                         "Kaynağı seçilen döneme göre daraltıp yeniden deneyin.")
+    return result
+
+
 def _table_rows(filename: str, content: bytes) -> list[list[Any]]:
     lower = filename.casefold()
     if lower.endswith((".xlsx", ".xlsm")):
         workbook = load_workbook(BytesIO(content), data_only=True, read_only=True)
         try:
             sheet = workbook.worksheets[0]
-            return [list(row) for row in sheet.iter_rows(values_only=True)][: PDKS_MAX_RECORDS + 20]
+            return _limited_rows(sheet.iter_rows(values_only=True))
         finally:
             workbook.close()
     if not lower.endswith((".csv", ".txt")):
@@ -107,9 +117,11 @@ def _table_rows(filename: str, content: bytes) -> list[list[Any]]:
             break
         except UnicodeDecodeError:
             continue
+    else:
+        raise ValueError("PDKS CSV dosyasını UTF-8 veya Windows-1254 kodlamasıyla kaydedip yeniden deneyin.")
     sample = text[:4096]
     delimiter = max(";,\t", key=sample.count)
-    return list(csv.reader(StringIO(text), delimiter=delimiter))[: PDKS_MAX_RECORDS + 20]
+    return _limited_rows(csv.reader(StringIO(text), delimiter=delimiter))
 
 
 def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
@@ -130,7 +142,7 @@ def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
         )
     punches: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     records: dict[tuple[str, str], dict[str, Any]] = {}
-    names: dict[str, str] = {}
+    names: dict[tuple[str, str], str] = {}
     seen = set()
     findings = []
     counts = {"duplicate": 0, "missing": 0, "midnight": 0}
@@ -140,7 +152,7 @@ def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
     def flag(kind, name, day, line):
         counts[kind] += 1
         if kind == "missing":
-            missing_by_day[day].add(name_key(name))
+            missing_by_day[day].add(name.casefold())
         if len(findings) < 100:
             findings.append({"kind": kind, "name": name, "date": day, "row": line})
 
@@ -150,9 +162,14 @@ def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
         raw_date = cell("date")
         day = _parse_date(raw_date)
         if not name or day is None:
-            continue
-        key = (name_key(name), day.isoformat())
-        names[key[0]] = name
+            if not any(value is not None and str(value).strip() for value in row):
+                continue
+            raise ValueError(
+                f"PDKS dosyasında {line}. satırın personel adı veya tarihi eksik ya da geçersiz; "
+                "aktarım yapılmadı. Satırı düzeltip dosyayı yeniden seçin."
+            )
+        key = (name.casefold(), day.isoformat())
+        names[key] = name
         inspect = health is not None and (month is None or key[1][:7] == month)
         if "in" in roles or "out" in roles:
             entry, leave = _parse_time(cell("in")), _parse_time(cell("out"))
@@ -210,10 +227,10 @@ def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
         if key in first_punch_row and (
             len(values) % 2 == 1 or values[0]["time"] == values[-1]["time"]
         ):
-            flag("missing", names[key[0]], key[1], values[-1]["row"])
+            flag("missing", names[key], key[1], values[-1]["row"])
     result = [
         {
-            "name": names[key[0]], "date": key[1], "in": value["in"], "out": value["out"],
+            "name": names[key], "date": key[1], "in": value["in"], "out": value["out"],
             "punches": value.get("punches", []), "pairings": value.get("pairings", []),
         }
         for key, value in sorted(records.items(), key=lambda item: (item[0][1], item[0][0]))
@@ -229,6 +246,29 @@ def parse_pdks(filename: str, content: bytes, *, health: dict | None = None,
                                  for day, people in sorted(missing_by_day.items()) if len(people) >= 2],
         })
     return result
+
+
+def validate_pdks_sources(saved: Any) -> None:
+    if not isinstance(saved, dict):
+        raise ValueError("Kayıtlı PDKS kaynak listesi geçersiz; kayıtlar değiştirilmedi.")
+
+
+def validate_pdks_source_capacity(saved: dict, month: str) -> None:
+    validate_pdks_sources(saved)
+    if month not in saved and len(saved) >= 6:
+        raise ValueError(
+            "En az 6 dönem PDKS kaydı var; başka bir dönem otomatik silinmeyecek. "
+            "Yeni dönem almadan önce kayıtları yedekleyip gerekirse ilgili ayın PDKS verisini açıkça silin."
+        )
+
+
+def pdks_source_count(saved: dict, month: str) -> tuple[bool, int | None]:
+    validate_pdks_sources(saved)
+    if month not in saved:
+        return False, None
+    source = saved[month]
+    records = source.get("records") if isinstance(source, dict) else None
+    return True, len(records) if isinstance(records, list) else None
 
 
 def normalize_pdks_records(records: Any) -> list[dict[str, str]]:
@@ -273,6 +313,35 @@ def _clock_drift_review(offsets: list[int]) -> dict[str, Any]:
     }
 
 
+def validate_pdks_identity(month, people, records):
+    counts = defaultdict(int)
+    by_id = {person["id"]: person for person in people}
+    by_key = {name_key(person["name"]): person for person in people}
+    for person in people:
+        counts[name_key(person["name"])] += 1
+    seen = set()
+    for record in records:
+        if record["date"][:7] != month:
+            continue
+        if "employee_id" in record:
+            employee_id = record["employee_id"]
+            if type(employee_id) is not int or employee_id not in by_id:
+                raise ValueError("PDKS kaydındaki personel kimliği geçersiz; kaynak değiştirilmedi.")
+        elif counts[name_key(record["name"])] > 1:
+            raise ValueError(
+                "PDKS adı birden fazla personelle eşleşiyor; yanlış kişiye bağlanmaması için "
+                "personel kayıtlarını PDKS eşleştirmesinde ayırt edilebilir hale getirin."
+            )
+        else:
+            person = by_key.get(name_key(record["name"]))
+            employee_id = person["id"] if person else None
+        if employee_id is not None:
+            key = (employee_id, record["date"])
+            if key in seen:
+                raise ValueError("PDKS kaynağında aynı kişi ve gün için ayrı kayıtlar var; önce kaynakları ayırt edin.")
+            seen.add(key)
+
+
 def pdks_compare(
     month: str,
     entries: list[dict[str, Any]],
@@ -285,7 +354,9 @@ def pdks_compare(
     Each PDKS record belongs to the shift that starts on its date; an exit time
     earlier than the entry time is treated as the next morning (overnight shift)."""
     month_days = {day.isoformat() for day in scheduling.month_dates(month)}
+    validate_pdks_identity(month, people, records)
     by_key = {name_key(person["name"]): person for person in people}
+    by_id = {person["id"]: person for person in people}
     plans: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     for row in entries:
         for day, item in row.get("days", {}).items():
@@ -296,7 +367,7 @@ def pdks_compare(
     for record in records:
         if record["date"] not in month_days:
             continue
-        person = by_key.get(name_key(record["name"]))
+        person = by_id[record["employee_id"]] if "employee_id" in record else by_key.get(name_key(record["name"]))
         if person is None:
             unknown[record["name"]] += 1
             continue
@@ -304,11 +375,13 @@ def pdks_compare(
     names = {int(person["id"]): person["name"] for person in people}
     planned_people = {employee_id for employee_id, _ in plans} | {employee_id for employee_id, _ in actual}
     items: list[dict[str, Any]] = []
+    duration_comparisons: list[dict[str, Any]] = []
     clock_offsets = []
     summary: dict[int, dict[str, Any]] = {
         employee_id: {"employee_id": employee_id, "name": names.get(employee_id, "Personel"),
                       "late_minutes": 0, "early_minutes": 0, "late_count": 0, "early_count": 0,
-                      "no_show": 0, "unplanned": 0, "missing_punch": 0}
+                      "no_show": 0, "unplanned": 0, "missing_punch": 0,
+                      "missing_entry": 0, "missing_exit": 0}
         for employee_id in planned_people
     }
 
@@ -344,7 +417,13 @@ def pdks_compare(
             continue
         if not record["in"] or not record["out"]:
             stats["missing_punch"] += 1
-            add("missing_punch", "warning", employee_id, day,
+            if not record["in"]:
+                stats["missing_entry"] += 1
+            if not record["out"]:
+                stats["missing_exit"] += 1
+            kind = ("missing_punch" if not record["in"] and not record["out"]
+                    else "missing_entry" if not record["in"] else "missing_exit")
+            add(kind, "warning", employee_id, day,
                 f"Eksik okutma: giriş {record['in'] or 'yok'}, çıkış {record['out'] or 'yok'}")
         spans = []
         for item in works:
@@ -352,6 +431,18 @@ def pdks_compare(
             spans.append((begin, begin + ((_minutes(item["end"]) - begin) % 1440 or 1440), item))
         start, _, plan = min(spans, key=lambda span: span[0])
         _, end, plan_end = max(spans, key=lambda span: span[1])
+        if record["in"] and record["out"]:
+            actual_start = _minutes(record["in"])
+            actual_end = _minutes(record["out"])
+            if actual_end < actual_start:
+                actual_end += 1440
+            planned_minutes = end - start
+            actual_minutes = actual_end - actual_start
+            duration_comparisons.append({
+                "employee_id": employee_id, "name": names.get(employee_id, "Personel"), "date": day,
+                "planned_minutes": planned_minutes, "actual_minutes": actual_minutes,
+                "difference_minutes": actual_minutes - planned_minutes,
+            })
         if record["in"] and record["out"]:
             arrival_offset = _minutes(record["in"]) - start
             if arrival_offset < -720:
@@ -393,9 +484,17 @@ def pdks_compare(
         "records": sum(1 for record in records if record["date"] in month_days),
         "items": items,
         "people": sorted(summary.values(), key=lambda item: item["name"].casefold()),
+        "durations": sorted(duration_comparisons, key=lambda item: (item["date"], item["name"].casefold())),
         "unknown_names": [{"name": name, "count": count} for name, count in sorted(unknown.items())],
-        "counts": {kind: sum(item["type"] == kind for item in items)
-                   for kind in ("no_show", "unplanned", "late", "early", "missing_punch")},
+        "counts": {
+            "no_show": sum(item["type"] == "no_show" for item in items),
+            "unplanned": sum(item["type"] == "unplanned" for item in items),
+            "late": sum(item["type"] == "late" for item in items),
+            "early": sum(item["type"] == "early" for item in items),
+            "missing_punch": sum(person["missing_punch"] for person in summary.values()),
+            "missing_entry": sum(person["missing_entry"] for person in summary.values()),
+            "missing_exit": sum(person["missing_exit"] for person in summary.values()),
+        },
         "clock_drift_review": _clock_drift_review(clock_offsets),
     }
 

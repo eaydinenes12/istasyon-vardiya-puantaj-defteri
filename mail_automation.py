@@ -130,13 +130,17 @@ def initialize(connection) -> None:
         """
     )
     columns = {row[1] for row in connection.execute("PRAGMA table_info(mail_automation_jobs)")}
-    for name, definition in _JOB_COLUMNS.items():
-        if name not in columns:
-            connection.execute(f"ALTER TABLE mail_automation_jobs ADD COLUMN {name} {definition}")
-    if "active_since" not in columns:
-        # Plans saved by older versions only catch up occurrences after their last save.
-        connection.execute("UPDATE mail_automation_jobs SET active_since=updated_at WHERE active_since=''")
-        connection.commit()
+    if _JOB_COLUMNS.keys() <= columns:
+        return
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(mail_automation_jobs)")}
+        for name, definition in _JOB_COLUMNS.items():
+            if name not in columns:
+                connection.execute(f"ALTER TABLE mail_automation_jobs ADD COLUMN {name} {definition}")
+        if "active_since" not in columns:
+            # Plans saved by older versions only catch up occurrences after their last save.
+            connection.execute("UPDATE mail_automation_jobs SET active_since=updated_at WHERE active_since=''")
 
 
 def recipient_permissions(store) -> list[dict[str, Any]]:
@@ -425,6 +429,8 @@ def _job_view(row, ready: bool, now: datetime) -> dict[str, Any]:
     status, error = _last_result(row, now)
     due_now = False
     next_run = None
+    pending_since = None
+    pending_minutes = None
     if ready and row["enabled"]:
         if status == "retry" and row["next_retry_at"]:
             next_run = row["next_retry_at"]
@@ -432,6 +438,12 @@ def _job_view(row, ready: bool, now: datetime) -> dict[str, Any]:
             due = _find_due(row, now)
             due_now = bool(due and due[0] != row["last_occurrence"])
             next_run = _stamp(now) if due_now else _stamp(_next_occurrence(row, _local(now)).astimezone())
+            active_since = _parse_stamp(_field(row, "active_since", ""))
+            scheduled = _latest_occurrence(row, _local(now)) if due_now else None
+            if (scheduled and active_since and _local(active_since) <= scheduled
+                    and status not in ("sending", "unknown", "partial", "retry")):
+                pending_since = _stamp(scheduled.astimezone())
+                pending_minutes = max(0, int((now - scheduled.astimezone()).total_seconds() // 60))
     return {
         "id": row["id"], "kind": row["kind"], "kinds": _job_kinds(row), "cadence": row["cadence"],
         "weekday": row["weekday"], "month_day": row["month_day"],
@@ -443,6 +455,7 @@ def _job_view(row, ready: bool, now: datetime) -> dict[str, Any]:
         "last_attempt_at": row["last_attempt_at"], "last_sent_at": row["last_sent_at"],
         "next_retry_at": row["next_retry_at"], "pending_month": row["pending_month"],
         "next_run_at": next_run, "due_now": due_now,
+        "pending_since": pending_since, "pending_minutes": pending_minutes,
         "can_resend": bool(ready and row["enabled"] and status in _RESEND_STATES),
         "can_send_now": bool(ready and row["enabled"] and status != "sending"),
     }

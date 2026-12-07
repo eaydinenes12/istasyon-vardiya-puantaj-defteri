@@ -303,6 +303,309 @@ def run(folder):
               addEventListener('unhandledrejection', event => window.__workforceRuntimeErrors.push(
                 String(event.reason || 'unhandled rejection')));
             })()""")
+            suggestion = page.js(f"""(async () => {{
+              const saved = {{
+                schedule: state.schedule, neighbors: state.neighborSchedules,
+                month: state.scheduleMonth, week: state.weekIndex, people: state.people,
+                filters: state.scheduleFilters, request: window.request,
+                confirm: window.confirm, promptInput: window.prompt,
+                protections: state.scheduleProtections,
+                templates: state.scheduleTemplates,
+                templateHtml: document.querySelector("#schedule-template-select").innerHTML,
+                templateValue: document.querySelector("#schedule-template-select").value,
+                setDirty: setScheduleDirty, renderSchedule,
+              }};
+              const targetMonth = {json.dumps(month)};
+              const targetDay = targetMonth + "-02";
+              const adaId = {json.dumps(ada)};
+              const boraId = {json.dumps(bora)};
+              const sourceDays = {{}};
+              for (let offset = 0; offset < 7; offset++) {{
+                const day = dateKey(localDate(2026, 9, 26 + offset));
+                sourceDays[day] = {{kind: "work", start: "08:00", end: "16:00"}};
+              }}
+              state.scheduleMonth = targetMonth;
+              state.weekIndex = weekStarts(targetMonth).findIndex(start => {{
+                const end = localDate(start.getFullYear(), start.getMonth(), start.getDate() + 6);
+                return dateKey(start) <= targetDay && dateKey(end) >= targetDay;
+              }});
+              state.people = [
+                {{id: adaId, name: "Acceptance Ada", active: true}},
+                {{id: boraId, name: "Acceptance Bora", active: true}},
+              ];
+              state.schedule = {{month: targetMonth, entries: [
+                {{row_id: "selected-ada", employee_id: adaId, section: "MARKET", slot: 1, days: {{}}}},
+                {{row_id: "unselected-bora", employee_id: boraId, section: "MARKET", slot: 2, days: {{}}}},
+              ]}};
+              state.neighborSchedules = {{ "2026-10": {{entries: [
+                {{row_id: "source-ada", employee_id: adaId, section: "MARKET", slot: 1, days: sourceDays}},
+                {{row_id: "source-bora", employee_id: boraId, section: "MARKET", slot: 2, days: sourceDays}},
+              ]}} }};
+              state.scheduleFilters = {{query: "acceptance ada", section: "MARKET", kind: "missing"}};
+              let approvedForTest = [];
+              window.request = async path => {{
+                if (path.startsWith("/api/employee-profile")) return {{profile: {{}}}};
+                if (path.startsWith("/api/leave-requests")) return {{requests: approvedForTest}};
+                if (path === "/api/compliance-settings") return {{legal_rest_hours: 11}};
+                if (path === "/api/schedule/suggestion-check") return {{
+                  baseline: {{staffing: 0, skill_coverage: 0, preferences: 0}},
+                  proposed: {{staffing: 0, skill_coverage: 0, preferences: 0}},
+                }};
+                throw new Error("Unexpected suggestion request: " + path);
+              }};
+              let prompt = "";
+              window.confirm = message => {{ prompt = message; return false; }};
+              window.prompt = () => "2";
+              const before = JSON.stringify(state.schedule.entries);
+              try {{
+                await suggestWeek();
+                const filteredPrompt = prompt;
+                state.people[1].active = false;
+                state.scheduleFilters = {{query: "", section: "MARKET", kind: "missing"}};
+                prompt = "";
+                await suggestWeek();
+                const archivedPrompt = prompt;
+                const unchanged = JSON.stringify(state.schedule.entries) === before;
+                state.schedule.entries[0].days = {{
+                  [targetMonth + "-15"]: {{kind: "work", start: "10:00", end: "18:00"}},
+                  [targetMonth + "-16"]: {{kind: "leave", note: "protected"}},
+                  [targetMonth + "-09"]: {{kind: "weekly_off"}},
+                  [targetMonth + "-03"]: {{kind: "work", start: "08:00", end: "16:00"}},
+                  [targetMonth + "-04"]: {{kind: "work", start: "08:00", end: "16:00"}},
+                }};
+                state.scheduleProtections = {{
+                  [targetMonth + "|selected-ada|" + targetMonth + "-16"]: true,
+                }};
+                state.scheduleFilters = {{query: "", section: "MARKET", kind: ""}};
+                const beforeReplan = JSON.stringify(state.schedule.entries);
+                const confirmations = [];
+                window.prompt = () => "15";
+                window.confirm = message => {{
+                  confirmations.push(message);
+                  return confirmations.length === 1;
+                }};
+                await suggestWeek();
+                const replanUnchanged = JSON.stringify(state.schedule.entries) === beforeReplan;
+                setScheduleDirty = () => {{}};
+                renderSchedule = () => {{}};
+                window.prompt = () => "15,16";
+                window.confirm = () => true;
+                await suggestWeek();
+                const appliedWork = state.schedule.entries[0].days[targetMonth + "-15"];
+                const appliedProtected = state.schedule.entries[0].days[targetMonth + "-16"];
+                state.scheduleProtections = {{}};
+                const approvedDay = targetMonth + "-16";
+                state.schedule.entries[0].days[approvedDay] = {{
+                  kind: "work", start: "10:00", end: "18:00",
+                }};
+                approvedForTest = [{{
+                  employee_id: adaId, status: "approved", start: approvedDay, end: approvedDay,
+                }}];
+                const beforeApprovedLeave = JSON.stringify(state.schedule.entries[0].days[approvedDay]);
+                const approvedConfirmations = [];
+                window.prompt = () => "16";
+                window.confirm = message => {{
+                  approvedConfirmations.push(message);
+                  return true;
+                }};
+                await suggestWeek();
+                const approvedLeavePreserved =
+                  JSON.stringify(state.schedule.entries[0].days[approvedDay]) === beforeApprovedLeave
+                  && approvedConfirmations.length === 1;
+                state.schedule.entries[0].days[targetMonth + "-10"] = {{
+                  kind: "work", start: "20:00", end: "04:00",
+                }};
+                const approvedOvernightDay = targetMonth + "-17";
+                approvedForTest = [{{
+                  employee_id: adaId, status: "approved",
+                  start: targetMonth + "-18", end: targetMonth + "-18",
+                }}];
+                const overnightConfirmations = [];
+                window.prompt = () => "17";
+                window.confirm = message => {{
+                  overnightConfirmations.push(message);
+                  return true;
+                }};
+                await suggestWeek();
+                const proposedOvernight = state.schedule.entries[0].days[approvedOvernightDay];
+                const approvedOvernightPreserved =
+                  proposedOvernight?.kind === "work" && proposedOvernight.end !== "04:00"
+                  && overnightConfirmations.length === 1;
+                const archivedId = boraId + 100000;
+                state.people = [
+                  {{id: adaId, name: "Acceptance Ada", active: true}},
+                  {{id: boraId, name: "Acceptance Bora", active: false}},
+                  {{id: archivedId, name: "Acceptance Archived", active: false}},
+                ];
+                state.scheduleMonth = "2026-06";
+                state.weekIndex = 1;
+                state.neighborSchedules = {{}};
+                state.schedule = {{month: "2026-06", entries: [
+                  {{row_id: "active-copy", employee_id: adaId, section: "MARKET", slot: 1,
+                    days: {{"2026-06-01": {{kind: "work", start: "08:00", end: "16:00"}}}}}},
+                  {{row_id: "archived-copy", employee_id: boraId, section: "MARKET", slot: 2,
+                    days: {{"2026-06-01": {{kind: "work", start: "08:00", end: "16:00"}},
+                      "2026-06-08": {{kind: "leave", note: "archived target"}}}}}},
+                ]}};
+                window.confirm = () => true;
+                copyPreviousWeek();
+                const copiedWeek = state.schedule.entries.find(row => row.employee_id === adaId)
+                  ?.days["2026-06-08"];
+                const archivedWeekPreserved = state.schedule.entries.find(row => row.employee_id === boraId)
+                  ?.days["2026-06-08"]?.note === "archived target";
+                renderBulkSchedulePeople();
+                const bulkPeople = [...document.querySelectorAll('input[name="bulk-schedule-person"]')]
+                  .map(input => Number(input.value));
+                const bulkExcludesArchive = bulkPeople.length === 1 && bulkPeople[0] === adaId;
+                state.scheduleTemplates = [];
+                document.querySelector("#schedule-template-name").value = "Active only";
+                const requestBeforeTemplateSave = window.request;
+                window.request = async (path, options) => {{
+                  if (path !== "/api/schedule-templates" || options?.method !== "PUT") {{
+                    throw new Error("Unexpected template request: " + path);
+                  }}
+                  return {{templates: JSON.parse(options.body).templates}};
+                }};
+                await saveScheduleTemplate({{preventDefault: () => {{}}}});
+                window.request = requestBeforeTemplateSave;
+                const savedTemplatePeople = state.scheduleTemplates[0].entries
+                  .map(entry => entry.employee_id);
+                const savedTemplateExcludesArchive =
+                  savedTemplatePeople.length === 1 && savedTemplatePeople[0] === adaId;
+                state.weekIndex = 0;
+                state.scheduleTemplates = [{{id: "archived-safety", name: "Archived safety", entries: [
+                  {{employee_id: adaId, section: "MARKET", slot: 1,
+                    days: {{"0": {{kind: "work", start: "12:00", end: "20:00"}}}}}},
+                  {{employee_id: boraId, section: "MARKET", slot: 2,
+                    days: {{"0": {{kind: "work", start: "22:00", end: "06:00"}}}}}},
+                  {{employee_id: archivedId, section: "MARKET", slot: 3,
+                    days: {{"0": {{kind: "work", start: "20:00", end: "04:00"}}}}}},
+                ]}}];
+                const templateSelect = document.querySelector("#schedule-template-select");
+                templateSelect.innerHTML = '<option value="archived-safety">Archived safety</option>';
+                templateSelect.value = "archived-safety";
+                applyScheduleTemplate();
+                const archivedTemplatePreserved = state.schedule.entries.find(row => row.employee_id === boraId)
+                  ?.days["2026-06-01"]?.start === "08:00"
+                  && !state.schedule.entries.some(row => row.employee_id === archivedId);
+                const activeTemplateApplied = state.schedule.entries.find(row => row.employee_id === adaId)
+                  ?.days["2026-06-01"]?.start === "12:00";
+                state.scheduleMonth = "2026-10";
+                state.weekIndex = 0;
+                const septemberDays = {{}};
+                for (let day = 1; day <= 30; day += 1) {{
+                  const key = `2026-09-${{String(day).padStart(2, "0")}}`;
+                  septemberDays[key] = {{kind: "work", start: "08:00", end: "16:00"}};
+                }}
+                state.schedule = {{month: "2026-10", entries: []}};
+                state.neighborSchedules = {{"2026-09": {{entries: [
+                  {{row_id: "active-september", employee_id: adaId, section: "MARKET", slot: 1, days: septemberDays}},
+                  {{row_id: "archived-september", employee_id: boraId, section: "MARKET", slot: 2, days: septemberDays}},
+                ]}}}};
+                copyPreviousMonth();
+                const previousMonthPeople = [...new Set(state.schedule.entries.map(row => row.employee_id))];
+                const previousMonthExcludedArchive =
+                  previousMonthPeople.length === 1 && previousMonthPeople[0] === adaId;
+                return {{
+                  filteredPrompt, archivedPrompt,
+                  unchanged,
+                  replacementPrompt: confirmations[0] || "",
+                  previewPrompt: confirmations[1] || "",
+                  replanUnchanged,
+                  acceptedReplacement: appliedWork.start === "08:00" && appliedWork.end === "16:00",
+                  protectedCellPreserved: appliedProtected.kind === "leave" && appliedProtected.note === "protected",
+                  approvedLeavePreserved,
+                  approvedOvernightPreserved,
+                  copiedWeekActive: copiedWeek?.start === "08:00",
+                  archivedWeekPreserved,
+                  bulkExcludesArchive,
+                  savedTemplateExcludesArchive,
+                  archivedTemplatePreserved,
+                  activeTemplateApplied,
+                  previousMonthExcludedArchive,
+                }};
+              }} finally {{
+                setScheduleDirty = saved.setDirty;
+                renderSchedule = saved.renderSchedule;
+                state.schedule = saved.schedule;
+                state.neighborSchedules = saved.neighbors;
+                state.scheduleMonth = saved.month;
+                state.weekIndex = saved.week;
+                state.people = saved.people;
+                state.scheduleFilters = saved.filters;
+                state.scheduleProtections = saved.protections;
+                state.scheduleTemplates = saved.templates;
+                const templateSelect = document.querySelector("#schedule-template-select");
+                templateSelect.innerHTML = saved.templateHtml;
+                templateSelect.value = saved.templateValue;
+                window.request = saved.request;
+                window.confirm = saved.confirm;
+                window.prompt = saved.promptInput;
+              }}
+            }})()""")
+            if "1 personelin" not in suggestion["filteredPrompt"] or \
+                    "2 personelin" in suggestion["filteredPrompt"] or \
+                    "1 personelin" not in suggestion["archivedPrompt"] or \
+                    "2 personelin" in suggestion["archivedPrompt"] or \
+                    not suggestion["unchanged"] or \
+                    "1 dolu hücre" not in suggestion["replacementPrompt"] or \
+                    "1 mevcut hücre yeniden hesaplanacak" not in suggestion["previewPrompt"] or \
+                    month + "-15" not in suggestion["previewPrompt"] or \
+                    not suggestion["replanUnchanged"] or \
+                    not suggestion["acceptedReplacement"] or \
+                    not suggestion["protectedCellPreserved"] or \
+                    not suggestion["approvedLeavePreserved"] or \
+                    not suggestion["approvedOvernightPreserved"] or \
+                    not suggestion["copiedWeekActive"] or \
+                    not suggestion["archivedWeekPreserved"] or \
+                    not suggestion["bulkExcludesArchive"] or \
+                    not suggestion["savedTemplateExcludesArchive"] or \
+                    not suggestion["archivedTemplatePreserved"] or \
+                    not suggestion["activeTemplateApplied"] or \
+                    not suggestion["previousMonthExcludedArchive"]:
+                raise AssertionError(f"Filtered week suggestion exceeded its selected personnel or changed the plan: {suggestion}")
+            print("PASS #150/5, #150/28: all planning flows exclude archived personnel and retain historical rows.")
+            page.js("window.operationsTools.open('quality'); true")
+            until("hourly staffing report form rendered", lambda: page.js(
+                "Boolean(document.querySelector('#hourly-staffing-form input[name=day]'))"))
+            page.js("""(() => {
+              const form = document.querySelector("#hourly-staffing-form");
+              form.elements.day.value = "2026-12-01";
+              form.requestSubmit();
+              return true;
+            })()""")
+            coverage_map = until("hourly staffing map rendered", lambda: page.js("""(() => {
+              const map = document.querySelector("#hourly-staffing-result .staffing-map");
+              if (!map) return null;
+              return {
+                rows: map.querySelectorAll(".staffing-map-row").length,
+                gaps: map.querySelectorAll(".staffing-map-gap").length,
+                ticks: [...map.querySelectorAll(".staffing-map-tick")].map(tick => tick.textContent),
+                firstLabel: map.querySelector(".staffing-map-track")?.getAttribute("aria-label") || "",
+                firstWindow: map.querySelector(".staffing-map-window") ? {
+                  left: map.querySelector(".staffing-map-window").style.left,
+                  width: map.querySelector(".staffing-map-window").style.width,
+                } : null,
+                firstGap: map.querySelector(".staffing-map-gap") ? {
+                  left: map.querySelector(".staffing-map-gap").style.left,
+                  width: map.querySelector(".staffing-map-gap").style.width,
+                } : null,
+                scopeNote: map.querySelector(".staffing-map-note")?.textContent || "",
+                detailedTable: Boolean(document.querySelector("#hourly-staffing-result .controls-table-wrap table")),
+                errors: window.__workforceRuntimeErrors,
+              };
+            })()"""))
+            if coverage_map["rows"] != 6 or coverage_map["gaps"] != 6 or \
+                    coverage_map["ticks"] != ["00:00", "06:00", "12:00", "18:00", "24:00"] or \
+                    "gereken 3" not in coverage_map["firstLabel"] or \
+                    "00:00–01:00: 3 eksik" not in coverage_map["firstLabel"] or \
+                    coverage_map["firstWindow"] != {"left": "0%", "width": "4.167%"} or \
+                    coverage_map["firstGap"] != {"left": "0%", "width": "100%"} or \
+                    "asgari kadro kuralı tanımlı" not in coverage_map["scopeNote"] or \
+                    not coverage_map["detailedTable"] or coverage_map["errors"]:
+                raise AssertionError(f"Hourly coverage map was incomplete or inaccessible: {coverage_map}")
+            page.js("document.querySelector('#operations-center')?.close(); true")
+            print("PASS R/1: 24-hour coverage map shows configured intervals, exact gaps, accessible labels, and its detailed table.")
             timeline_schedule_before = page.js(f"""fetch('/api/schedule?month={month}')
               .then(response => response.json())
               .then(schedule => ({{revision: schedule.revision, entries: schedule.entries}}))""")
@@ -455,6 +758,54 @@ def run(folder):
             if "2026-10-31" not in alternatives_text or "2026-11-02" not in alternatives_text or \
                     "Seçili tarihler" not in alternatives_text or "Alternatif 1" not in alternatives_text:
                 raise AssertionError(f"Leave alternatives were not compared side by side: {alternatives_text}")
+            page.js("""(() => {
+              window.__priorLeaveConfirm = window.confirm;
+              window.confirm = (message) => { window.__leaveApprovalConfirm = message; return false; };
+              document.querySelector(
+                '#linked-leave-dialog [data-linked-action="approve"][data-id="acceptance-pending"]').click();
+              return true;
+            })()""")
+            until("approval waits for headcount preview", lambda: page.js(
+                "window.__leaveApprovalConfirm?.includes('kalan personel sayısı')"))
+            approval_prompt = page.js("window.__leaveApprovalConfirm")
+            if "aynı görev" not in approval_prompt and "aynı bölüm" not in approval_prompt:
+                raise AssertionError(f"Approval confirmation omitted remaining-duty headcount: {approval_prompt}")
+            pending_status = page.js("""(async () => {
+              const response = await fetch('/api/linked-leave/requests?month=2026-11');
+              const data = await response.json();
+              return data.requests.find(item => item.id === 'acceptance-pending')?.status || '';
+            })()""")
+            page.js("window.confirm = window.__priorLeaveConfirm; delete window.__priorLeaveConfirm; true")
+            if pending_status != "pending":
+                raise AssertionError(f"Declining the approval preview changed the request: {pending_status}")
+            requests_before = page.js("""fetch('/api/linked-leave/requests?month=2026-11')
+              .then(response => response.json()).then(data => data.requests.length)""")
+            page.js(f"""(() => {{
+              const form = document.querySelector('#linked-leave-dialog [data-linked-form]');
+              const employee = [...form.elements.employee_ids.options]
+                .find(option => option.value === {json.dumps(str(ceren))});
+              employee.selected = true;
+              form.elements.kind.value = 'annual_leave';
+              form.elements.pattern.value = 'range';
+              form.elements.pattern.dispatchEvent(new Event('change', {{ bubbles: true }}));
+              form.elements.start.value = '2026-11-02';
+              form.elements.end.value = '2026-11-03';
+              form.elements.excluded_dates.value = '2026-11-02';
+              window.__priorLeaveConfirm = window.confirm;
+              window.confirm = (message) => {{ window.__immediateLeaveConfirm = message; return false; }};
+              form.requestSubmit(form.querySelector('[data-linked-submit-approve]'));
+              return true;
+            }})()""")
+            until("create-and-approve waits for headcount preview", lambda: page.js(
+                "window.__immediateLeaveConfirm?.includes('kalan personel sayısı')"))
+            immediate_prompt = page.js("window.__immediateLeaveConfirm")
+            if "kalan" not in immediate_prompt or "2026-11-02" not in immediate_prompt:
+                raise AssertionError(f"Immediate approval omitted headcount or excluded-date scope: {immediate_prompt}")
+            requests_after = page.js("""fetch('/api/linked-leave/requests?month=2026-11')
+              .then(response => response.json()).then(data => data.requests.length)""")
+            page.js("window.confirm = window.__priorLeaveConfirm; delete window.__priorLeaveConfirm; true")
+            if requests_after != requests_before:
+                raise AssertionError("Declining create-and-approve saved a leave request before confirmation")
             page.js(f"""(() => {{
               const form = document.querySelector('#linked-leave-dialog [data-linked-candidate-form]');
               form.elements.employee_id.value = {json.dumps(str(ada))};
@@ -610,6 +961,15 @@ def run(folder):
             page.js("window.operationsTools.open('assignments')")
             until("temporary assignment form rendered", lambda: page.js(
                 "!!document.querySelector('#operations-center[open] [data-temporary-assignment-form]')"))
+            page.js(f"""(() => {{
+              const input = document.querySelector('#operations-center [data-ops-month]');
+              input.value = {json.dumps(month)};
+              input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }})()""")
+            until("operations month switched", lambda: page.js(
+                f"document.querySelector('#operations-center [data-ops-month]')?.value === {json.dumps(month)} && "
+                f"document.querySelector('#operations-center [name=start_date]')?.value === "
+                f"{json.dumps(month + '-01')}"))
             page.js(f"""(() => {{
               const form = document.querySelector('#operations-center [data-temporary-assignment-form]');
               form.elements.employee_id.value = {json.dumps(str(ceren))};
@@ -1090,5 +1450,5 @@ if __name__ == "__main__":
         raise SystemExit("Run this standalone acceptance test on Windows with Edge WebView2.")
     with tempfile.TemporaryDirectory(prefix=".ui-workforce-", dir=ROOT) as directory:
         run(Path(directory))
-    print("PASS #17-25, #27, #29-30, #34, #36, #38-40: real WebView2 timeline, linked-leave, staffing, personnel, "
+    print("PASS #17-27, #29-30, #34, #36, #38-40: real WebView2 timeline, linked-leave, staffing, personnel, "
           "plan-quality, and balance-ledger scenarios verified.")

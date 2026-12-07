@@ -12,7 +12,7 @@ const OUTPUT_SHEET_LABELS = {
   insert_cols: "Araya eklenen sütunlar", delete_rows: "Silinen satırlar", delete_cols: "Silinen sütunlar",
   column_widths: "Sütun genişlikleri", row_heights: "Satır yükseklikleri",
 };
-const OUTPUT_WIZARD_FIELDS = ["orientation", "fit_width", "fit_height", "header_text", "footer_text",
+const OUTPUT_WIZARD_FIELDS = ["orientation", "paper", "fit_width", "fit_height", "header_text", "footer_text",
   "page_numbers", "code_dropdown", "highlight_codes"];
 const OUTPUT_SIGNATURE = "Hazırlayan: ____________    Kontrol eden: ____________    Onaylayan: ____________";
 
@@ -157,6 +157,7 @@ async function openPrintWizard() {
     </fieldset>
     <fieldset class="pw-step" data-pw-page><legend><b>2</b> Sayfa</legend>
       <label>Yön <select name="orientation"><option value="">Şablondaki gibi</option><option value="landscape">Yatay</option><option value="portrait">Dikey</option></select></label>
+      <label>Kâğıt <select name="paper"><option value="">Şablondaki gibi</option><option>A4</option><option>A3</option><option>A5</option><option>Letter</option></select></label>
       <label>Genişlik <select name="fit_width">
         <option value="">Şablondaki gibi</option><option value="1">1 sayfa</option>
         <option value="2">2 sayfa</option><option value="3">3 sayfa</option><option value="4">4 sayfa</option>
@@ -188,6 +189,7 @@ async function openPrintWizard() {
     const pageKind = current === "package" ? "attendance" : current;
     const setup = outputPageDefaults(pageKind);
     form.orientation.value = setup.orientation || "";
+    form.paper.value = setup.paper || "";
     form.elements.namedItem("fit_width").value = Number.isInteger(setup.fit_width) && !setup.fit_height
       ? String(setup.fit_width) : "";
     form.header_text.value = setup.header_text || "";
@@ -219,12 +221,13 @@ async function openPrintWizard() {
     }, 0);
     const orientation = form.orientation.value
       || outputPageDefaults(pageKind).orientation || "portrait";
-    const printableWidth = (orientation === "landscape" ? 10.1 : 6.7) * 96;
+    const paper = { A4: [210, 297], A3: [297, 420], A5: [148, 210], Letter: [215.9, 279.4] }[form.paper.value] || [210, 297];
+    const printableWidth = Math.max(1, (paper[orientation === "landscape" ? 1 : 0] / 25.4 - 1.6) * 96);
     const singlePageScale = Math.min(1, printableWidth / (totalWidth * 7));
     const selectedScale = singlePageScale * fitWidth;
     if (selectedScale >= 0.72) { notice.hidden = true; return; }
     const suggestedWidth = Math.min(4, Math.max(fitWidth + 1, Math.ceil(0.72 / singlePageScale)));
-    notice.textContent = `Tahmini yazı ölçeği %${Math.round(selectedScale * 100)}. Daha okunaklı çıktı için genişliği en az ${suggestedWidth} sayfa seçin; son tercih sizde.`;
+    notice.textContent = `Tahmini yazı ölçeği %${Math.round(selectedScale * 100)} (varsayılan kenar boşlukları${form.paper.value ? "" : " ve A4 varsayımı"}). Daha okunaklı çıktı için genişliği en az ${suggestedWidth} sayfa seçin; son tercih sizde.`;
     notice.hidden = false;
   };
   let exampleTimer = 0;
@@ -239,13 +242,14 @@ async function openPrintWizard() {
   };
   form.addEventListener("change", (event) => {
     if (event.target.name === "kind") fill();
-    else if (event.target.name === "fit_width" || event.target.name === "orientation") updateReadability();
+    else if (["fit_width", "orientation", "paper"].includes(event.target.name)) updateReadability();
   });
   form.filename_template.addEventListener("input", example);
   form.querySelector("[data-pw-signature]").addEventListener("click", () => { form.footer_text.value = OUTPUT_SIGNATURE; });
   const fields = () => {
     const result = {};
     if (form.orientation.value) result.orientation = form.orientation.value;
+    if (form.paper.value) result.paper = form.paper.value;
     const selectedFitWidth = Number(form.elements.namedItem("fit_width").value);
     if (selectedFitWidth) Object.assign(result, { fit_width: selectedFitWidth, fit_height: 0 });
     for (const name of ["header_text", "footer_text"]) if (form[name].value.trim()) result[name] = form[name].value.trim();

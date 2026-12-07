@@ -16,18 +16,113 @@
   }
 
   async function api(path, options = {}) {
-    const response = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
-    const type = response.headers.get("content-type") || "";
-    const result = type.includes("application/json") ? await response.json() : await response.blob();
+    const writes = ["POST", "PUT", "PATCH", "DELETE"].includes(String(options.method || "GET").toUpperCase());
+    const uncertain = (error) => new Error(
+      "Belge işleminin sonucu doğrulanamadı; işlem gerçekleşmiş olabilir. Yeniden denemeden önce ilgili kaydı kontrol edin.",
+      { cause: error },
+    );
+    let response, result;
+    try {
+      response = await fetch(path, {
+        headers: { "Content-Type": "application/json" },
+        ...options,
+        vpAwaitResponseBody: writes,
+      });
+      const type = response.headers.get("content-type") || "";
+      if (writes && response.ok && !type.includes("application/json")) throw new Error("Geçersiz yanıt türü.");
+      result = type.includes("application/json") ? await response.json() : await response.blob();
+      if (writes && response.ok && (!result || typeof result !== "object" || Array.isArray(result)))
+        throw new Error("Geçersiz yanıt.");
+    } catch (error) {
+      if (writes && (!response || response.ok || response.status >= 500)) throw uncertain(error);
+      if (!response || response.ok) throw error;
+      throw new Error(`İstek başarısız (${response.status}).`, { cause: error });
+    }
     if (!response.ok) {
       let message = result && result.error;
       if (!message && result instanceof Blob) message = `İstek başarısız (${response.status}).`;
+      if (writes && response.status >= 500) throw uncertain(new Error(message || `İstek başarısız (${response.status}).`));
       throw new Error(message || `İstek başarısız (${response.status}).`);
     }
+    if (writes) response.vpShowSaved?.();
     return result;
+  }
+
+  async function apiProgress(path, payload, onProgress) {
+    const uncertain = (error) => {
+      const detail = error?.message ? ` Ayrıntı: ${error.message}` : "";
+      const wrapped = new Error(`Belge işleminin sonucu doğrulanamadı; bazı taslaklar oluşmuş olabilir. Yeniden denemeden önce belge kayıtlarını kontrol edin.${detail}`, { cause: error });
+      wrapped.resultUncertain = true;
+      return wrapped;
+    };
+    let response;
+    try {
+      response = await fetch(path, {
+        method: "POST",
+        vpAwaitResponseBody: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch (error) {
+      throw uncertain(error);
+    }
+    const contentType = response.headers.get("content-type") || "";
+    if (!response.ok) {
+      let error;
+      try {
+        error = contentType.includes("application/json") ? await response.json() : null;
+      } catch (cause) {
+        if (response.status >= 500) throw uncertain(cause);
+        throw new Error(`İstek başarısız (${response.status}).`, { cause });
+      }
+      const failure = new Error(error?.error || `İstek başarısız (${response.status}).`);
+      if (response.status >= 500) throw uncertain(failure);
+      throw failure;
+    }
+    try {
+      if (!contentType.includes("application/x-ndjson") || !response.body?.getReader) {
+        throw new Error("Belge ilerleme yanıtı okunamadı.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffered = "";
+      let result;
+      const handleLine = (line) => {
+        if (!line.trim()) return;
+        const event = JSON.parse(line);
+        if (event.type === "progress" && Number.isInteger(event.completed) && Number.isInteger(event.total)) {
+          onProgress(event.completed, event.total);
+        } else if (event.type === "result" && !result) {
+          result = event.result;
+        } else if (event.type === "error") {
+          throw new Error(event.error || "Belge grubu tamamlanamadı.");
+        } else {
+          throw new Error("Belge ilerleme yanıtı geçersiz.");
+        }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        buffered += decoder.decode(value || new Uint8Array(), { stream: !done });
+        const lines = buffered.split("\n");
+        buffered = lines.pop() || "";
+        lines.forEach(handleLine);
+        if (done) break;
+      }
+      if (buffered.trim()) handleLine(buffered);
+      if (!result || !Array.isArray(result.documents) || !Array.isArray(result.failures) ||
+          !result.documents.every((item) => item && typeof item.id === "string" &&
+            typeof item.person_name === "string" && Array.isArray(item.dates) && item.dates.length > 0 &&
+            typeof item.filename === "string" && typeof item.visibility_scope === "string") ||
+          !result.failures.every((item) => item && Number.isInteger(item.employee_id) &&
+            typeof item.person_name === "string" && typeof item.date === "string" &&
+            typeof item.code === "string" && typeof item.reason === "string")) {
+        throw new Error("Belge işlemi sonucu geçersiz.");
+      }
+      if (result.documents.length) response.vpShowSaved?.();
+      return result;
+    } catch (error) {
+      throw uncertain(error);
+    }
   }
 
   function json(method, value) {
@@ -106,14 +201,33 @@
     return items;
   }
 
-  async function download(path, filename) {
-    const response = await fetch(path);
+  async function downloadResponse(path) {
+    let response;
+    try {
+      response = await fetch(path);
+    } catch (error) {
+      if (error instanceof TypeError || error?.cause instanceof TypeError) {
+        throw new Error("Sunucuya bağlanılamadı; dosya indirilmedi. Bağlantıyı kontrol edip indirmeyi yeniden başlatın.", { cause: error });
+      }
+      throw error;
+    }
     if (!response.ok) {
       let message = `Dosya indirilemedi (${response.status}).`;
       try { message = (await response.json()).error || message; } catch (_) { /* Keep the status message. */ }
       throw new Error(message);
     }
-    const blob = await response.blob();
+    try {
+      return { response, blob: await response.blob() };
+    } catch (error) {
+      if (error instanceof TypeError) {
+        throw new Error("Dosya aktarımı tamamlanamadı; dosya kaydedilmedi. Bağlantıyı kontrol edip indirmeyi yeniden başlatın.", { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  async function download(path, filename) {
+    const { response, blob } = await downloadResponse(path);
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -273,13 +387,7 @@
       if (!result.cancelled && typeof toast === "function") toast(`Belge kaydedildi: ${result.path}`);
       return;
     }
-    const response = await fetch(`${API}/documents/${encodeURIComponent(documentId)}/file`);
-    if (!response.ok) {
-      let message = `Dosya indirilemedi (${response.status}).`;
-      try { message = (await response.json()).error || message; } catch (_) { /* Keep the status message. */ }
-      throw new Error(message);
-    }
-    const blob = await response.blob();
+    const { blob } = await downloadResponse(`${API}/documents/${encodeURIComponent(documentId)}/file`);
     const filename = suggestedName || "TUTANAK.docx";
     const extension = filename.split(".").pop().toLowerCase();
     if (typeof saveFormBlob !== "function") throw new Error("Dosya kaydetme penceresi kullanılamıyor.");
@@ -342,6 +450,7 @@
       title: "", section: "", description: "", preset: "", signers: "", eventTime: "",
       visibilityScope: "internal", internalNote: "",
     };
+    let batchUncertain = false, batchPending = false;
     const field = (selector) => body.querySelector(selector);
     const remember = () => {
       if (!field("#easy-document-description")) return;
@@ -439,10 +548,11 @@
           </label>
           <div class="dialog-actions">
             ${typeof options.onBack === "function" ? `<button type="button" class="button button-light" id="easy-document-back">${escape(options.backLabel || "? Geri d?n")}</button>` : ""}
-            <button type="button" class="button button-primary" id="easy-document-generate">${selection.length === 1 ? "Tasla?? olu?tur" : "Ayr? taslaklar? olu?tur"}</button>
+            <button type="button" class="button button-primary" id="easy-document-generate"${batchUncertain || batchPending ? " disabled" : ""}>${selection.length === 1 ? "Tasla?? olu?tur" : "Ayr? taslaklar? olu?tur"}</button>
           </div>
-          <div id="easy-document-generation-result" role="status" aria-live="polite"></div>`,
+          <div id="easy-document-generation-result" role="status" aria-live="polite">${batchUncertain ? `<p>İşlem sonucu belirsiz. Yeniden denemeden önce belge kayıtlarını kontrol edin.</p><button type="button" class="button button-light" id="easy-documents-uncertain-review">Belge kayıtlarını aç</button>` : ""}</div>`,
       );
+      field("#easy-documents-uncertain-review")?.addEventListener("click", openCenter);
       if (editable) {
         field("#easy-document-date").addEventListener("change", () => { remember(); render(); });
         field("#easy-document-code").addEventListener("change", () => { remember(); render(); });
@@ -512,6 +622,35 @@
       });
       let generatedDocuments = [];
       let failedCells = [];
+      let batchProgressStatus = "";
+      const markBatchUncertain = () => {
+        batchUncertain = true;
+        const generate = field("#easy-document-generate");
+        if (generate) generate.disabled = true;
+        const node = field("#easy-document-generation-result");
+        if (!node) return;
+        const progress = node.querySelector("[data-batch-progress]");
+        if (progress) progress.textContent = "İşlem sonucu belirsiz; belge kayıtlarını kontrol edin.";
+        node.querySelector("#easy-documents-retry")?.setAttribute("disabled", "");
+        if (!node.querySelector("#easy-documents-uncertain-review")) {
+          node.insertAdjacentHTML("beforeend", `<p>Yeniden denemeden önce belge kayıtlarını kontrol edin.</p>
+            <button type="button" class="button button-light" id="easy-documents-uncertain-review">Belge kayıtlarını aç</button>`);
+          node.querySelector("#easy-documents-uncertain-review").addEventListener("click", openCenter);
+        }
+      };
+      const updateBatchProgress = (completed, total) => {
+        batchProgressStatus = `${completed}/${total} belge işlendi; ${Math.max(0, total - completed)} kaldı. Taslaklar grup bitince kaydedilir.`;
+        const node = field("#easy-document-generation-result");
+        let progress = node.querySelector("[data-batch-progress]");
+        if (!progress) {
+          progress = document.createElement("p");
+          progress.dataset.batchProgress = "";
+          progress.setAttribute("role", "status");
+          progress.setAttribute("aria-live", "polite");
+          node.prepend(progress);
+        }
+        progress.textContent = batchProgressStatus;
+      };
       const renderBatchResult = () => {
         const resultNode = field("#easy-document-generation-result");
         const documentRows = generatedDocuments.map((item) => `<li>${escape(item.person_name)} · ${escape(item.dates[0])} ·
@@ -521,7 +660,8 @@
             data-save-name="${escape(item.filename)}" data-visibility-scope="${escape(item.visibility_scope)}">Dosyayı kaydet</button></li>`).join("");
         const failures = failedCells.map((item) => `<li>${escape(item.person_name)} · ${escape(item.date)} ·
           ${escape(codeLabels[item.code] || item.code || "kod yok")}: ${escape(item.reason)}</li>`).join("");
-        resultNode.innerHTML = `<p>${generatedDocuments.length} başarılı, ${failedCells.length} başarısız belge.
+        resultNode.innerHTML = `${batchProgressStatus ? `<p data-batch-progress role="status" aria-live="polite">${escape(batchProgressStatus)}</p>` : ""}
+          <p>${generatedDocuments.length} başarılı, ${failedCells.length} başarısız belge.
             Oluşturulan taslaklar yazdırılmış veya imzalanmış sayılmaz.</p>
           <h3>Başarılı belgeler</h3>${documentRows ? `<p>Görünürlük kapsamı: ${escape(generatedDocuments[0].visibility_label)}.</p><ul>${documentRows}</ul>` : "<p>Henüz başarılı belge yok.</p>"}
           <h3>Başarısız belgeler ve nedenleri</h3>${failures ? `<ul>${failures}</ul>` : "<p>Başarısız belge yok.</p>"}
@@ -531,27 +671,37 @@
         resultNode.querySelector("#easy-documents-refresh").addEventListener("click", openCenter);
         resultNode.querySelector("#easy-documents-retry")?.addEventListener("click", async (event) => {
           const button = event.currentTarget;
+          if (batchPending || batchUncertain) return;
           if (!confirmStaffVisibility(draft.visibilityScope, "başarısız belgeleri yeniden oluşturma")) return;
+          batchPending = true;
           button.disabled = true;
           button.textContent = "Başarısız belgeler yeniden deneniyor…";
           try {
-            const result = await sendBatch(failedCells.map(({ employee_id, date, code }) => ({ employee_id, date, code })));
+            const retryCells = failedCells.map(({ employee_id, date, code }) => ({ employee_id, date, code }));
+            updateBatchProgress(0, retryCells.length);
+            const result = await sendBatch(retryCells, updateBatchProgress);
             generatedDocuments = generatedDocuments.concat(result.documents);
             failedCells = result.failures;
+            batchProgressStatus = `${retryCells.length}/${retryCells.length} belge işlendi; 0 kaldı. İşlem tamamlandı.`;
             renderBatchResult();
           } catch (error) {
             showError(error);
-            button.disabled = false;
-            button.textContent = `Yalnız başarısızları yeniden dene (${failedCells.length})`;
+            if (error.resultUncertain) markBatchUncertain();
+            else {
+              button.disabled = false;
+              button.textContent = `Yalnız başarısızları yeniden dene (${failedCells.length})`;
+            }
+          } finally {
+            batchPending = false;
           }
         });
       };
-      const sendBatch = (cells) => {
+      const sendBatch = (cells, onProgress) => {
         const templates = {};
         body.querySelectorAll("[data-template-code]").forEach((select) => {
           templates[select.dataset.templateCode] = select.value;
         });
-        return api(`${API}/documents/batch`, json("POST", {
+        return apiProgress(`${API}/documents/batch-progress`, {
           cells,
           templates,
           section: draft.section.trim(),
@@ -561,25 +711,35 @@
           event_time: draft.eventTime,
           visibility_scope: draft.visibilityScope,
           internal_note: draft.internalNote.trim(),
-        }));
+        }, onProgress);
       };
       field("#easy-document-generate").addEventListener("click", async (event) => {
         const button = event.currentTarget;
+        if (batchPending || batchUncertain) return;
         remember();
         if (!confirmStaffVisibility(draft.visibilityScope, "belge oluşturma")) return;
         if (editable && !/^\d{4}-\d{2}-\d{2}$/.test(field("#easy-document-date").value)) {
           showError(new Error("Tutanak i?in ge?erli bir tarih se?in."));
           return;
         }
+        batchPending = true;
         button.disabled = true;
+        updateBatchProgress(0, selection.length);
         try {
-          const result = await sendBatch(selection);
+          const result = await sendBatch(selection, updateBatchProgress);
           generatedDocuments = result.documents;
           failedCells = result.failures;
+          batchProgressStatus = `${selection.length}/${selection.length} belge işlendi; 0 kaldı. İşlem tamamlandı.`;
           renderBatchResult();
         } catch (error) {
           showError(error);
-          button.disabled = false;
+          if (error.resultUncertain) markBatchUncertain();
+          else {
+            const currentButton = field("#easy-document-generate");
+            if (currentButton) currentButton.disabled = false;
+          }
+        } finally {
+          batchPending = false;
         }
       });
     };
@@ -624,6 +784,11 @@
       if ([...select.options].some((option) => option.value === String(employeeId))) {
         select.value = String(employeeId);
       }
+    }
+    for (const selector of ["#easy-calculation-month", "#easy-calculation-person"]) {
+      body.querySelector(selector).addEventListener("change", () => {
+        body.querySelector("#easy-calculation-result").textContent = "";
+      });
     }
     body.querySelector("#easy-calculation-load").addEventListener("click", async () => {
       try {
@@ -678,7 +843,47 @@
             ${escape(breaks)}. Limit kaynağı: ${escape(result.overtime_rule_source.daily_limit)};
             mola kaynağı: ${escape(result.overtime_rule_source.break)}.</p>
           <p>${escape(result.rounding.display)} Hesap dakika hassasiyetindedir; saat yuvarlaması yalnız gösterim içindir.</p>
+          <h3>Dakika yuvarlama denemesi</h3>
+          <p>Yalnız bu açıklamadaki günlük çalışma süreleri üzerinde örnek hesaplama yapar. Seçim kaydedilmez;
+            puantajı, fazla mesaiyi, bordroyu veya Excel çıktılarını değiştirmez. Süreler vardiya hesabından gelir, fiili giriş-çıkış değildir.</p>
+          <label class="dialog-field">Dakika aralığı
+            <select id="easy-rounding-unit"><option value="1">1 dakika (değişiklik yok)</option>
+              <option value="5">5 dakika</option><option value="10">10 dakika</option><option value="15">15 dakika</option>
+              <option value="30">30 dakika</option><option value="60">60 dakika</option></select></label>
+          <label class="dialog-field">Yuvarlama yönü
+            <select id="easy-rounding-mode"><option value="nearest">En yakın (tam orta yukarı)</option>
+              <option value="down">Aşağı</option><option value="up">Yukarı</option></select></label>
+          <div id="easy-rounding-preview" aria-live="polite"></div>
           <h3>Bu ay elle girilen puantaj düzeltmeleri</h3><ul>${manual || "<li>Elle girilen düzeltme yok.</li>"}</ul>`;
+        const preview = target.querySelector("#easy-rounding-preview");
+        const renderRounding = () => {
+          const unit = Number(target.querySelector("#easy-rounding-unit").value);
+          const mode = target.querySelector("#easy-rounding-mode").value;
+          const valid = result.daily_rows.filter((row) => Number.isSafeInteger(row.worked_minutes) && row.worked_minutes >= 0);
+          if (!valid.length) {
+            preview.innerHTML = "<p>Önizlenecek dakika verisi yok.</p>";
+            return;
+          }
+          let original = 0, rounded = 0;
+          const rows = valid.map((row) => {
+            const value = row.worked_minutes;
+            const quotient = value / unit;
+            const adjusted = (mode === "down" ? Math.floor(quotient) :
+              mode === "up" ? Math.ceil(quotient) : Math.floor(quotient + 0.5)) * unit;
+            original += value;
+            rounded += adjusted;
+            return `<tr><th scope="row">${escape(row.date)}</th><td>${value}</td><td>${adjusted}</td><td>${adjusted - value}</td></tr>`;
+          }).join("");
+          const omitted = result.daily_rows.length - valid.length;
+          preview.innerHTML = `<p>Günlük sonuçların toplamı: ${original} dk → <strong>${rounded} dk</strong>
+            (fark ${rounded - original} dk). Aylık toplam ayrıca yuvarlanmaz.
+            ${omitted ? `${omitted} gün için dakika verisi bulunmadığından toplam dışında bırakıldı.` : ""}</p>
+            <div class="table-scroll"><table><thead><tr><th>Tarih</th><th>Önce (dk)</th><th>Deneme (dk)</th>
+              <th>Fark (dk)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+        };
+        target.querySelector("#easy-rounding-unit").addEventListener("change", renderRounding);
+        target.querySelector("#easy-rounding-mode").addEventListener("change", renderRounding);
+        renderRounding();
       } catch (error) { showError(error); }
     });
     if (employeeId != null) body.querySelector("#easy-calculation-load").click();
@@ -687,7 +892,13 @@
   async function openShares() {
     const [peopleList, { shares }] = await Promise.all([people(), api(`${API}/shares`)]);
     const month = typeof state !== "undefined" && state.scheduleMonth || new Date().toISOString().slice(0, 7);
-    const options = peopleList.map((person) => `<option value="${person.id}">${escape(person.name)}</option>`).join("");
+    const options = peopleList.filter((person) => Number.isSafeInteger(person.id) && person.id > 0)
+      .map((person) => `<option value="${person.id}">${escape(person.name)}</option>`).join("")
+      || '<option value="">Güvenle seçilebilen personel yok</option>';
+    const renderShares = (items) => items.length ? items.map((share) => `<li>${escape(share.person_name)} · ${escape(share.month)} ·
+        ${share.active ? `sona erer ${escape(share.expires_at)}` : "süresi dolmuş / iptal edilmiş"}
+        ${share.active ? `<button type="button" class="button button-outline" data-revoke-share="${escape(share.id)}">İptal et</button>` : ""}
+      </li>`).join("") : "<li>Paylaşım yok.</li>";
     openPanel("Yayımlanmış vardiya paylaşımı", "Telefon bağlantısı yalnızca yerel ağ görünümü açıkken üretilebilir. Kişiye özel bağlantı sadece yayımlanmış vardiya planını gösterir; puantaj ve diğer kayıtlar paylaşılmaz.", `
       <form id="easy-share-form">
         <label class="dialog-field">Personel <select name="employee_id" required>${options}</select></label>
@@ -701,10 +912,9 @@
         <p id="easy-calendar-help">Bu dosya yalnızca seçili kişinin yayımlanmış vardiyalarını ve plan sürümünü içerir. Takviminiz otomatik güncellenmez. Plan değişirse yeni dosyayı indirip takviminize yeniden aktarın.</p>
       </form><div id="easy-share-result" role="status"></div>
       <h3>Mevcut bağlantılar</h3>
-      <ul>${shares.length ? shares.map((share) => `<li>${escape(share.person_name)} · ${escape(share.month)} ·
-        ${share.active ? `sona erer ${escape(share.expires_at)}` : "süresi dolmuş / iptal edilmiş"}
-        ${share.active ? `<button type="button" class="button button-outline" data-revoke-share="${escape(share.id)}">İptal et</button>` : ""}
-      </li>`).join("") : "<li>Paylaşım yok.</li>"}</ul>`);
+      <ul data-share-list>${renderShares(shares)}</ul>`);
+    const shareList = body.querySelector("[data-share-list]");
+    const shareResult = body.querySelector("#easy-share-result");
     body.querySelector("#easy-share-calendar").addEventListener("click", async (event) => {
       const form = event.currentTarget.form;
       const { employee_id, month } = form.elements;
@@ -734,6 +944,9 @@
     body.querySelector("#easy-share-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const form = event.currentTarget;
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit.disabled) return;
+      submit.disabled = true;
       const payload = {
         employee_id: Number(form.elements.employee_id.value),
         month: form.elements.month.value,
@@ -755,26 +968,62 @@
         const { share } = await api(`${API}/shares`, json("POST", payload));
         const urls = origins.map((origin) => `${origin}/document-share/${encodeURIComponent(share.token)}`);
         const url = urls[0];
-        body.querySelector("#easy-share-result").innerHTML = `<p>Bağlantı yalnızca bir kez gösterilir. Son kullanma: ${escape(share.expires_at)}</p>
+        shareResult.innerHTML = `<p>Bağlantı yalnızca bir kez gösterilir. Son kullanma: ${escape(share.expires_at)}</p>
           <ul>${urls.map((item) => `<li><a href="${escape(item)}" target="_blank" rel="noopener noreferrer">${escape(item)}</a></li>`).join("")}</ul>
           <button type="button" class="button button-outline" id="easy-share-copy">Bağlantıyı kopyala</button>`;
-        body.querySelector("#easy-share-copy").addEventListener("click", async () => {
+        shareResult.querySelector("#easy-share-copy").addEventListener("click", async () => {
           try { await navigator.clipboard.writeText(url); toast("Bağlantı kopyalandı."); }
           catch (_) { showError(new Error("Panoya kopyalanamadı; bağlantıyı seçip kopyalayın.")); }
         });
+        try {
+          const updated = await api(`${API}/shares`);
+          shareList.innerHTML = renderShares(updated.shares);
+        } catch (error) {
+          const warning = document.createElement("p");
+          warning.className = "reports-warning";
+          warning.textContent = `Bağlantı oluşturuldu ancak liste yenilenemedi: ${error.message}. Bağlantıyı kaydettikten sonra listeyi yeniden açın.`;
+          shareResult.append(warning);
+        }
       } catch (error) { showError(error); }
+      finally { submit.disabled = false; }
     });
   }
 
   async function openBackups() {
     openPanel("Yedeği incele", "Yedek salt okunur açılır; geri yükleme, şema geçişi ve yönetici hesabı/parolası gösterimi yapılmaz.", "<p>Yedekler yükleniyor…</p>");
     try {
-      const { backups } = await api("/api/backups");
-      body.innerHTML = backups.length ? `<ul>${backups.map((item) => `<li>
+      const [{ backups }, historyResult] = await Promise.all([
+        api("/api/backups"), api(`${API}/backup-rehearsal-history`).then(
+          (result) => ({ history: result.history }), (error) => ({ error }),
+        ),
+      ]);
+      body.innerHTML = (backups.length ? `<ul>${backups.map((item) => `<li>
         ${escape(item.id)} · ${escape(item.created_at)} · ${escape(item.size_bytes)} bayt
         <button type="button" class="button button-outline" data-inspect-backup="${escape(item.id)}">Özetini incele</button>
-        </li>`).join("")}</ul><div id="easy-backup-result" role="status"></div>` : "<p>İncelenecek yedek yok.</p>";
+        </li>`).join("")}</ul><div id="easy-backup-result" role="status"></div>` : "<p>İncelenecek yedek yok.</p>")
+        + `<div id="easy-backup-history"></div>`;
+      if (historyResult.error) {
+        body.querySelector("#easy-backup-history").textContent =
+          `Prova geçmişi okunamadı: ${historyResult.error.message}`;
+      } else renderBackupHistory(historyResult.history);
     } catch (error) { showError(error); }
+  }
+
+  function renderBackupHistory(history) {
+    const target = body.querySelector("#easy-backup-history");
+    const rows = [...history].reverse().map((item) => {
+      const periods = [["schedule", "Vardiya"], ["attendance", "Puantaj"]].map(([kind, label]) => {
+        const check = item.checks?.[kind];
+        return check ? `${label}: ${check.month} (${check.sheets} sayfa)` : `${label}: kayıtlı ay yok`;
+      }).join(" · ");
+      const backupAge = item.backup_age_seconds == null ? "Hesaplanamadı (dosya zamanı gelecekte)"
+        : `${item.backup_age_seconds} sn`;
+      return `<li>${escape(item.completed_at)} · ${escape(item.backup_id)} · ${escape(periods)}
+        · Prova: ${escape(item.recovery_time_seconds)} sn · Dosya zamanı yaşı: ${escape(backupAge)}</li>`;
+    }).join("");
+    target.innerHTML = `<h3>Kaydedilen başarılı prova ölçümleri</h3>
+      <p>En fazla son 20 kayıt gösterilir. Dosya zamanı yaşı, değiştirilebilen dosya zamanından hesaplanır; gerçek veri kaybını veya çalışır ortama dönüşü kanıtlamaz. Bu ölçümler hedeflerle karşılaştırma değildir.</p>
+      ${rows ? `<ul>${rows}</ul>` : "<p>Henüz kaydedilmiş ölçüm yok.</p>"}`;
   }
 
   async function openExports() {
@@ -876,6 +1125,12 @@
             ${inspection.valid ? `<fieldset><legend>Geri dönüş provası</legend>${periodFields}
               <p>Yalnız seçilen aylardaki örnek Excel dosyaları açılır. Diğer aylar, belge eklerinin içeriği
               ve basılı sayfa düzeni bu denemeyle doğrulanmaz.</p>
+              <label>Prova süresi için karşılaştırma değeri (saniye, isteğe bağlı)
+                <input type="number" min="0" step="any" data-rehearsal-target="duration"></label>
+              <label>Dosya zamanı yaşı için karşılaştırma değeri (saniye, isteğe bağlı)
+                <input type="number" min="0" step="any" data-rehearsal-target="age"></label>
+              <p>Değerler yalnız bu ekranda kullanılır ve kaydedilmez; gerçek RTO veya RPO doğrulaması değildir.</p>
+              <label><input type="checkbox" data-rehearsal-record> Başarılı ölçümü geçmişe kaydet (son 20)</label>
               <button type="button" class="button button-outline" data-rehearse-backup="${escape(inspection.id)}">Geçici alanda geri dönüş provası</button></fieldset>` : ""}
             <p id="easy-backup-rehearsal" role="status"></p><pre id="easy-backup-detail"></pre>`;
         } else if (button.dataset.rehearseBackup) {
@@ -889,12 +1144,43 @@
               if (!input.reportValidity()) { output.textContent = "Prova başlatılmadı. Geçerli bir ay seçin."; return; }
               periods[input.dataset.rehearsalPeriod] = input.value;
             }
-            const { rehearsal } = await api(`${API}/backup-rehearsal`, json("POST", { id: button.dataset.rehearseBackup, periods }));
+            const targets = {};
+            for (const input of button.closest("fieldset").querySelectorAll("[data-rehearsal-target]")) {
+              if (!input.reportValidity() || (input.value && !Number.isFinite(input.valueAsNumber))) {
+                output.textContent = "Prova başlatılmadı. Karşılaştırma değerleri sıfır veya pozitif sayı olmalıdır.";
+                return;
+              }
+              if (input.value) targets[input.dataset.rehearsalTarget] = input.valueAsNumber;
+            }
+            const record_history = button.closest("fieldset").querySelector("[data-rehearsal-record]").checked;
+            const { rehearsal } = await api(`${API}/backup-rehearsal`, json("POST", {
+              id: button.dataset.rehearseBackup, periods, record_history,
+            }));
             const checks = Object.entries({ schedule: "Vardiya", attendance: "Puantaj" }).map(([kind, label]) => {
               const check = rehearsal.checks[kind];
               return check ? `${label} ${check.month}: ${check.sheets} Excel sayfası açıldı` : `${label}: yedekte kayıtlı ay yok`;
             });
-            output.textContent = `Canlı kayıt değiştirilmedi. ${checks.join(" · ")}.`;
+            const recoveryTime = rehearsal.recovery_time_seconds.toLocaleString("tr-TR", { maximumFractionDigits: 1 });
+            const backupAge = rehearsal.backup_age_seconds == null ? "Hesaplanamadı (dosya zamanı gelecekte)"
+              : `${rehearsal.backup_age_seconds.toLocaleString("tr-TR", { maximumFractionDigits: 1 })} sn`;
+            output.textContent = `Canlı vardiya ve puantaj kayıtları değiştirilmedi. ${checks.join(" · ")}. Prova süresi: ${recoveryTime} sn. `
+              + `Dosya zamanı yaşı: ${backupAge}. Dosya zamanı değişmiş olabilir; gerçek veri kaybı ve çalışır ortama dönüş bu provayla doğrulanmaz. `
+              + (rehearsal.history_error || (rehearsal.history_saved ? "Ölçüm geçmişe kaydedildi." : "Ölçüm geçmişe kaydedilmedi."));
+            for (const [key, label, actual] of [["duration", "Prova süresi", rehearsal.recovery_time_seconds],
+              ["age", "Dosya zamanı yaşı", rehearsal.backup_age_seconds]]) {
+              if (targets[key] === undefined) continue;
+              const target = targets[key].toLocaleString("tr-TR", { maximumFractionDigits: 3 });
+              const comparison = actual == null ? "karşılaştırılamadı" : actual <= targets[key] ? "değer içinde" : "değer aşıldı";
+              output.textContent += ` ${label} karşılaştırması (${target} sn): ${comparison}.`;
+            }
+            if (rehearsal.history_saved) {
+              try {
+                const { history } = await api(`${API}/backup-rehearsal-history`);
+                renderBackupHistory(history);
+              } catch (error) {
+                output.textContent += ` Geçmiş listesi yenilenemedi: ${error.message}`;
+              }
+            }
           } catch (error) {
             output.textContent = "Prova tamamlanmadı.";
             throw error;

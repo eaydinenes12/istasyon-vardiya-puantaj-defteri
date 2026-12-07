@@ -76,6 +76,19 @@ def get_template(connection, template_id):
     return row
 
 
+def template_history_details(before, after):
+    def metadata(row):
+        return ({key: row[key] for key in ("category", "extension", "status")}
+                if row is not None else None)
+
+    return {
+        "before": metadata(before),
+        "after": metadata(after),
+        "name_changed": before is None or after is None or before["name"] != after["name"],
+        "content_changed": before is None or after is None or before["content"] != after["content"],
+    }
+
+
 def validate_content(extension, content):
     if extension not in ("docx", "xlsx"):
         raise ValueError("Yalnızca .docx veya .xlsx dosyaları desteklenir.")
@@ -111,19 +124,17 @@ def save_template(connection, payload):
     validate_content(extension, content)
     if template_id:
         get_template(connection, template_id)
-        with connection:
-            connection.execute(
-                "UPDATE form_templates SET name=?,category=?,extension=?,content=? WHERE id=?",
-                (name.strip(), category, extension, content, template_id),
-            )
+        connection.execute(
+            "UPDATE form_templates SET name=?,category=?,extension=?,content=? WHERE id=?",
+            (name.strip(), category, extension, content, template_id),
+        )
     else:
         template_id = uuid.uuid4().hex
-        with connection:
-            connection.execute(
-                """INSERT INTO form_templates (id,name,category,extension,content,status)
-                   VALUES (?, ?, ?, ?, ?, 'draft')""",
-                (template_id, name.strip(), category, extension, content),
-            )
+        connection.execute(
+            """INSERT INTO form_templates (id,name,category,extension,content,status)
+               VALUES (?, ?, ?, ?, ?, 'draft')""",
+            (template_id, name.strip(), category, extension, content),
+        )
     return template_id
 
 
@@ -136,15 +147,13 @@ def set_template_status(connection, template_id, status):
     transitions = {"draft": "active", "active": "retired", "retired": None}
     if transitions.get(row["status"]) != status:
         raise ValueError("Şablon durumu yalnız taslaktan kullanıma, sonra kullanımdan kaldırılabilir.")
-    with connection:
-        connection.execute("UPDATE form_templates SET status=? WHERE id=?", (status, template_id))
+    connection.execute("UPDATE form_templates SET status=? WHERE id=?", (status, template_id))
     return status
 
 
 def delete_template(connection, template_id):
     get_template(connection, template_id)
-    with connection:
-        connection.execute("DELETE FROM form_templates WHERE id=?", (template_id,))
+    connection.execute("DELETE FROM form_templates WHERE id=?", (template_id,))
 
 
 def _replace_paragraph(paragraph, values):

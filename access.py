@@ -33,6 +33,12 @@ def verify_password(password: str, record: dict[str, Any]) -> bool:
         return False
     return hmac.compare_digest(expected, str(record.get("hash", "")))
 
+def account_guard(record: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(
+        [record.get("salt"), record.get("hash"), record.get("iterations")],
+        separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+
 
 def normalize_username(value: Any) -> str:
     if not isinstance(value, str):

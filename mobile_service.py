@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import access
 import access_services
 import controls
 import linked_leave
@@ -71,8 +72,9 @@ def diagnostics(config_path, *, runtime=None, startup_error=""):
         for key in ("network", "address", "certificate"):
             result[key] = {"status": "warning", "message": "Ayarlar okunamadığı için bu bölüm doğrulanamadı."}
         return result
-    fields = {"bind", "port", "origin", "certificate", "key"}
-    if not isinstance(config, dict) or set(config) != fields:
+    try:
+        validate_config(config)
+    except ValueError:
         result["service"] = {"status": "error", "message": "Mobil HTTPS ayar alanları geçersiz."}
         for key in ("network", "address", "certificate"):
             result[key] = {"status": "warning", "message": "Ayar biçimi düzeltilmeden doğrulanamadı."}
@@ -222,7 +224,8 @@ def _login(mode, manager_only=False):
         '<p>Windows uygulamasından verilen personel bağlantısının sonundaki kodu girin.</p><button>Programımı aç</button>')) + admin
 
 
-def _employee(store, employee_id, mode, csrf, token):
+def _employee(store, employee_id, mode, csrf, token, device_session_id):
+    import open_shifts
     plans = store._setting("published_plans", {})
     shifts = []
     for period in sorted(plans, reverse=True)[:12]:
@@ -269,9 +272,34 @@ def _employee(store, employee_id, mode, csrf, token):
     history = store.connection.execute(
         "SELECT kind,start_date,end_date,status FROM portal_requests WHERE employee_id=? ORDER BY id DESC LIMIT 50",
         (employee_id,)).fetchall()
-    labels = {"leave": "İzin", "swap": "Takas", "availability": "Uygunluk",
+    labels = {"leave": "İzin", "swap": "Takas", "availability": "Uygunluk", "preference": "Vardiya tercihi",
               "pending": "Bekliyor", "accepted": "İşlem bekliyor", "rejected": "Reddedildi"}
     requests = "".join(f'<li>{labels[row[0]]} · {escape(row[1])}–{escape(row[2])} · {labels[row[3]]}</li>' for row in history)
+    now = access_services._now()
+    device_sessions = store.connection.execute(
+        "SELECT s.session_id,s.created_at,s.last_seen_at,s.expires_at,s.revoked_at,"
+        "CASE WHEN s.revoked_at IS NULL AND s.expires_at>? AND e.active=1 "
+        "AND t.revoked_at IS NULL AND t.expires_at>? THEN 1 ELSE 0 END AS active "
+        "FROM portal_device_sessions s JOIN employees e ON e.id=s.employee_id "
+        "JOIN portal_tokens t ON t.token_hash=s.token_hash "
+        "WHERE s.employee_id=? ORDER BY s.created_at DESC LIMIT 50",
+        (now, now, employee_id),
+    ).fetchall()
+    session_rows = []
+    for session in device_sessions:
+        current = session["session_id"] == device_session_id
+        status = "İptal edildi" if session["revoked_at"] else "Etkin" if session["active"] else "Süresi doldu"
+        created = datetime.fromtimestamp(session["created_at"]).strftime("%d.%m.%Y %H:%M")
+        seen = datetime.fromtimestamp(session["last_seen_at"]).strftime("%d.%m.%Y %H:%M")
+        revoke = ""
+        if session["active"] and not current:
+            revoke = _form("device-session-revoke", mode,
+                f'<input type="hidden" name="session_id" value="{escape(session["session_id"])}">'
+                '<button>Oturumu kapat</button>', csrf=csrf)
+        session_rows.append(
+            f'<li><strong>{"Bu oturum" if current else "Diğer oturum"}</strong> · {status}'
+            f'<p>Giriş: {created} · Son etkinlik: {seen}</p>{revoke}</li>'
+        )
     swaps = []
     for item in operations.mutual_swaps(store, employee_id=employee_id):
         if item["status"] != "pending":
@@ -286,10 +314,11 @@ def _employee(store, employee_id, mode, csrf, token):
             f'<input type="hidden" name="id" value="{escape(item["id"])}">{response}', csrf=csrf) + '</li>')
     request_form = _form("request", mode,
         '<label>Tür<select name="kind"><option value="leave">İzin</option><option value="swap">Takas</option>'
-        '<option value="availability">Uygunluk</option></select></label>'
+        '<option value="availability">Uygunluk</option><option value="preference">Vardiya tercihi</option></select></label>'
         '<label>Başlangıç<input type="date" name="start_date" required></label>'
         '<label>Bitiş<input type="date" name="end_date" required></label>'
-        '<label>Açıklama<textarea name="details" maxlength="300"></textarea></label><button>Talebi gönder</button>',
+        + access_services.availability_calendar_fields()
+        + '<label>Açıklama<textarea name="details" maxlength="300"></textarea></label><button>Talebi gönder</button>',
         csrf=csrf)
     return _panel("Yayımlanan programım", f'<ul>{rows or "<li>Yayımlanan vardiya yok.</li>"}</ul>') + _panel(
         "Programımdaki son değişiklikler",
@@ -299,18 +328,63 @@ def _employee(store, employee_id, mode, csrf, token):
         f'{rendered_change_rows}'
         '</tbody></table><h3>Yayın sürümü onayı</h3>'
         f'<p>Her yeni yayın sürümü için ayrı okuma onayı gerekir.</p>{"".join(confirmations)}') + _panel(
-        "Taleplerim", request_form + f'<ul>{requests or "<li>Henüz talep yok.</li>"}</ul><h3>Karşılıklı takas</h3>'
-        f'<ul>{"".join(swaps) or "<li>Bekleyen takas yok.</li>"}</ul>')
+        "Dönemlik puantaj incelemem",
+        '<p>Çalışma saati plandan hesaplanır; gerçek giriş-çıkış ölçümü değildir. Teyit veya itiraz puantajı değiştirmez; son karar yöneticinindir.</p>' +
+        access_services.period_review_markup(store, employee_id,
+            lambda fields: _form("period-review", mode, fields, csrf=csrf))) + _panel(
+        "Taleplerim", '<p>' + escape(access_services.preference_windows_message(store)) + '</p>'
+        '<p>Vardiya tercihi esnek bir istektir, zorunlu uygunluk veya izin değildir. Kabul edilen talepler ayrıca işlenir; plan otomatik değişmez. Sağlık veya ücret bilgisi yazmayın.</p>' + request_form + f'<ul>{requests or "<li>Henüz talep yok.</li>"}</ul><h3>Karşılıklı takas</h3>'
+        f'<ul>{"".join(swaps) or "<li>Bekleyen takas yok.</li>"}</ul>') + _panel(
+        "Açık vardiyalar", open_shifts.employee_markup(
+            store, employee_id, lambda fields: _form("open-shift-response", mode, fields, csrf=csrf))) + _panel(
+        "Cihaz oturumlarım",
+        '<p>Son 50 girişiniz listelenir. Bu oturum açık kalır; diğer etkin oturumları tek tek kapatabilirsiniz.</p>'
+        f'<ul>{"".join(session_rows) or "<li>Mobil oturum bulunamadı.</li>"}</ul>')
 
 
 def _manager(store, mode, csrf, selected_day, client=""):
+    import attendance_period_reviews
+    import open_shifts
+
+    pending_reviews = [
+        (publication, person)
+        for publication in reversed(attendance_period_reviews.publications(store))
+        for person in publication["people"]
+        if person["response"] is not None and person["decision"] is None
+    ]
+    review_items = []
+    for publication, person in pending_reviews[:50]:
+        response = person["response"]
+        label = "Teyit" if response["kind"] == "confirm" else "İtiraz"
+        detail = escape(response["reason"]) if response["reason"] else "Gerekçe yok"
+        fields = (
+            f'<input type="hidden" name="id" value="{escape(publication["id"], quote=True)}">'
+            f'<input type="hidden" name="employee_id" value="{person["id"]}">'
+            '<label>Karar açıklaması<textarea name="note" minlength="3" maxlength="500" required></textarea></label>'
+            '<button name="kind" value="accepted">Yanıtı kabul et</button>'
+            '<button name="kind" value="rejected">Yanıtı reddet</button>'
+        )
+        review_items.append(
+            f'<li><strong>{escape(person["name"])} · {escape(publication["month"])} · {label}</strong>'
+            f'<p>{detail}</p><p>Planda hesaplanan çalışma: {person["planned_hours"]} saat · '
+            f'Puantaj mesaisi: {person["overtime_hours"]} saat</p>'
+            + (_form("period-decision", mode, fields, csrf=csrf, client=client)
+               if 1 <= person["id"] < 2**53
+               else '<p>Personel kimliği güvenle okunamadığı için karar verilemez.</p>') + '</li>'
+        )
+    review_limit = (f'<p>Bekleyen {len(pending_reviews)} yanıttan ilk 50 tanesi gösteriliyor.</p>'
+                    if len(pending_reviews) > 50 else "")
     rows = store.connection.execute(
-        "SELECT r.id,r.kind,r.start_date,r.end_date,r.details,e.name FROM portal_requests r "
+        "SELECT r.id,r.kind,r.start_date,r.end_date,r.details,r.created_at,e.name FROM portal_requests r "
         "JOIN employees e ON e.id=r.employee_id WHERE r.status='pending' ORDER BY r.id DESC LIMIT 50").fetchall()
     requests = []
-    labels = {"leave": "İzin", "swap": "Takas", "availability": "Uygunluk"}
+    labels = {"leave": "İzin", "swap": "Takas", "availability": "Uygunluk", "preference": "Vardiya tercihi"}
+    windows = access_services.preference_windows(store)
     for row in rows:
-        description = escape(f"{row['name']} · {labels[row['kind']]} · {row['start_date']}–{row['end_date']}")
+        classification = access_services.preference_classification(
+            windows, row["kind"], row["start_date"], row["end_date"], row["created_at"], row["id"])
+        suffix = " · Son tarih sonrası değişiklik talebi" if classification == "late" else ""
+        description = escape(f"{row['name']} · {labels[row['kind']]} · {row['start_date']}–{row['end_date']}{suffix}")
         review = _form("review", mode, f'<input type="hidden" name="id" value="{row["id"]}">'
                        '<button name="decision" value="accepted">Kabul et</button>'
                        '<button name="decision" value="rejected">Reddet</button>', csrf=csrf, client=client)
@@ -335,10 +409,58 @@ def _manager(store, mode, csrf, selected_day, client=""):
                    '<button>Bu vardiyayı kaydet</button>')
         entries.append(f'<li><strong>{title}</strong>{_form("edit", mode, fields, csrf=csrf, client=client)}</li>')
     result = "".join(entries) or "<li>Düzenlenebilir kayıtlı çalışma vardiyası yok.</li>"
-    return _panel("Bekleyen talepler", '<p>Kabul, talebi işleme hazırlar; vardiyaya izin yazmaz.</p>'
+    offer_rows = []
+    for offer in open_shifts.manager_offers(store, month):
+        applicants = []
+        for person in offer["applicants"]:
+            reasons = "; ".join(person["reasons"])
+            advisories = "; ".join(person["advisories"])
+            decision = ""
+            if offer["accepting"] and not reasons:
+                fields = (
+                    f'<input type="hidden" name="id" value="{escape(offer["id"], quote=True)}">'
+                    f'<input type="hidden" name="employee_id" value="{person["employee_id"]}">'
+                    f'<input type="hidden" name="revision" value="{escape(saved["revision"], quote=True)}">'
+                    f'<input type="hidden" name="advisories" value="{escape(json.dumps(person["advisories"], ensure_ascii=False), quote=True)}">'
+                    '<label><input type="checkbox" name="confirm" value="yes" required> '
+                    'Kayıtlı çizelgeye atamayı onaylıyorum; yayın ayrıca yapılır.</label><button>Bu kişiyi ata</button>'
+                )
+                decision = _form("open-shift-approve", mode, fields, csrf=csrf, client=client)
+            applicants.append(
+                f'<li><strong>{escape(person["name"])}</strong>'
+                f'{escape(" · Atandı") if offer["selected"] == person["employee_id"] else ""}'
+                f'{f"<p>Engeller: {escape(reasons)}</p>" if reasons else ""}'
+                f'{f"<p>Uyarılar: {escape(advisories)}</p>" if advisories else ""}{decision}</li>'
+            )
+        status = {"open": "Açık", "approved": "Atandı", "cancelled": "İptal edildi",
+                  "expired": "Vardiya başladı", "locked": "Dönem kilitli"}[offer["display_status"]]
+        cancel = (_form("open-shift-cancel", mode,
+                        f'<input type="hidden" name="id" value="{escape(offer["id"], quote=True)}">'
+                        '<button>Açık vardiyayı iptal et</button>', csrf=csrf, client=client)
+                  if offer["status"] == "open" else "")
+        title = escape(f'{offer["date"]} · {offer["section"]} · {offer["start"]}–{offer["end"]} · {status}')
+        offer_rows.append(f'<li><strong>{title}</strong><ul>{"".join(applicants) or "<li>Gönüllü yok.</li>"}</ul>{cancel}</li>')
+    sections = "".join(f'<option value="{escape(section, quote=True)}">{escape(section)}</option>'
+                       for section in scheduling.section_names())
+    create_fields = (f'<label>Gün<input type="date" name="date" value="{escape(selected_day, quote=True)}" required></label>'
+                     f'<label>Bölüm<select name="section">{sections}</select></label>'
+                     '<label>Başlangıç<input type="time" name="start" required></label>'
+                     '<label>Bitiş<input type="time" name="end" required></label>'
+                     '<button>Açık vardiya oluştur</button>')
+    open_shift_panel = (
+        '<p>Seçilen günün ayındaki açık vardiyalar gösterilir. Başvuru planı değiştirmez; '
+        'atama kayıtlı planı değiştirir, personel görünümü için ayrıca yayın gerekir. '
+        'Kayıtlı kontroller eksik veri veya hukuki uygunluğu doğrulamaz.</p>' +
+        _form("open-shift-create", mode, create_fields, csrf=csrf, client=client) +
+        f'<ul>{"".join(offer_rows) or "<li>Bu ay açık vardiya yok.</li>"}</ul>'
+    )
+    return _panel("Puantaj teyidi yanıtları",
+                  '<p>Karar puantajı değiştirmez; çalışma saati plandan hesaplanır.</p>' + review_limit +
+                  f'<ul>{"".join(review_items) or "<li>Bekleyen yanıt yok.</li>"}</ul>') + _panel(
+        "Bekleyen talepler", '<p>Kabul, talebi işleme hazırlar; vardiyaya izin yazmaz.</p>'
                   f'<ul>{"".join(requests) or "<li>Bekleyen talep yok.</li>"}</ul>') + _panel(
         "Tek gün düzenle", selector + '<p>Yalnız kayıtlı çalışma saatleri değişir. Personel görünümü için Windows’tan yeniden yayımlayın.</p>'
-        f'<ul>{result}</ul>')
+        f'<ul>{result}</ul>') + _panel("Açık vardiyalar", open_shift_panel)
 
 
 def _edit_day(store, fields, authorize):
@@ -379,15 +501,23 @@ def _edit_day(store, fields, authorize):
     return day
 
 
+def validate_config(config):
+    fields = {"bind", "port", "origin", "certificate", "key"}
+    if (not isinstance(config, dict) or set(config) not in (fields, fields | {"manager_only"})
+            or type(config.get("manager_only", False)) is not bool):
+        raise ValueError("Mobil HTTPS ayar alanları geçersiz.")
+
+
 class MobileServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 12
 
-    def __init__(self, address, data_path, origin, context):
+    def __init__(self, address, data_path, origin, context, manager_only=False):
         super().__init__(address, MobileHandler, bind_and_activate=False)
         self.data_path = data_path
         self.tls = context
         self.origin = origin
+        self.manager_only = manager_only
         self.sessions = {}
         self.guard = threading.Lock()
         self.capacity = threading.BoundedSemaphore(16)
@@ -430,10 +560,10 @@ class MobileHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         csp = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
         if csp_nonce:
-            csp += f"; script-src 'nonce-{csp_nonce}'"
+            csp += f"; script-src 'nonce-{csp_nonce}'; connect-src 'self'"
         for name, value in (
             ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(content))),
-            ("Cache-Control", "no-store"), ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"),
+            ("Cache-Control", "no-store"), ("Referrer-Policy", "same-origin"), ("X-Content-Type-Options", "nosniff"),
             ("Content-Security-Policy", csp),
         ):
             self.send_header(name, value)
@@ -457,7 +587,8 @@ class MobileHandler(BaseHTTPRequestHandler):
             ) if valid and valid[0] == record["identity"] else None
             return (raw, record) if device else (raw, None)
         record_now = next((user for user in store._user_records() if user["username"] == record["identity"]), {})
-        return (raw, record) if record_now.get("role") == "admin" and record_now.get("hash") == record["credential"] else (raw, None)
+        return (raw, record) if record_now.get("role") == "admin" and secrets.compare_digest(
+            access.account_guard(record_now), record["credential"]) else (raw, None)
 
     def _login(self, store, path, fields):
         with store.connection:
@@ -471,16 +602,18 @@ class MobileHandler(BaseHTTPRequestHandler):
                 return "employee", person[0], code
         if path == "/admin-login" and set(fields) == {"username", "password"} \
                 and len(fields["username"]) <= 80 and len(fields["password"]) <= 160:
-            user = store.authenticate(fields["username"], fields["password"])
-            if user and user["role"] == "admin":
-                record = next(row for row in store._user_records() if row["username"] == user["username"])
-                return "admin", user["username"], record["hash"]
+            user, guard = store.authenticate_with_guard(fields["username"], fields["password"])
+            if user and user["role"] == "admin" and isinstance(guard, str):
+                record = next((row for row in store._user_records() if row["username"] == user["username"]), {})
+                if record.get("role") == "admin" and secrets.compare_digest(access.account_guard(record), guard):
+                    return "admin", user["username"], guard
         raise ValueError("Giriş bilgileri doğrulanamadı.")
 
     def _dispatch(self, write):
         parsed = urlsplit(self.path)
         routes = {"/employee-login", "/admin-login", "/logout", "/request", "/review", "/edit",
-                  "/swap-response", "/plan-read"}
+                  "/swap-response", "/plan-read", "/period-review", "/period-decision", "/open-shift-response",
+                  "/open-shift-create", "/open-shift-cancel", "/open-shift-approve", "/device-session-revoke"}
         if self.headers.get("Host") != urlsplit(self.server.origin).netloc or parsed.netloc \
                 or parsed.path not in (routes if write else {"/", "/session", "/plan-read"}):
             self._send(404, "Sayfa bulunamadı.")
@@ -495,7 +628,7 @@ class MobileHandler(BaseHTTPRequestHandler):
             client = query.get("client", [""])[0]
             if client not in ("", "manager"):
                 raise ValueError("Mobil istemci türü geçersiz.")
-            manager_only = client == "manager"
+            manager_only = self.server.manager_only or client == "manager"
             day = date.fromisoformat(query.get("day", [date.today().isoformat()])[0]).isoformat()
             with Store(self.server.data_path) as store:
                 raw, record = self._session(store)
@@ -516,11 +649,11 @@ class MobileHandler(BaseHTTPRequestHandler):
                         self._send(403, "İstek doğrulanamadı.")
                         return
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 2048:
+                    if not 0 < length <= (8192 if parsed.path == "/period-decision" else 2048):
                         self._send(413, "İstek çok büyük veya boş.")
                         return
                     pairs = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True,
-                                     max_num_fields=10, strict_parsing=True)
+                                     max_num_fields=20, strict_parsing=True)
                     if any(len(values) != 1 for values in pairs.values()):
                         raise ValueError("İstek alanları geçersiz.")
                     fields = {key: values[0] for key, values in pairs.items()}
@@ -528,14 +661,16 @@ class MobileHandler(BaseHTTPRequestHandler):
                         if manager_only and parsed.path != "/admin-login":
                             raise ValueError("Yönetici uygulamasında yalnızca yönetici girişi kullanılabilir.")
                         role, identity, credential = self._login(store, parsed.path, fields)
+                        device_session_id = secrets.token_hex(12) if role == "employee" else None
                         record = {"role": role, "identity": identity, "credential": credential,
                                   "csrf": secrets.token_urlsafe(24), "expires": time.monotonic() + 1800,
-                                  "client": "manager" if manager_only else ""}
+                                  "client": "manager" if manager_only else "",
+                                  "device_session_id": device_session_id}
                         cookie = secrets.token_urlsafe(32)
                         if role == "employee":
                             with store.connection:
                                 access_services._record_device_session(
-                                    store.connection, secrets.token_hex(12), cookie, credential,
+                                    store.connection, device_session_id, cookie, credential,
                                     identity, access_services._now() + 1800,
                                 )
                         with self.server.guard:
@@ -564,8 +699,8 @@ class MobileHandler(BaseHTTPRequestHandler):
                 if not record:
                     content = _login(mode, manager_only)
                 else:
-                    args = (store, record["identity"], mode, record["csrf"], record["credential"])
-                    content = (_employee(*args) if record["role"] == "employee"
+                    content = (_employee(store, record["identity"], mode, record["csrf"], record["credential"],
+                                         record["device_session_id"]) if record["role"] == "employee"
                                else _manager(store, mode, record["csrf"], day,
                                              "manager" if manager_only or record.get("client") == "manager" else ""))
                     manager_only = manager_only or record.get("client") == "manager"
@@ -581,12 +716,31 @@ class MobileHandler(BaseHTTPRequestHandler):
                                   "Vardiya korumalı veya kayıt eş zamanlı değişti."))
 
     def _write(self, store, record, path, fields):
-        if record["role"] == "employee" and path in ("/request", "/swap-response", "/plan-read"):
-            store.connection.execute("BEGIN IMMEDIATE")
+        if record["role"] == "employee" and path in ("/request", "/swap-response", "/plan-read", "/period-review",
+                                                     "/open-shift-response", "/device-session-revoke"):
+            if path in ("/request", "/open-shift-response", "/period-review"):
+                access_services._begin_portal_change(store, record["credential"], record["identity"])
+            else:
+                store.connection.execute("BEGIN IMMEDIATE")
             with store.connection:
                 valid = access_services._valid_token(store.connection, record["credential"])
                 if not valid or valid[0] != record["identity"]:
                     raise ValueError("Personel bağlantısı artık geçerli değil.")
+                if path == "/device-session-revoke":
+                    if set(fields) != {"session_id"} or not re.fullmatch(r"[a-f0-9]{24}", fields["session_id"]) \
+                            or fields["session_id"] == record.get("device_session_id"):
+                        raise ValueError("Yalnızca başka bir etkin cihaz oturumunu seçin.")
+                    now = access_services._now()
+                    changed = store.connection.execute(
+                        "UPDATE portal_device_sessions SET revoked_at=? "
+                        "WHERE session_id=? AND employee_id=? AND revoked_at IS NULL AND expires_at>?",
+                        (now, fields["session_id"], record["identity"], now),
+                    ).rowcount
+                    if not changed:
+                        raise ValueError("Etkin cihaz oturumu bu personel için bulunamadı.")
+                    store.actor = f"Personel portalı #{record['identity']}"
+                    store.record_change("access.portal.device_self_revoke", "Personel kendi cihaz oturumunu kapattı")
+                    return "Seçilen cihaz oturumu kapatıldı.", None
                 if path == "/plan-read":
                     if set(fields) != {"month", "revision"}:
                         raise ValueError("Yayın onayı geçersiz.")
@@ -596,36 +750,93 @@ class MobileHandler(BaseHTTPRequestHandler):
                     ):
                         raise ValueError("Okuma onayı sınırına ulaşıldı.")
                     if not access_services._confirm_plan_read(
-                        store.connection, record["credential"], record["identity"],
+                        store, record["credential"], record["identity"],
                         fields["month"], fields["revision"], store._setting("published_plans", {}),
                     ):
                         raise ValueError("Yayın sürümü değişti; güncel programı yeniden açın.")
                     return "Yayın sürümü okundu olarak kaydedildi.", None
                 if not access_services._rate(store.connection, "mobile-post:" + str(record["identity"]), 30, 86400):
                     raise ValueError("Günlük talep sınırına ulaşıldı.")
+                if path == "/period-review":
+                    import attendance_period_reviews
+                    store.actor = f"Personel portalı #{record['identity']}"
+                    attendance_period_reviews.respond(self, store, record["identity"], fields)
+                    access_services._notify(store, access_services._recipients(store, "portal.review"), "request",
+                                            "Yeni dönemlik puantaj yanıtı yönetici incelemesini bekliyor.")
+                    return "Puantaj yanıtınız kaydedildi.", None
                 if path == "/swap-response":
                     if set(fields) != {"id", "decision"} or not re.fullmatch(r"[a-f0-9]{24}", fields["id"]):
                         raise ValueError("Takas yanıtı geçersiz.")
                     operations.respond_mutual_swap(store, record["identity"], fields["id"], fields["decision"])
                     return "Takas yanıtınız kaydedildi.", None
-                data = access_services._request_data(fields)
-                store.connection.execute(
-                    "INSERT INTO portal_requests(employee_id,kind,start_date,end_date,details,created_at) VALUES(?,?,?,?,?,?)",
-                    (record["identity"], *data, access_services._now()))
+                if path == "/open-shift-response":
+                    import open_shifts
+                    if set(fields) != {"id", "decision"}:
+                        raise ValueError("Açık vardiya başvurusu geçersiz.")
+                    store.actor = f"Personel portalı #{record['identity']}"
+                    open_shifts.respond(store, record["identity"], fields["id"], fields["decision"])
+                    access_services._notify(store, access_services._recipients(store, "portal.review"), "request",
+                                            "Açık vardiya başvurusu güncellendi.")
+                    return "Açık vardiya yanıtınız kaydedildi.", None
+                classification = access_services.submit_portal_request(store, record["identity"], fields)
                 access_services._notify(store, access_services._recipients(store, "portal.review"), "request",
                                         "Yeni mobil personel talebi incelenmeyi bekliyor.")
-            return "Talebiniz kaydedildi.", None
-        if record["role"] == "admin" and path in ("/review", "/edit"):
+            message = ("Toplama süresi doldu; değişiklik talebiniz yönetici incelemesine gönderildi."
+                       if classification == "late" else "Talebiniz kaydedildi.")
+            return message, None
+        if record["role"] == "admin" and path in ("/review", "/edit", "/period-decision",
+                                                  "/open-shift-create", "/open-shift-cancel", "/open-shift-approve"):
             store.actor = record["identity"]
             def authorize():
                 user = next((user for user in store._user_records() if user["username"] == store.actor), {})
-                if user.get("role") != "admin" or user.get("hash") != record["credential"]:
+                if user.get("role") != "admin" or not secrets.compare_digest(
+                    access.account_guard(user), record["credential"]
+                ):
                     raise ValueError("Yönetici oturumu artık geçerli değil.")
             if path == "/edit":
                 return "Vardiya kaydedildi.", _edit_day(store, fields, authorize)
+            if path in ("/open-shift-create", "/open-shift-cancel", "/open-shift-approve"):
+                import open_shifts
+                if path == "/open-shift-create":
+                    item = open_shifts.create(store, fields, authorize)
+                    return "Açık vardiya oluşturuldu.", item["date"]
+                if path == "/open-shift-cancel":
+                    if set(fields) != {"id"}:
+                        raise ValueError("Açık vardiya iptali geçersiz.")
+                    item = open_shifts._find(open_shifts._offers(store), fields["id"])
+                    open_shifts.cancel(store, fields["id"], authorize)
+                    return "Açık vardiya iptal edildi.", item["date"]
+                if (set(fields) != {"id", "employee_id", "revision", "advisories", "confirm"}
+                        or not re.fullmatch(r"[0-9]{1,18}", fields["employee_id"])
+                        or not re.fullmatch(r"(?:[a-f0-9]{32})?", fields["revision"])
+                        or fields["confirm"] != "yes"):
+                    raise ValueError("Açık vardiya onayı geçersiz.")
+                try:
+                    advisories = json.loads(fields["advisories"])
+                except (ValueError, TypeError):
+                    raise ValueError("Açık vardiya uyarıları geçersiz; listeyi yenileyin.") from None
+                item = open_shifts._find(open_shifts._offers(store), fields["id"])
+                open_shifts.approve(store, fields["id"], int(fields["employee_id"]),
+                                    fields["revision"], advisories, authorize)
+                return "Vardiya kaydedildi; planı ayrıca yayımlayın.", item["date"]
+            if path == "/period-decision":
+                import attendance_period_reviews
+                if (set(fields) != {"id", "employee_id", "kind", "note"}
+                        or not re.fullmatch(r"[0-9]{1,18}", fields["employee_id"])):
+                    raise ValueError("Puantaj teyit kararı geçersiz.")
+                payload = {**fields, "employee_id": int(fields["employee_id"])}
+                authorize()
+                access_services._backup_portal_change(store)
+                store.connection.execute("BEGIN IMMEDIATE")
+                with store.connection:
+                    authorize()
+                    attendance_period_reviews.decide(store, payload)
+                return "Puantaj yanıtı kararı kaydedildi; puantaj değiştirilmedi.", None
             if set(fields) != {"id", "decision"} or not re.fullmatch(r"[0-9]{1,18}", fields["id"]) \
                     or fields["decision"] not in ("accepted", "rejected"):
                 raise ValueError("Talep kararı geçersiz.")
+            authorize()
+            access_services._backup_portal_change(store)
             store.connection.execute("BEGIN IMMEDIATE")
             with store.connection:
                 authorize()
@@ -635,7 +846,8 @@ class MobileHandler(BaseHTTPRequestHandler):
                 if not changed:
                     raise ValueError("Talep bulunamadı veya daha önce incelendi.")
                 store.record_change("access.portal.review", f"Mobil talep incelendi: {fields['id']}",
-                                    {"decision": fields["decision"]})
+                                    {"request_id": str(int(fields["id"])), "decision": fields["decision"], "previous_status": "pending",
+                                     "status": fields["decision"]})
             return "Talep kararı kaydedildi.", None
         raise ValueError("Bu işlem için yetkiniz yok.")
 
@@ -646,7 +858,9 @@ class MobileHandler(BaseHTTPRequestHandler):
         self._dispatch(True)
 
 
-def start(data_path, host, port, origin, certificate, key):
+def start(data_path, host, port, origin, certificate, key, manager_only=False):
+    if type(manager_only) is not bool:
+        raise ValueError("Yönetici erişim ayarı geçersiz.")
     parsed = urlsplit(origin)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.path or parsed.query or parsed.fragment \
             or (parsed.port or 443) != port or parsed.netloc != parsed.netloc.lower():
@@ -654,6 +868,6 @@ def start(data_path, host, port, origin, certificate, key):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificate, key)
-    server = MobileServer((host, port), data_path, origin, context)
+    server = MobileServer((host, port), data_path, origin, context, manager_only=manager_only)
     threading.Thread(target=server.serve_forever, daemon=True, name="vardiya-mobile-https").start()
     return server

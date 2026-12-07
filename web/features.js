@@ -44,7 +44,7 @@ async function openAppInfo() {
 /* ---------- Veri sağlığı (56, 103, 104) ---------- */
 
 function healthLevelLabel(level) {
-  return { ok: "Sorun yok", warning: "Uyarı", error: "Hata", info: "Bilgi" }[level] || level;
+  return { ok: "Sorun yok", warning: "Uyarı", error: "Hata", info: "Bilgi", unknown: "Doğrulanmadı" }[level] || level;
 }
 
 async function openHealth() {
@@ -54,13 +54,36 @@ async function openHealth() {
     features.health = health;
     const repairable = health.issues.some((item) => item.repairable);
     const rollbackCompatible = health.rollback_available && health.rollback_compatibility?.compatible;
+    const lastBackup = health.last_backup?.created_at
+      ? new Date(health.last_backup.created_at).toLocaleString("tr-TR") : "Henüz yok";
+    const dateLabel = (value) => {
+      if (!value) return "Kayıt yok";
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? "Geçersiz zaman kaydı" : date.toLocaleString("tr-TR");
+    };
     body.innerHTML = `
       <p class="health-status health-${health.status}"><strong>${healthLevelLabel(health.status)}</strong>
         · ${health.people} personel · ${(health.size_bytes / 1024).toFixed(0)} KB · sürüm ${escapeHtml(health.version || "")}</p>
+      <p class="muted">Son listelenen yerel yedek: <strong>${escapeHtml(lastBackup)}</strong>. Bu liste yedeğin sağlamlığını doğrulamaz; Yedekler'den ayrıca doğrulayın.</p>
       ${note ? `<p class="health-note">${escapeHtml(note)}</p>` : ""}
+      <h3>Aktarım ve entegrasyon kayıtları</h3>
+      <p class="muted">Kayıtlı deneme, aktarım ve başlangıç tanısı özetidir; canlı sağlayıcı bağlantısını veya alıcıya teslimi sınamaz. Gecikme ölçümü tutulmuyorsa gösterilmez.</p>
+      <ul class="extras-list health-list">${(health.integrations || []).map((item) => {
+        const lastAttempt = dateLabel(item.last_attempt_at);
+        const lastSuccess = dateLabel(item.last_success_at);
+        const countLabel = (value) => Number.isInteger(value) && value >= 0 ? value : "Bilinmiyor";
+        const detail = item.id === "email-delivery"
+          ? `Son deneme: ${lastAttempt} · Son başarılı kayıt: ${lastSuccess} · Başarısız/sonuçlanmamış: ${item.non_successful_attempts_in_last_200} / son ${item.history_limit}`
+          : item.id === "pdks-file-import"
+            ? `Dönem: ${item.month || "—"} · Kayıt: ${countLabel(item.record_count)} · Eksik: ${countLabel(item.findings?.missing)} · Yinelenen: ${countLabel(item.findings?.duplicate)} · Gece yarısı: ${countLabel(item.findings?.midnight)} · Aktarım: ${lastAttempt} · Bu kaydın uyarısız zamanı: ${item.last_success_at ? lastSuccess : "Bilinmiyor"}`
+            : item.id === "pdks-late-review"
+              ? `Bekleyen: ${item.pending_count} · Son kayıt: ${lastAttempt}`
+              : "";
+        return `<li class="health-${item.status}"><span><strong>${escapeHtml(item.name)}</strong> · ${escapeHtml(healthLevelLabel(item.status))}<br>${escapeHtml(item.message)}<br><small>${escapeHtml(detail)}</small></span></li>`;
+      }).join("")}</ul>
       ${health.issues.length ? `<ul class="extras-list health-list">${health.issues.map((item) =>
         `<li class="health-${item.level}"><span>${escapeHtml(item.message)}</span><small>${item.level === "info" ? "Bilgi" : (item.repairable ? "Onarılabilir" : "Elle düzeltin")}</small></li>`).join("")}</ul>`
-        : '<p class="muted">Tüm denetimler başarılı.</p>'}
+        : '<p class="muted">Yapılan kontrollerde sorun saptanmadı; yedek dosyasını ayrıca doğrulayın.</p>'}
       <div class="dialog-footer health-actions">
         <button class="button button-light" type="button" id="health-recheck">Yeniden denetle</button>
         <button class="button button-primary" type="button" id="health-repair" ${repairable ? "" : "disabled"}>Önce yedekle, sonra onar</button>
@@ -77,6 +100,7 @@ async function openHealth() {
       toast("Veri onarımı tamamlandı.");
     }));
     body.querySelector("#health-rollback")?.addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
+      if (blockUpdateWithUnsavedChanges()) return;
       if (!confirm("Uygulama kapanıp bir önceki sürümle yeniden açılacak. Veriler önce yedeklenir. Devam edilsin mi?")) return;
       await request("/api/update/rollback", { method: "POST", body: "{}" });
       toast("Önceki sürüme dönülüyor…");
@@ -109,7 +133,25 @@ async function openTechnicalErrors() {
   body.innerHTML = '<p role="status">Kayıtlar okunuyor…</p>';
   showExtras(dialog);
   const result = await request("/api/diagnostics/errors");
-  body.innerHTML = result.events.length ? `<div class="mail-history-scroll"><table class="mail-history-table">
+  const stages = { modules: "Uygulama modülleri", server: "Sunucu ve veri", interface_import: "Arayüz bağımlılığı",
+    mobile: "Mobil servis", window: "Pencere oluşturma", page_loaded: "Sayfa yükleme" };
+  const startup = Array.isArray(result.startup) ? result.startup : [];
+  const initializationLabel = (item) => {
+    const value = item.initialization;
+    if (!value || !Number.isInteger(value.total_ms) || value.total_ms < 0 ||
+        !["complete", "partial"].includes(value.outcome)) return "Ölçüm yok";
+    return `${value.total_ms} ms · ${value.outcome === "complete" ? "Ana akış tamamlandı" : "Ana akış eksik"}`;
+  };
+  body.innerHTML = `<h3>Son açılış ölçümleri</h3>
+    <p class="muted">Sayfa yükleme süresi ve ana arayüz başlangıç akışının bildirim süresi ayrı ölçülür. Modül aşaması varsa süreye dahildir; Python başlatıcısı dahil değildir. Arayüz akışı ölçümü köprü bildirimini de içerir ve tüm araçların hazır olduğunu garanti etmez. Kişisel veri kaydedilmez.</p>
+    ${result.startup_status === "failed" ? '<p role="alert">Bu açılışın ölçümü kaydedilemedi. Veri kaynağının erişimini kontrol edin.</p>' : ""}
+    ${startup.length ? `<div class="mail-history-scroll"><table class="mail-history-table">
+      <thead><tr><th scope="col">Zaman (UTC)</th><th scope="col">Sürüm</th><th scope="col">Sayfa</th><th scope="col">Arayüz akışı</th><th scope="col">Aşamalar</th></tr></thead>
+      <tbody>${[...startup].reverse().map((item) => `<tr><td>${escapeHtml(item.at)}</td><td>${escapeHtml(item.version)}</td>
+        <td>${escapeHtml(item.total_ms)} ms</td><td>${escapeHtml(initializationLabel(item))}</td><td>${Object.entries(item.stages_ms || {}).map(([key, value]) =>
+          `${escapeHtml(stages[key] || key)}: ${escapeHtml(value)} ms`).join(" · ")}</td></tr>`).join("")}</tbody></table></div>`
+      : '<p class="muted">Henüz açılış ölçümü yok.</p>'}
+    <h3>Teknik hatalar</h3>${result.events.length ? `<div class="mail-history-scroll"><table class="mail-history-table">
     <thead><tr><th scope="col">Zaman (UTC)</th><th scope="col">Sürüm / aşama</th>
     <th scope="col">Hata</th><th scope="col">İşlem adımları</th><th scope="col">İşlem kimliği</th></tr></thead><tbody>
     ${result.events.map((event) => `<tr><td>${escapeHtml(event.occurred_at)}</td>
@@ -117,7 +159,7 @@ async function openTechnicalErrors() {
       <td>${escapeHtml(event.error_code)} · ${escapeHtml(event.error_type)}</td>
       <td>${(event.steps || []).map((step) => escapeHtml(step)).join(" → ")}</td>
       <td>${escapeHtml(event.operation_id)}</td></tr>`).join("")}</tbody></table></div>`
-    : '<p class="muted">Henüz teknik hata kaydı yok.</p>';
+    : '<p class="muted">Henüz teknik hata kaydı yok.</p>'}`;
 }
 
 /* ---------- Yenilikler (105) ---------- */

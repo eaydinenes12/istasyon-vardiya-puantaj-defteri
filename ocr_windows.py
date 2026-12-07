@@ -108,7 +108,7 @@ def _recognize_pdf_pages(data: bytes, page_indices: list[int], include_evidence:
                             "image": image,
                         })
                         if len(evidence) > 1000:
-                            raise ValueError("Görüntü kanıtıyla en fazla 1000 OCR satırı gösterilebilir. Dosyayı daha küçük parçalara bölüp yeniden deneyin.")
+                            raise ValueError("Görüntü kanıtıyla en fazla 1000 OCR satırı gösterilebilir; belge okunamadı. Tüm kayıtları destekleyen bir yöntem kullanın.")
             return {"tables": tables, "evidence": evidence}
     finally:
         pdf.close()

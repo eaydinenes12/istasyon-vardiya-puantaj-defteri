@@ -30,7 +30,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        origin = getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString("origin", "");
+        origin = normalize(getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString("origin", ""));
         if (origin.isEmpty()) connectionScreen(""); else connect();
     }
 
@@ -133,11 +133,13 @@ public final class MainActivity extends Activity {
         outer.addView(settings, new LinearLayout.LayoutParams(-1, dp(48)));
         WebView view = new WebView(this);
         browser = view;
-        view.getSettings().setJavaScriptEnabled(false);
-        view.getSettings().setAllowFileAccess(false);
-        view.getSettings().setAllowContentAccess(false);
-        view.getSettings().setDomStorageEnabled(false);
-        view.getSettings().setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
+        android.webkit.WebSettings webSettings = view.getSettings();
+        webSettings.setJavaScriptEnabled(true);
+        webSettings.setAllowFileAccess(false);
+        webSettings.setAllowContentAccess(false);
+        webSettings.setDomStorageEnabled(true);
+        webSettings.setMixedContentMode(android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        webSettings.setCacheMode(android.webkit.WebSettings.LOAD_NO_CACHE);
         CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         view.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {

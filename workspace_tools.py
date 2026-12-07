@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import threading
 import zipfile
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import scheduling
+import http_request_safety
 import ui_settings
 import warning_rules
 
@@ -29,49 +31,90 @@ BRANCH_FILE = "branches.json"
 DEFAULT_BRANCH = {"id": "ana", "name": "Ana şube"}
 
 
+class SettingsImportError(Exception):
+    pass
+
+
+class NewMonthPartialError(Exception):
+    pass
+
+
+class SettingsImportAuthorizationError(Exception):
+    pass
+
+
+class SettingsImportConflictError(Exception):
+    pass
+
+
+def settings_value_revision(value: Any) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _settings_snapshot(store):
+    owns_transaction = not store.connection.in_transaction
+    if owns_transaction:
+        store.connection.execute("BEGIN")
+    try:
+        yield
+        if owns_transaction:
+            store.connection.commit()
+    except Exception:
+        if owns_transaction:
+            store.connection.rollback()
+        raise
+
+
 # ---------------------------------------------------------------- ayar aktarımı
-def _settings_spec(store) -> dict[str, tuple]:
+def _settings_spec(store, authorize=None) -> dict[str, tuple]:
     """anahtar -> (etiket, okuyucu, kaydedici). Kaydedici normalleştirir ve yazar."""
 
     def save_sections(value):
         sections = scheduling.normalize_schedule_sections(value)
-        previous = store.schedule_sections()
-        scheduling.set_schedule_sections(sections)
-        capacities = {name: scheduling.section_capacity(name) for name in scheduling.section_names()}
-        try:
-            store.save_schedule_sections(sections, capacities)
-        except ValueError:
-            scheduling.set_schedule_sections(previous)
-            raise
+        capacities = {item["name"]: min(scheduling.MAX_SECTION_ROWS,
+                                        item["rows"] + scheduling.EXTRA_SECTION_ROWS) for item in sections}
+        with store._schedule_sections_lock:
+            store.save_schedule_sections(sections, capacities, authorize=authorize)
+            scheduling.set_schedule_sections(sections)
 
     def save_planning(value):
-        store.save_planning_settings(value)
+        store.save_planning_settings(value, authorize=authorize)
+
+    def save_holidays(value):
+        with store._custom_holidays_lock:
+            holidays = store.save_custom_holidays(value, authorize=authorize)
+            scheduling.set_custom_holidays(holidays)
 
     def save_backup(value):
         if not isinstance(value, dict):
             raise ValueError("Yedek ayarı geçersiz.")
-        store.save_backup_settings(value.get("keep_automatic"))
+        store.save_backup_settings(value.get("keep_automatic"), authorize=authorize)
 
     return {
         "ui_settings": ("Görünüm ve vardiya türleri", lambda: ui_settings.load(store),
-                        lambda v: ui_settings.save(store, v)),
+                        lambda v: ui_settings.save(store, v, authorize=authorize)),
         "template_library": ("Şablon kitaplığı", lambda: ui_settings.load_library(store),
-                             lambda v: ui_settings.save_library(store, v)),
+                             lambda v: ui_settings.save_library(store, v, authorize=authorize)),
         "ignored_warnings": ("Görmezden gelinen uyarılar", lambda: warning_rules.load(store),
-                             lambda v: warning_rules.save(store, v)),
+                             lambda v: warning_rules.save(store, v, authorize=authorize)),
         "overtime_settings": ("Fazla mesai kuralları", store.overtime_settings,
-                              lambda v: store.save_overtime_settings(scheduling.normalize_overtime_settings(v))),
+                              lambda v: store.save_overtime_settings(scheduling.normalize_overtime_settings(v), authorize=authorize)),
         "schedule_validation_settings": (
             "Vardiya doğrulama", store.schedule_validation_settings,
-            lambda v: store.save_schedule_validation_settings(scheduling.normalize_schedule_validation_settings(v))),
+            lambda v: store.save_schedule_validation_settings(scheduling.normalize_schedule_validation_settings(v), authorize=authorize)),
         "workbook_settings": ("Excel çıktı ayarları", store.workbook_settings,
-                              lambda v: store.save_workbook_settings(scheduling.normalize_workbook_settings(v))),
+                              lambda v: store.save_workbook_settings(scheduling.normalize_workbook_settings(v), authorize=authorize)),
         "quick_entries": ("Hızlı girişler", store.quick_entries,
-                          lambda v: store.save_quick_entries(scheduling.normalize_quick_entries(v))),
-        "schedule_sections": ("Bölümler", lambda: store.schedule_sections() or scheduling.schedule_sections(),
+                          lambda v: store.save_quick_entries(scheduling.normalize_quick_entries(v), authorize=authorize)),
+        "schedule_sections": ("Bölümler", lambda: store.schedule_sections() or [
+            dict(section) for section in scheduling.DEFAULT_SCHEDULE_SECTIONS
+        ],
                               save_sections),
-        "custom_holidays": ("Özel tatiller", store.custom_holidays, store.save_custom_holidays),
-        "compliance_settings": ("Yasal uyum", store.compliance_settings, store.save_compliance_settings),
+        "custom_holidays": ("Özel tatiller", store.custom_holidays, save_holidays),
+        "compliance_settings": ("Yasal uyum", store.compliance_settings,
+                                lambda v: store.save_compliance_settings(v, authorize=authorize)),
         "planning_settings": ("Planlama kuralları", store.planning_settings, save_planning),
         "backup_settings": ("Yedek saklama", store.backup_settings, save_backup),
     }
@@ -79,16 +122,17 @@ def _settings_spec(store) -> dict[str, tuple]:
 
 def export_settings(store) -> dict[str, Any]:
     from version import APP_VERSION
-    settings = {}
-    for key, (_label, getter, _saver) in _settings_spec(store).items():
-        try:
-            settings[key] = getter()
-        except Exception:  # noqa: BLE001 - bozuk bir ayar dışa aktarımı engellememeli
-            continue
-    return {
-        "format": EXPORT_FORMAT, "app_version": APP_VERSION,
-        "exported_at": datetime.now().isoformat(timespec="seconds"), "settings": settings,
-    }
+    with _settings_snapshot(store):
+        settings = {}
+        for key, (label, getter, _saver) in _settings_spec(store).items():
+            try:
+                settings[key] = getter()
+            except (ValueError, TypeError, KeyError) as exc:
+                raise ValueError(f"{label} okunamıyor; eksik ayar dosyası oluşturulmadı.") from exc
+        return {
+            "format": EXPORT_FORMAT, "app_version": APP_VERSION,
+            "exported_at": datetime.now().isoformat(timespec="seconds"), "settings": settings,
+        }
 
 
 def preview_settings_import(store, payload: Any, keys: Any = None) -> dict[str, Any]:
@@ -100,33 +144,67 @@ def preview_settings_import(store, payload: Any, keys: Any = None) -> dict[str, 
     if not isinstance(keys, list) or len(keys) > 50 \
             or any(not isinstance(key, str) or not key for key in keys) or len(set(keys)) != len(keys):
         raise ValueError("Ayar grubu seçimi geçersiz.")
-    spec = _settings_spec(store)
-    groups = []
-    for key in keys:
-        entry = spec.get(key)
-        if entry is None or key not in payload["settings"]:
-            groups.append({"key": key, "label": key[:80], "recognized": False, "changed": None})
-            continue
-        label, getter, _saver = entry
-        try:
-            current = json.dumps(getter(), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            incoming = json.dumps(payload["settings"][key], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            changed = current != incoming
-        except (ValueError, TypeError, KeyError):
-            changed = None
-        groups.append({"key": key, "label": label, "recognized": True, "changed": changed})
-    return {"groups": groups, "changed": sum(item["changed"] is True for item in groups)}
+    with _settings_snapshot(store):
+        spec = _settings_spec(store)
+        groups = []
+        for key in keys:
+            entry = spec.get(key)
+            if entry is None or key not in payload["settings"]:
+                groups.append({"key": key, "label": key[:80], "recognized": False, "changed": None, "revision": None})
+                continue
+            label, getter, _saver = entry
+            try:
+                current_value = getter()
+                current = json.dumps(current_value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                incoming = json.dumps(payload["settings"][key], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                changed = current != incoming
+                revision = settings_value_revision(current_value)
+            except (ValueError, TypeError, KeyError):
+                changed = None
+                revision = None
+            groups.append({"key": key, "label": label, "recognized": True, "changed": changed, "revision": revision})
+        return {"groups": groups, "changed": sum(item["changed"] is True for item in groups)}
 
 
-def import_settings(store, payload: Any, keys: Any = None, backup_id: str | None = None) -> dict[str, Any]:
+def import_settings(store, payload: Any, keys: Any = None, backup_id: str | None = None,
+                    authorize=None, expected_revision: str | None = None) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("format") != EXPORT_FORMAT \
             or not isinstance(payload.get("settings"), dict):
         raise ValueError("Bu dosya Vardiya Puantaj ayar dosyası değil.")
-    spec = _settings_spec(store)
+    def authorize_import():
+        if authorize:
+            try:
+                authorize()
+            except ValueError as exc:
+                backup_note = f" İşlem öncesi yedek: {backup_id}." if backup_id else ""
+                raise SettingsImportAuthorizationError(
+                    f"{exc} Ayar aktarımı durdu; önceki gruplar uygulanmış olabilir.{backup_note}"
+                ) from exc
+
+    if expected_revision is not None and (
+        not isinstance(expected_revision, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)
+        or not isinstance(keys, list) or len(keys) != 1
+    ):
+        raise ValueError("Ayar grubu sürümü geçersiz.")
+    base_spec = _settings_spec(store)
+
+    def authorize_group():
+        authorize_import()
+        if expected_revision is not None and store.connection.in_transaction:
+            getter = base_spec[keys[0]][1]
+            try:
+                actual = settings_value_revision(getter())
+            except (ValueError, TypeError, KeyError) as exc:
+                raise SettingsImportConflictError("Ayar grubu artık okunamıyor; dosyayı yeniden seçip karşılaştırın.") from exc
+            if not secrets.compare_digest(actual, expected_revision):
+                raise SettingsImportConflictError("Ayar grubu önizlemeden sonra değişti; dosyayı yeniden seçip karşılaştırın.")
+
+    spec = _settings_spec(store, authorize=authorize_group)
     wanted = set(spec) if keys is None else set(keys if isinstance(keys, list) else [])
     incoming = {key: value for key, value in payload["settings"].items() if key in spec and key in wanted}
     if not incoming:
         raise ValueError("Dosyada içe aktarılacak ayar bulunamadı.")
+    authorize_import()
     if backup_id is None:
         backup = store.create_backup("before-settings-import")
         backup_id = backup["id"]
@@ -137,11 +215,17 @@ def import_settings(store, payload: Any, keys: Any = None, backup_id: str | None
     applied, skipped = [], []
     for key, value in incoming.items():
         label, _getter, saver = spec[key]
+        authorize_import()
         try:
             saver(value)
             applied.append(label)
         except (ValueError, TypeError, KeyError) as exc:
             skipped.append({"key": key, "label": label, "reason": str(exc) or "Geçersiz değer"})
+        except (OSError, sqlite3.Error) as exc:
+            raise SettingsImportError(
+                f"Ayar aktarımı durdu; önceki gruplar uygulanmış olabilir. "
+                f"Yeniden denemeden önce ayarları ve işlem öncesi yedeği kontrol edin: {backup_id}"
+            ) from exc
     with store.connection:
         store.record_change("settings.import", f"Ayar dosyası içe aktarıldı ({len(applied)} grup)",
                             {"applied": applied, "skipped": [item["key"] for item in skipped],
@@ -229,19 +313,26 @@ def previous_month(month: str) -> str:
     return f"{year - 1}-12" if number == 1 else f"{year}-{number - 1:02}"
 
 
-def new_month(store, month: str, copy_roster: bool, fill_pattern: bool, lock_previous: bool) -> dict[str, Any]:
+def new_month(store, month: str, copy_roster: bool, fill_pattern: bool, lock_previous: bool,
+              authorize=None) -> dict[str, Any]:
     month = scheduling.validate_month(month)
     if not all(isinstance(flag, bool) for flag in (copy_roster, fill_pattern, lock_previous)):
         raise ValueError("Yeni ay seçenekleri geçersiz.")
+    if authorize:
+        authorize()
     source = previous_month(month)
     current = store.schedule_month(month)
     if (copy_roster or fill_pattern) and current["entries"]:
         raise ValueError(f"{month} için zaten vardiya girilmiş; sihirbaz mevcut planın üzerine yazmaz.")
     store.assert_periods_unlocked([month])
+    if lock_previous and not any(item["month"] == source for item in store.archive_months()):
+        raise ValueError(f"{source} için arşiv kaydı bulunamadı; önceki dönem kilitlenemez.")
     result = {"month": month, "source": source, "rows": 0, "filled_days": 0, "locked": False}
+    verify_source = None
     if copy_roster or fill_pattern:
         active = {person["id"] for person in store.people(active_only=True)}
-        previous = [row for row in store.schedule_month(source)["entries"] if row.get("employee_id") in active]
+        source_schedule = store.schedule_month(source)
+        previous = [row for row in source_schedule["entries"] if row.get("employee_id") in active]
         source_dates = scheduling.month_dates(source)
         last_week: dict[int, str] = {}
         for day in source_dates[-7:]:
@@ -266,13 +357,47 @@ def new_month(store, month: str, copy_roster: bool, fill_pattern: bool, lock_pre
             entries.append(entry)
         if entries:
             normalized = scheduling.normalize_schedule_entries(month, entries, store.people())
-            store.save_schedule_month(month, normalized, current["revision"])
+            def verify_source():
+                if (store.schedule_month(source)["revision"] != source_schedule["revision"]
+                        or {person["id"] for person in store.people(active_only=True)} != active):
+                    raise ValueError("Kaynak vardiya veya etkin personel değişti; sihirbazı yeniden açın.")
+            def recheck_source():
+                verify_source()
+                return scheduling.normalize_schedule_entries(month, entries, store.people())
+            if store.save_schedule_month(
+                month, normalized, current["revision"], prepare_payload=recheck_source, authorize=authorize,
+            ) is None:
+                raise ValueError(f"{month} vardiyası sihirbaz sırasında değişti; kaydı inceleyip tekrar deneyin.")
             result["rows"] = len(normalized)
-    if lock_previous and source not in store.locked_periods():
-        store.set_period_locked(source, True, f"{month} yeni ay sihirbazı")
-        result["locked"] = True
-    with store.connection:
-        store.record_change("month.wizard", f"{month} için yeni ay hazırlandı", result)
+    try:
+        if lock_previous:
+            def authorize_lock():
+                if authorize:
+                    authorize()
+                if verify_source:
+                    verify_source()
+            result["locked"] = store.set_period_locked(
+                source, True, f"{month} yeni ay sihirbazı", authorize=authorize_lock, require_archive=True,
+            )
+        store.connection.execute("BEGIN IMMEDIATE")
+        with store.connection:
+            if authorize:
+                authorize()
+            if verify_source:
+                verify_source()
+            store.record_change("month.wizard", f"{month} için yeni ay hazırlandı", result)
+    except Exception as exc:
+        if result["rows"] or result["locked"]:
+            completed = []
+            if result["rows"]:
+                completed.append(f"{month} vardiyası kaydedildi")
+            if result["locked"]:
+                completed.append(f"{source} dönemi kilitlendi")
+            raise NewMonthPartialError(
+                f"{'; '.join(completed)}; sonraki adım tamamlanamadı. "
+                "Tekrar denemeden önce vardiyayı, dönem kilidini ve işlem geçmişini kontrol edin."
+            ) from exc
+        raise
     return result
 
 
@@ -281,12 +406,32 @@ def _branch_root(default_file: Path) -> Path:
     return default_file.parent
 
 
-def load_branches(root: Path) -> dict[str, Any]:
+def load_branches(root: Path, *, strict: bool = False) -> dict[str, Any]:
     path = root / BRANCH_FILE
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError as exc:
+        if strict and path.is_symlink():
+            raise ValueError("Şube siciri okunamıyor; kayıtlar değiştirilmedi.") from exc
         data = {}
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError("Şube siciri okunamıyor; kayıtlar değiştirilmedi.") from exc
+        data = {}
+    if strict and data:
+        if (not isinstance(data, dict) or set(data) != {"active", "branches"}
+                or not isinstance(data.get("branches"), list)):
+            raise ValueError("Şube siciri geçersiz; kayıtlar değiştirilmedi.")
+        entries = data["branches"]
+        if (any(not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not re.fullmatch(r"[a-z0-9-]{1,40}", item["id"])
+                or not isinstance(item.get("name"), str) for item in entries)
+                or len({item["id"] for item in entries}) != len(entries)
+                or not any(item["id"] == DEFAULT_BRANCH["id"] for item in entries)
+                or not any(item["id"] == data.get("active") for item in entries)):
+            raise ValueError("Şube siciri geçersiz; kayıtlar değiştirilmedi.")
+    elif strict and path.exists():
+        raise ValueError("Şube siciri geçersiz; kayıtlar değiştirilmedi.")
     branches = [item for item in data.get("branches", []) if isinstance(item, dict)
                 and isinstance(item.get("id"), str) and re.fullmatch(r"[a-z0-9-]{1,40}", item["id"])
                 and isinstance(item.get("name"), str)]
@@ -345,7 +490,7 @@ def change_branches(data_path: Path, payload: Any) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("action") not in ("add", "rename", "switch", "remove"):
         raise ValueError("Şube isteği geçersiz.")
     root = root_for(data_path)
-    data = load_branches(root)
+    data = load_branches(root, strict=True)
     action = payload["action"]
     if action == "add":
         name = " ".join(str(payload.get("name", "")).split())
@@ -537,6 +682,7 @@ class PhoneViewServer:
 
             def do_POST(self):
                 if not self._portal("POST"):
+                    http_request_safety.discard_rejected_body(self)
                     self._reply(404, "<h1>Sayfa bulunamadı</h1>", share=True)
 
             def _portal(self, method):

@@ -403,19 +403,90 @@ async function openDutyBoard(day = dutyLocalDate()) {
   const dialog = extrasDialog("duty-board-dialog", "Görev panosu", "Günün vardiyaları bölüm bölüm; devir notlarıyla birlikte. Duvar ekranı için tam ekran açılabilir.");
   dialog.classList.add("duty-board-dialog");
   const body = dialog.querySelector(".extras-body");
+  let shiftChoices = [];
+  let checklistTemplates = [];
+  let recurringTaskTemplates = [];
+  let canManageRecurringTemplates = false;
+  let pendingRecurring = null;
+  const dateAssigneeDraft = new Map();
+  const syncDateAssignees = (form) => {
+    const container = form.querySelector("[data-date-assignees]");
+    const enabled = form.elements.per_date_assignees.checked && form.elements.repeat.value !== "none";
+    container.hidden = !enabled;
+    if (!enabled) {
+      container.replaceChildren();
+      return;
+    }
+    const start = Date.parse(`${day}T00:00:00Z`);
+    const end = Date.parse(`${form.elements.repeat_until.value}T00:00:00Z`);
+    const step = form.elements.repeat.value === "daily" ? 1 : 7;
+    const span = (end - start) / 86400000;
+    const count = Math.floor(span / step) + 1;
+    container.replaceChildren();
+    if (!Number.isInteger(span) || span < 0 || span > 90 || count < 2 || count > 31) {
+      container.textContent = "Önce 90 gün içinde 2–31 görev içeren tekrar bitiş tarihi seçin.";
+      return;
+    }
+    for (let index = 1; index < count; index += 1) {
+      const taskDate = new Date(start + index * step * 86400000).toISOString().slice(0, 10);
+      const label = document.createElement("label");
+      label.textContent = `${taskDate} sorumlusu`;
+      const select = form.elements.assignee_id.cloneNode(true);
+      select.name = `date_assignee_${taskDate}`;
+      select.setAttribute("aria-label", `${taskDate} sorumlusu`);
+      select.required = true;
+      select.value = dateAssigneeDraft.get(taskDate) ?? form.elements.assignee_id.value;
+      label.append(select);
+      container.append(label);
+    }
+    if (canManageRecurringTemplates) {
+      const suggest = document.createElement("button");
+      suggest.type = "button";
+      suggest.className = "button button-outline";
+      suggest.dataset.recurringAssigneeSuggest = "";
+      suggest.textContent = "Kayıtlı vardiyalardan sorumlu öner";
+      const result = document.createElement("p");
+      result.dataset.recurringAssigneeResult = "";
+      result.setAttribute("role", "status");
+      container.append(suggest, result);
+    }
+  };
+  const hasDutyDraft = () => {
+    const form = body.querySelector("#duty-note-form");
+    return form && (["section", "shift_choice", "shift", "assignee_id", "due_date", "text", "template_id",
+      "checklist", "repeat_until", "recurring_template_id", "recurring_template_name"]
+      .some((name) => form.elements[name]?.value) || form.elements.repeat.value !== "none");
+  };
   const shift = (offset) => {
     const date = new Date(`${day}T12:00:00`);
     date.setDate(date.getDate() + offset);
     return dutyLocalDate(date);
   };
-  const render = async () => {
+  const render = async (savedTemplateDraft = null) => {
     const data = await request(`/api/duty-board?date=${day}`);
+    const validPersonId = (id) => Number.isSafeInteger(id) && id > 0;
+    const assignees = data.assignees.filter((person) => validPersonId(person.id));
+    shiftChoices = (data.shift_choices || []).filter((item) => validPersonId(item.employee_id));
+    const unsafePeople = assignees.length !== data.assignees.length ||
+      shiftChoices.length !== (data.shift_choices || []).length;
+    checklistTemplates = data.checklist_templates || [];
+    recurringTaskTemplates = data.recurring_task_templates || [];
+    canManageRecurringTemplates = data.can_manage_recurring_templates === true;
     const isToday = day === dutyLocalDate();
     const sectionNames = data.sections.map((section) => section.name);
-    const assigneeNames = new Map(data.assignees.map((person) => [person.id, person.name]));
+    const assigneeNames = new Map(assignees.map((person) => [person.id, person.name]));
+    const assigneeLabel = (id) => validPersonId(id)
+      ? assigneeNames.get(id) || "Etkin olmayan personel"
+      : "Kimlik güvenle okunamadığı için personel gösterilemiyor";
     const filter = filterMemoryGet("duty-section-filter", "");
     const visible = data.sections.filter((section) => !filter || section.name === filter);
     const title = new Date(`${day}T12:00:00`).toLocaleDateString("tr-TR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+    const oldTemplateForm = body.querySelector("#duty-template-form");
+    const unchangedTemplate = savedTemplateDraft && oldTemplateForm &&
+      oldTemplateForm.elements.name.value === savedTemplateDraft.name && oldTemplateForm.elements.steps.value === savedTemplateDraft.steps;
+    const templateDraft = oldTemplateForm && !unchangedTemplate
+      ? {name:oldTemplateForm.elements.name.value, steps:oldTemplateForm.elements.steps.value,
+         open:oldTemplateForm.closest("details").open} : null;
     body.innerHTML = `<div class="duty-toolbar">
         <button class="button button-light" type="button" data-duty="prev" aria-label="Önceki gün">‹</button>
         <input type="date" id="duty-date" value="${day}" aria-label="Gün">
@@ -441,46 +512,207 @@ async function openDutyBoard(day = dutyLocalDate()) {
         <h4>Vardiya devir notları</h4>
         <ul class="duty-note-list">${data.notes.length ? data.notes.map((note) => `<li class="duty-note${note.done ? " is-done" : ""}">
             <p>${escapeHtml(note.text)}</p>
-            <small>${escapeHtml([note.section, note.shift, note.author,
-              note.assignee_id ? `Sorumlu: ${assigneeNames.get(note.assignee_id) || "Etkin olmayan personel"}` : "",
+            <small>${escapeHtml([note.kind === "task" ? "Görev" : "Not", note.section, note.shift, note.author,
+              note.template_name ? `Kontrol şablonu: ${note.template_name}` : "",
+              note.recurring_request_id ? "Tekrarlanan görev serisi" : "",
+              note.assignee_id ? `Sorumlu: ${assigneeLabel(note.assignee_id)}` : "",
+              note.shift_link ? `Vardiya başlangıç günü: ${note.shift_link.date || note.date}` : "",
+              note.shift_link ? `Vardiya personeli: ${assigneeLabel(note.shift_link.employee_id)}` : "",
+              note.shift_link ? `Bağlanan saatler: ${note.shift_link.start}–${note.shift_link.end}` : "",
+              note.shift_link ? (note.shift_link_current ? "Kayıtlı vardiyaya bağlı" : "Bağlı vardiya değişmiş veya kaldırılmış") : "",
               note.due_date ? `Son tarih: ${note.due_date}` : "",
+              !note.done && /^\d{4}-\d{2}-\d{2}$/.test(note.due_date || "") && note.due_date < day
+                ? "Seçili güne göre gecikti" : "",
               note.read_by ? `Okuyan: ${note.read_by}` : "",
+              note.received_by ? `Teslim teyidi veren oturum: ${note.received_by} · ${note.received_at}` : "",
               note.claimed_by ? `Üstlenen: ${note.claimed_by}` : ""].filter(Boolean).join(" · "))}</small>
+            ${note.checklist?.length ? `<div class="duty-checklist"><strong>Kontrol adımları</strong>${note.checklist.map((item, index) =>
+              `<label><input type="checkbox" data-check-note="${escapeHtml(note.id)}" data-check-index="${index}" data-check-previous="${item.checked}"${item.checked ? " checked" : ""}${note.done ? " disabled" : ""}> ${escapeHtml(item.text)}${item.checked_by ? ` · ${escapeHtml(item.checked_by)}` : ""}</label>`).join("")}
+              ${note.status === "claimed" && !note.received_at ? `<button class="button button-outline" type="button" data-note-receive="${escapeHtml(note.id)}"${note.checklist.every((item) => item.checked) ? "" : " disabled"}>Teslim aldığımı teyit et</button>` : ""}
+              <small>Tüm adımlar ve teslim teyidi olmadan görev tamamlanmaz.</small>
+              <small>Teyit açık oturum adına kaydedilir; personel kimliğinin doğrulanması değildir.</small></div>` : ""}
             <strong>${({ open: "Açık", read: "Okundu", claimed: "Üstlenildi", completed: "Tamamlandı" })[note.status] || "Açık"}</strong>
             ${note.status === "open" ? `<button class="button button-outline" type="button" data-note-transition="read" data-note-id="${escapeHtml(note.id)}">Okundu olarak işaretle</button>` : ""}
             ${["open", "read"].includes(note.status) ? `<button class="button button-outline" type="button" data-note-transition="claimed" data-note-id="${escapeHtml(note.id)}">Üstlen</button>` : ""}
-            ${note.status === "claimed" ? `<button class="button button-outline" type="button" data-note-transition="completed" data-note-id="${escapeHtml(note.id)}">Tamamla</button>` : ""}
+            ${note.status === "claimed" ? `<button class="button button-outline" type="button" data-note-transition="completed" data-note-id="${escapeHtml(note.id)}"${note.checklist?.length && (!note.received_at || !note.checklist.every((item) => item.checked)) ? " disabled" : ""}>Tamamla</button>` : ""}
             <button class="icon-button" type="button" data-note-delete="${escapeHtml(note.id)}" aria-label="Notu sil">×</button></li>`).join("")
           : '<li class="archive-empty">Bu gün için devir notu yok.</li>'}</ul>
         <form class="duty-note-form" id="duty-note-form">
-          <select name="section" aria-label="Bölüm"><option value="">Bölüm (isteğe bağlı)</option>${sectionNames.map((name) =>
+          <select name="kind" aria-label="Kayıt türü"><option value="note">Bilgi notu</option><option value="task">Takip edilecek görev</option></select>
+          <select name="section" aria-label="Bölüm"><option value="">Bölüm seçin</option>${data.available_sections.map((name) =>
             `<option>${escapeHtml(name)}</option>`).join("")}</select>
+          <select name="shift_choice" aria-label="Kayıtlı vardiya bağlantısı" hidden>
+            <option value="">Kayıtlı vardiya seçmeden devam et</option>${shiftChoices.map((item, index) =>
+              `<option value="${index + 1}">${escapeHtml(`${item.date} · ${item.section} · ${item.name} · ${item.start}–${item.end}`)}</option>`).join("")}</select>
           <input name="shift" maxlength="40" placeholder="Vardiya (ör. Akşam)" aria-label="Vardiya">
-          <select name="assignee_id" aria-label="Sorumlu personel"><option value="">Sorumlu (isteğe bağlı)</option>${data.assignees.map((person) =>
+          <select name="assignee_id" aria-label="Sorumlu personel"><option value="">Sorumlu seçin</option>${assignees.map((person) =>
             `<option value="${person.id}">${escapeHtml(person.name)}</option>`).join("")}</select>
           <input name="due_date" type="date" min="${day}" aria-label="Son tarih">
           <input name="text" maxlength="500" required placeholder="Sonraki vardiyaya not (ör. kasa 2 arızalı)" aria-label="Not">
+          <label class="duty-checklist-input" hidden>Görev kontrol şablonu
+            <select name="template_id"><option value="">Şablon seçmeden devam et</option>${checklistTemplates.map((item) =>
+              `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("")}</select></label>
+          <label class="duty-checklist-input" hidden>Kontrol adımları (isteğe bağlı; her satıra bir adım, en çok 20 adım ve adım başına 100 karakter)
+            <textarea name="checklist" maxlength="2020" rows="2"></textarea></label>
+          ${canManageRecurringTemplates ? `<label class="duty-checklist-input" hidden>Yinelenen görev şablonu
+            <select name="recurring_template_id"><option value="">Şablon seçmeden devam et</option>${recurringTaskTemplates.map((item) =>
+              `<option value="${escapeHtml(item.id)}">${escapeHtml(item.name)}</option>`).join("")}</select></label>
+            <div class="duty-checklist-input recurring-template-save" hidden>
+              <input name="recurring_template_name" maxlength="80" placeholder="Yeniden kullanılabilir şablon adı" aria-label="Yinelenen görev şablonu adı">
+              <button class="button button-outline" type="button" data-recurring-template-save>Şablon olarak kaydet</button>
+            </div>` : ""}
+          <label class="duty-checklist-input" hidden>Tekrar
+            <select name="repeat"><option value="none">Tek görev</option><option value="daily">Her gün</option><option value="weekly">Her hafta</option></select></label>
+          <label class="duty-checklist-input" hidden>Tekrar bitiş tarihi (dahil)
+            <input name="repeat_until" type="date" min="${day}"></label>
+          <label class="duty-checklist-input duty-per-date-toggle" hidden><input name="per_date_assignees" type="checkbox">
+            Her tarih için farklı sorumlu seç</label>
+          <div class="duty-checklist-input" data-date-assignees aria-live="polite" hidden></div>
           <button class="button button-primary" type="submit">Not ekle</button>
-        </form>
+        </form>${unsafePeople ? '<p class="reports-warning">Kimliği güvenle okunamayan personel görev veya vardiya bağlantısı için seçilemez.</p>' : ""}<p class="controls-hint">Görevler için bölüm, vardiya, sorumlu ve son tarih zorunludur. İlk tarihte ana sorumlu kullanılır; diğer tarihler için farklı sorumlu seçilebilir. Kayıtlı vardiya seçilirse her sorumlunun ilgili tarihte aynı bölüm ve saatte tek bir kayıtlı vardiyası bulunmalıdır; aksi hâlde seri oluşturulmaz. Vardiya seçilmezse uygunluk doğrulanmaz. Son tarih aralığı her göreve aynen taşınır. Seri bir kerede oluşturulur, gelecekte otomatik görev eklenmez.</p>
+        ${canManageRecurringTemplates ? `<details><summary>Yinelenen görev şablonlarını yönet</summary>
+          <p>Şablonlar bölüm, vardiya, açıklama, kontrol adımları ve tekrar türünü saklar; sorumlu, görev tarihleri ve son tarih her seri için yeniden seçilir. Kaydetme görev oluşturmaz.</p>
+          ${recurringTaskTemplates.length ? recurringTaskTemplates.map((item) => `<p>${escapeHtml(item.name)} <button type="button" class="button button-outline" data-recurring-template-delete="${escapeHtml(item.id)}">Şablonu sil</button></p>`).join("")
+            : '<p class="archive-empty">Henüz yinelenen görev şablonu kaydedilmedi.</p>'}
+        </details>` : ""}
+        <details><summary>Görev kontrol şablonlarını yönet</summary>
+          <p>Şablon seçilen görevde tüm adımlar zorunludur. Şablon silinirse daha önce oluşturulan görevler değişmez. Bu liste güvenlik prosedürünün yerini almaz.</p>
+          <form id="duty-template-form" class="duty-note-form">
+            <input name="name" maxlength="80" required aria-label="Şablon adı" placeholder="Görev türü veya şablon adı">
+            <label class="duty-checklist-input">Zorunlu adımlar (her satıra bir adım; en çok 20 adım)
+              <textarea name="steps" maxlength="2020" rows="2" required></textarea></label>
+            <button type="submit" class="button button-primary">Şablon kaydet</button>
+          </form>
+          ${checklistTemplates.map((item) => `<p>${escapeHtml(item.name)} <button type="button" class="button button-outline" data-template-delete="${escapeHtml(item.id)}">Şablonu sil</button></p>`).join("")}
+        </details>
       </section>`;
+    if (templateDraft) {
+      const form = body.querySelector("#duty-template-form");
+      form.elements.name.value = templateDraft.name;
+      form.elements.steps.value = templateDraft.steps;
+      form.closest("details").open = templateDraft.open;
+    }
   };
   body.onclick = (event) => {
     const action = event.target.closest("[data-duty]")?.dataset.duty;
     const remove = event.target.closest("[data-note-delete]");
     const transition = event.target.closest("[data-note-transition]");
+    const receive = event.target.closest("[data-note-receive]");
+    const removeTemplate = event.target.closest("[data-template-delete]");
+    const removeRecurringTemplate = event.target.closest("[data-recurring-template-delete]");
+    const saveRecurringTemplate = event.target.closest("[data-recurring-template-save]");
+    const suggestAssignees = event.target.closest("[data-recurring-assignee-suggest]");
     if (action === "prev" || action === "next" || action === "today") {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
       day = action === "today" ? dutyLocalDate() : shift(action === "prev" ? -1 : 1);
       render().catch((error) => toast(error.message, true));
     } else if (action === "fullscreen") {
       if (document.fullscreenElement) document.exitFullscreen?.();
       else dialog.requestFullscreen?.().catch(() => toast("Tam ekran bu pencerede desteklenmiyor.", true));
+    } else if (suggestAssignees) {
+      const form = body.querySelector("#duty-note-form");
+      const selected = shiftChoices[Number(form.elements.shift_choice.value) - 1];
+      const assignee = Number(form.elements.assignee_id.value);
+      if (!selected || !Number.isSafeInteger(assignee) || assignee !== selected.employee_id ||
+          selected.section !== form.elements.section.value) {
+        toast("Önce ana sorumluyla eşleşen kayıtlı vardiyayı seçin.", true);
+        return;
+      }
+      const signature = JSON.stringify([...new FormData(form).entries()]);
+      const requestedDay = day;
+      const task = {date:day, kind:"task", section:selected.section, shift:`${selected.start}–${selected.end}`,
+        assignee_id:assignee, due_date:day, text:"Önizleme",
+        shift_link:{row_id:selected.row_id, employee_id:assignee, start:selected.start, end:selected.end, date:selected.date}};
+      extrasRun(suggestAssignees, async () => {
+        const preview = await request("/api/handover/recurring-assignees-preview", {
+          method:"POST", vpPreview:true, vpSuppressSaved:true,
+          body:JSON.stringify({task, repeat:form.elements.repeat.value, until:form.elements.repeat_until.value}),
+        });
+        if (!form.isConnected || !suggestAssignees.isConnected || day !== requestedDay ||
+            JSON.stringify([...new FormData(form).entries()]) !== signature) {
+          toast("Görev taslağı değişti; öneriler uygulanmadı.", true);
+          return;
+        }
+        const result = form.querySelector("[data-recurring-assignee-result]");
+        const missing = preview.dates.filter((item) => item.matches !== 1
+          || !Number.isSafeInteger(item.employee_id) || item.employee_id < 1);
+        if (missing.length) {
+          result.textContent = `Öneriler uygulanmadı: ${missing.map((item) =>
+            `${item.date}: ${item.matches === 1 ? "personel kimliği güvenle okunamadı"
+              : item.matches ? `${item.matches} eşleşen vardiya` : "eşleşen vardiya yok"}`).join("; ")}. Sorumluları elle seçin.`;
+          return;
+        }
+        if (preview.dates.some((item) => item.date !== day && dateAssigneeDraft.has(item.date)
+            && dateAssigneeDraft.get(item.date) !== String(item.employee_id)) &&
+            !confirm("Elle seçilmiş sorumluların yerine vardiya önerileri uygulansın mı?")) return;
+        for (const item of preview.dates.filter((item) => item.date !== day)) {
+          const field = form.elements.namedItem(`date_assignee_${item.date}`);
+          if (!field || ![...field.options].some((option) => option.value === String(item.employee_id))) {
+            throw new Error("Önerilen personel listesi değişti; panoyu yenileyin.");
+          }
+        }
+        for (const item of preview.dates.filter((item) => item.date !== day)) {
+          form.elements.namedItem(`date_assignee_${item.date}`).value = String(item.employee_id);
+          dateAssigneeDraft.set(item.date, String(item.employee_id));
+        }
+        result.textContent = "Her tarihte tek eşleşen kayıtlı vardiya bulundu; önerileri kontrol edin. Vardiyalar kayıt sırasında yeniden doğrulanır.";
+      });
+    } else if (removeTemplate) {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
+      if (!confirm("Şablon silinsin mi? Daha önce oluşturulan görevler değişmez.")) return;
+      extrasRun(removeTemplate, async () => {
+        await request("/api/handover-checklist-templates", {method:"POST", body:JSON.stringify({delete:removeTemplate.dataset.templateDelete})});
+        await render();
+      });
+    } else if (removeRecurringTemplate) {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
+      if (!confirm("Yinelenen görev şablonu silinsin mi? Daha önce oluşturulan görevler değişmez.")) return;
+      extrasRun(removeRecurringTemplate, async () => {
+        await request("/api/handover/recurring-templates", {
+          method:"POST", body:JSON.stringify({delete:removeRecurringTemplate.dataset.recurringTemplateDelete}),
+        });
+        await render();
+      });
+    } else if (saveRecurringTemplate) {
+      const form = body.querySelector("#duty-note-form");
+      const name = form.elements.recurring_template_name.value.trim();
+      const selectedChecklist = checklistTemplates.find((item) => item.id === form.elements.template_id.value);
+      const checklist = selectedChecklist ? selectedChecklist.steps :
+        String(form.elements.checklist.value || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+      if (form.elements.kind.value !== "task" || form.elements.repeat.value === "none") {
+        toast("Yinelenen görev şablonu için günlük veya haftalık görev seçin.", true); return;
+      }
+      if (!name) { toast("Yinelenen görev şablonuna bir ad verin.", true); form.elements.recurring_template_name.focus(); return; }
+      extrasRun(saveRecurringTemplate, async () => {
+        const result = await request("/api/handover/recurring-templates", {method:"POST", body:JSON.stringify({
+          name, section:form.elements.section.value, shift:form.elements.shift.value, text:form.elements.text.value,
+          repeat:form.elements.repeat.value, checklist,
+        })});
+        recurringTaskTemplates.push(result.template);
+        const option = document.createElement("option");
+        option.value = result.template.id;
+        option.textContent = result.template.name;
+        form.elements.recurring_template_id.append(option);
+        form.elements.recurring_template_id.value = result.template.id;
+        form.elements.recurring_template_name.value = "";
+        toast("Yinelenen görev şablonu kaydedildi; görev oluşturulmadı.");
+      });
     } else if (remove) {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
       if (!confirm("Devir notu silinsin mi?")) return;
       extrasRun(remove, async () => {
         await request("/api/handover", { method: "POST", body: JSON.stringify({ id: remove.dataset.noteDelete, delete: true }) });
         await render();
       });
+    } else if (receive) {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
+      if (!confirm("Kontrol adımlarını tamamladığınızı ve teslim aldığınızı açık oturum adına teyit ediyor musunuz?")) return;
+      extrasRun(receive, async () => {
+        await request("/api/handover", { method: "POST", body: JSON.stringify({id: receive.dataset.noteReceive, receive: true}) });
+        await render();
+      });
     } else if (transition) {
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
       extrasRun(transition, async () => {
         await request("/api/handover", { method: "POST", body: JSON.stringify({
           id: transition.dataset.noteId, status: transition.dataset.noteTransition,
@@ -489,27 +721,221 @@ async function openDutyBoard(day = dutyLocalDate()) {
       });
     }
   };
+  body.oninput = (event) => {
+    if (event.target.name === "repeat_until" && event.target.form?.id === "duty-note-form") {
+      syncDateAssignees(event.target.form);
+    }
+  };
   body.onchange = (event) => {
     const target = event.target;
     if (target.id === "duty-date" && target.value) {
+      if (hasDutyDraft()) { target.value = day; toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
       day = target.value;
       render().catch((error) => toast(error.message, true));
     } else if (target.id === "duty-section-filter") {
+      if (hasDutyDraft()) { target.value = filterMemoryGet("duty-section-filter", ""); toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
       filterMemorySet("duty-section-filter", target.value);
       render().catch((error) => toast(error.message, true));
+    } else if (target.matches("[data-check-note]")) {
+      const expected = target.dataset.checkPrevious === "true";
+      if (hasDutyDraft()) { target.checked = expected; toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
+      extrasRun(target, async () => {
+        try {
+          await request("/api/handover", { method: "POST", body: JSON.stringify({
+            id: target.dataset.checkNote, checklist_index: Number(target.dataset.checkIndex),
+            checked: target.checked, expected_checked: expected,
+          }) });
+        } catch (error) {
+          target.checked = expected;
+          throw error;
+        }
+        await render();
+      });
+    } else if (target.name === "kind" && target.form?.id === "duty-note-form") {
+      for (const name of ["section", "shift", "assignee_id", "due_date"]) {
+        target.form.elements[name].required = target.value === "task";
+      }
+      target.form.elements.shift_choice.hidden = target.value !== "task";
+      target.form.elements.template_id.closest("label").hidden = target.value !== "task";
+      target.form.elements.checklist.closest("label").hidden = target.value !== "task";
+      target.form.elements.repeat.closest("label").hidden = target.value !== "task";
+      if (target.form.elements.recurring_template_id) {
+        target.form.elements.recurring_template_id.closest("label").hidden = target.value !== "task";
+        target.form.elements.recurring_template_name.closest(".recurring-template-save").hidden =
+          target.value !== "task" || target.form.elements.repeat.value === "none";
+      }
+      target.form.elements.repeat_until.closest("label").hidden = target.value !== "task" || target.form.elements.repeat.value === "none";
+      target.form.elements.per_date_assignees.closest("label").hidden = target.value !== "task" || target.form.elements.repeat.value === "none";
+      if (target.value !== "task") {
+        target.form.elements.shift_choice.value = "";
+        target.form.elements.repeat.value = "none";
+        target.form.elements.repeat_until.value = "";
+        target.form.elements.repeat_until.required = false;
+        target.form.elements.per_date_assignees.checked = false;
+        dateAssigneeDraft.clear();
+        if (target.form.elements.recurring_template_id) {
+          target.form.elements.recurring_template_id.value = "";
+          target.form.elements.recurring_template_name.value = "";
+        }
+        syncDateAssignees(target.form);
+      }
+      target.form.querySelector("button[type='submit']").textContent = target.value === "task" ? "Görev ekle" : "Not ekle";
+    } else if (target.name === "repeat" && target.form?.id === "duty-note-form") {
+      target.form.elements.repeat_until.closest("label").hidden = target.value === "none";
+      target.form.elements.repeat_until.required = target.value !== "none";
+      target.form.elements.per_date_assignees.closest("label").hidden = target.value === "none";
+      if (target.form.elements.recurring_template_name) {
+        target.form.elements.recurring_template_name.closest(".recurring-template-save").hidden = target.value === "none";
+        if (target.value === "none") target.form.elements.recurring_template_id.value = "";
+      }
+      if (target.value === "none") {
+        target.form.elements.repeat_until.value = "";
+        target.form.elements.per_date_assignees.checked = false;
+        dateAssigneeDraft.clear();
+      }
+      syncDateAssignees(target.form);
+    } else if ((target.name || "").startsWith("date_assignee_") && target.form?.id === "duty-note-form") {
+      dateAssigneeDraft.set(target.name.slice("date_assignee_".length), target.value);
+    } else if (["per_date_assignees", "repeat_until", "assignee_id"].includes(target.name)
+               && target.form?.id === "duty-note-form") {
+      syncDateAssignees(target.form);
+    } else if (target.name === "template_id" && target.form?.id === "duty-note-form") {
+      const input = target.form.elements.checklist;
+      const selected = checklistTemplates.find((item) => item.id === target.value);
+      if (selected) {
+        if (!input.readOnly) input.dataset.manual = input.value;
+        input.value = selected.steps.join("\n");
+        input.readOnly = true;
+      } else {
+        if (input.readOnly) input.value = input.dataset.manual || "";
+        input.readOnly = false;
+      }
+    } else if (target.name === "recurring_template_id" && target.form?.id === "duty-note-form") {
+      const selected = recurringTaskTemplates.find((item) => item.id === target.value);
+      if (selected) {
+        const form = target.form;
+        form.elements.section.value = selected.section;
+        form.elements.shift.value = selected.shift;
+        form.elements.text.value = selected.text;
+        form.elements.repeat.value = selected.repeat;
+        form.elements.repeat_until.value = "";
+        form.elements.repeat_until.required = true;
+        form.elements.repeat_until.closest("label").hidden = false;
+        form.elements.repeat_until.min = day;
+        form.elements.assignee_id.value = "";
+        form.elements.due_date.value = "";
+        form.elements.shift_choice.value = "";
+        form.elements.template_id.value = "";
+        form.elements.checklist.value = selected.checklist.join("\n");
+        form.elements.checklist.readOnly = false;
+        form.elements.checklist.dataset.manual = "";
+        form.elements.repeat.closest("label").hidden = false;
+        form.elements.recurring_template_name.closest(".recurring-template-save").hidden = false;
+        form.elements.per_date_assignees.closest("label").hidden = false;
+        syncDateAssignees(form);
+      }
+    } else if (target.name === "shift_choice" && target.form?.id === "duty-note-form") {
+      const selected = shiftChoices[Number(target.value) - 1];
+      if (selected) {
+        target.form.elements.section.value = selected.section;
+        target.form.elements.shift.value = `${selected.start}–${selected.end}`;
+      }
+    } else if (target.name === "section" && target.form?.id === "duty-note-form") {
+      const selected = shiftChoices[Number(target.form.elements.shift_choice.value) - 1];
+      if (selected && selected.section !== target.value) target.form.elements.shift_choice.value = "";
     }
   };
   body.onsubmit = (event) => {
+    if (event.target.id === "duty-template-form") {
+      event.preventDefault();
+      if (hasDutyDraft()) { toast("Önce hazırladığınız devir notunu kaydedin veya alanları temizleyin.", true); return; }
+      const form = new FormData(event.target);
+      const steps = String(form.get("steps") || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+      extrasRun(event.target.querySelector("button[type='submit']"), async () => {
+        await request("/api/handover-checklist-templates", {method:"POST", body:JSON.stringify({name:form.get("name"), steps})});
+        toast("Görev kontrol şablonu kaydedildi.");
+        await render({name:form.get("name"), steps:form.get("steps")});
+      });
+      return;
+    }
     if (event.target.id !== "duty-note-form") return;
     event.preventDefault();
     const form = new FormData(event.target);
+    const formElement = event.target;
+    const selected = shiftChoices[Number(form.get("shift_choice")) - 1];
+    const checklist = String(form.get("checklist") || "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+    const task = {
+      date: day, kind: form.get("kind"), section: form.get("section") || "", shift: form.get("shift") || "", text: form.get("text") || "",
+      assignee_id: form.get("assignee_id") ? Number(form.get("assignee_id")) : null,
+      due_date: form.get("due_date") || "",
+      ...(form.get("kind") === "task" && form.get("template_id") ? {template_id:form.get("template_id")} :
+        form.get("kind") === "task" && checklist.length ? {checklist} : {}),
+      ...(form.get("kind") === "task" && selected ? {shift_link: {
+        row_id: selected.row_id, employee_id: selected.employee_id, start: selected.start, end: selected.end, date: selected.date,
+      }} : {}),
+    };
+    const repeat = form.get("repeat");
+    const recurring = task.kind === "task" && repeat !== "none";
+    if (task.assignee_id !== null && (!Number.isSafeInteger(task.assignee_id) || task.assignee_id < 1)) {
+      toast("Sorumlu personel kimliği güvenle okunamadı; kayıt yapılmadı.", true); return;
+    }
+    const until = String(form.get("repeat_until") || "");
+    let assigneesByDate = null;
+    if (recurring && selected && task.assignee_id !== selected.employee_id) {
+      toast("Tekrarlanan bağlı görevde sorumlu, seçilen vardiyadaki personel olmalıdır.", true); return;
+    }
+    if (recurring) {
+      const startMs = Date.parse(`${day}T00:00:00Z`), endMs = Date.parse(`${until}T00:00:00Z`);
+      const span = (endMs - startMs) / 86400000;
+      const count = Math.floor(span / (repeat === "daily" ? 1 : 7)) + 1;
+      if (!Number.isInteger(span) || span < 0 || span > 90 || count < 2 || count > 31) {
+        toast("Tekrar için 90 gün içinde 2–31 görev seçin.", true); return;
+      }
+      if (form.has("per_date_assignees")) {
+        assigneesByDate = {[day]: task.assignee_id};
+        const step = repeat === "daily" ? 1 : 7;
+        for (let index = 1; index < count; index += 1) {
+          const date = new Date(startMs + index * step * 86400000).toISOString().slice(0, 10);
+          const id = Number(form.get(`date_assignee_${date}`));
+          if (!Number.isSafeInteger(id) || id < 1) {
+            toast(`${date} için geçerli bir sorumlu seçin.`, true); return;
+          }
+          assigneesByDate[date] = id;
+        }
+        if (!Number.isSafeInteger(task.assignee_id) || task.assignee_id < 1) {
+          toast("İlk tarih için geçerli bir sorumlu seçin.", true); return;
+        }
+      }
+      const shiftNotice = selected
+        ? "Her tarih için seçilen sorumlunun aynı bölüm ve saatlerde tek bir kayıtlı vardiyası aranır; bulunamazsa hiçbir görev oluşturulmaz."
+        : `${assigneesByDate ? "Seçilen sorumlular kullanılır" : "Aynı sorumlu tüm görevlerde kullanılır"}; vardiya uygunluğu kontrol edilmez.`;
+      if (!confirm(`${day} – ${until} arasında ${count} görev oluşturulsun mu? ${shiftNotice}`)) return;
+    }
+    const signature = JSON.stringify({task, repeat, until, assigneesByDate});
+    if (pendingRecurring && (!recurring || pendingRecurring.signature !== signature)) {
+      if (!confirm("Önceki seri isteğinin sonucu doğrulanamadı; görevler oluşturulmuş olabilir. Panoyu kontrol ettiniz ve farklı bir kayıt başlatmak istiyor musunuz?")) return;
+      pendingRecurring = null;
+    }
+    if (recurring && !pendingRecurring) pendingRecurring = {signature, requestId:newRowId()};
     extrasRun(event.target.querySelector("button[type='submit']"), async () => {
-      await request("/api/handover", { method: "POST", body: JSON.stringify({
-        date: day, section: form.get("section") || "", shift: form.get("shift") || "", text: form.get("text") || "",
-        assignee_id: form.get("assignee_id") ? Number(form.get("assignee_id")) : null,
-        due_date: form.get("due_date") || "",
-      }) });
-      toast("Devir notu eklendi.");
+      let result;
+      try {
+        result = await request(recurring ? "/api/handover/recurring" : "/api/handover", { method: "POST",
+          body: JSON.stringify(recurring ? {request_id:pendingRecurring.requestId, task, repeat, until,
+            ...(assigneesByDate ? {assignees_by_date:assigneesByDate} : {})} : task) });
+      } catch (error) {
+        if (recurring) throw new Error(`${error.message} Seri sonucu doğrulanamadıysa panoyu kontrol edin; pencere açıkken aynı bilgileri yeniden göndermek yinelenmez. Pencereyi kapatırsanız yeniden göndermeden önce panoyu kontrol edin.`);
+        throw error;
+      }
+      if (recurring) pendingRecurring = null;
+      const changed = JSON.stringify([...new FormData(formElement).entries()]) !== JSON.stringify([...form.entries()]);
+      if (changed || day !== task.date) {
+        toast("Kayıt oluşturuldu; yeni taslağınız korundu. Listeyi daha sonra yenileyin.");
+        return;
+      }
+      toast(recurring ? (result.replayed ? "Bu seri daha önce oluşturulmuş; yeniden eklenmedi." : `${result.ids.length} görev oluşturuldu.`)
+        : task.kind === "task" ? "Görev eklendi." : "Devir notu eklendi.");
+      dateAssigneeDraft.clear();
       await render();
     });
   };
@@ -517,15 +943,230 @@ async function openDutyBoard(day = dutyLocalDate()) {
   clearInterval(dutyRefreshTimer);
   dutyRefreshTimer = setInterval(() => {
     if (!dialog.open) { clearInterval(dutyRefreshTimer); return; }
-    if (!dialog.contains(document.activeElement) || document.activeElement === dialog) render().catch(() => {});
+    if (!hasDutyDraft() && (!dialog.contains(document.activeElement) || document.activeElement === dialog)) render().catch(() => {});
   }, 60000);
   dialog.onclose = () => clearInterval(dutyRefreshTimer);
+  showExtras(dialog);
+}
+
+async function openCustomReports(selectedReportId = "") {
+  const initial = await request("/api/custom-reports");
+  if (selectedReportId && !initial.reports.some((report) => report.id === selectedReportId)) {
+    throw new Error("Seçilen rapor artık bulunamıyor; aramayı yenileyin.");
+  }
+  if (selectedReportId && document.getElementById("custom-reports-dialog")?.open) {
+    throw new Error("Özel rapor penceresi zaten açık; önce oradaki değişiklikleri tamamlayıp pencereyi kapatın.");
+  }
+  const dialog = extrasDialog("custom-reports-dialog", "Özel raporlar",
+    "Yalnız kaydedilmiş veriler kullanılır; kaydedilmemiş çizelge değişiklikleri rapora girmez.");
+  const body = dialog.querySelector(".extras-body");
+  body.innerHTML = `<p>Çalışma saati plandan hesaplanır, gerçek giriş-çıkış ölçümü değildir. S sayısı puantaj kodlarını sayar.
+    Mesai, gece ve UBGT saatleri kayıtlı puantaj hesabından gelir. Açık görevler dönem sonuna kadar tarihli ve şu anda açık olanlardır.
+    Personel durumu günceldir; geçmişteki durumu göstermez. Puantajda olmayan personelin saat ve izin alanları boş gösterilir.</p>
+    <div class="forms-fields">
+      <label>Kayıtlı rapor <select id="custom-report-choice"><option value="">Rapor seçin</option></select></label>
+      <label>Dönem <input id="custom-report-month" type="month" value="${escapeHtml(extrasActiveMonth())}" required></label>
+      <label>Karşılaştırma dönemi (isteğe bağlı) <input id="custom-report-compare-month" type="month"></label>
+      <label>Personel <select id="custom-report-person"><option value="">Tüm personel</option>${(initial.people || []).map((person) =>
+        `<option value="${person.id}">${escapeHtml(person.name)}${person.active ? "" : " (pasif)"}</option>`).join("")}</select></label>
+      <label>En az mesai saati <input id="custom-report-min-overtime" type="number" min="0" max="1000000" step="any" inputmode="decimal"></label>
+      <fieldset id="custom-report-count-codes"><legend>Ek puantaj kodu sayıları (isteğe bağlı)</legend>${initial.count_codes.map((item) =>
+        `<label class="extras-check"><input type="checkbox" value="${escapeHtml(item.code)}"> ${escapeHtml(item.label)}</label>`).join("")}</fieldset>
+      <label class="extras-check"><input id="custom-report-open-tasks" type="checkbox"> Yalnız açık görevi olanlar</label>
+    </div>
+    <p>Tanımda kaydedilen ek kodlar her çalıştırmada sayılır; yukarıdaki ek kod filtreleri yalnız bu çalıştırmaya ilave edilir. Kod sayısı izin hakkı veya fiili çalışma değildir. Mesai filtresinde puantaj kaydı olmayanlar dışlanır.
+      Açık görev filtresi dönem sonuna kadar tarihli ve şu anda açık görevleri kullanır; personel durumu günceldir.</p>
+    <p>Karşılaştırma seçilirse çalışma saati, kod sayıları, mesai, gece ve UBGT alanları için fark, rapor dönemi eksi karşılaştırma dönemidir.
+      Filtreler rapor dönemine uygulanır; iki dönemden birinde puantaj yoksa fark hesaplanmaz. Görevler karşılaştırılmaz.</p>
+    <div class="dialog-footer"><button type="button" class="button button-primary" data-custom-run>Raporu çalıştır</button>
+      <button type="button" class="button button-outline" data-custom-export disabled>Görüntülenen raporu Excel'e aktar</button>
+      <button type="button" class="button button-outline" data-custom-edit>Tanımı düzenle</button>
+      <button type="button" class="button button-outline" data-custom-delete>Tanımı sil</button></div>
+    <p>Excel dosyası personel bilgileri içerebilir; güvenli bir konumda saklayın.</p>
+    <div id="custom-report-result" aria-live="polite"></div>
+    <details><summary>Yeni rapor tanımı oluştur</summary>
+      <form id="custom-report-form" class="forms-fields">
+        <label>Rapor adı <input name="name" maxlength="80" required></label>
+        <fieldset><legend>Gösterilecek alanlar</legend>${initial.fields.map((field) =>
+          `<label class="extras-check"><input type="checkbox" name="fields" value="${escapeHtml(field.id)}"> ${escapeHtml(field.label)}</label>`).join("")}</fieldset>
+        <fieldset><legend>Her çalıştırmada sayılacak puantaj kodları</legend>${initial.count_codes.map((item) =>
+          `<label class="extras-check"><input type="checkbox" name="count_codes" value="${escapeHtml(item.code)}"> ${escapeHtml(item.label)}</label>`).join("")}</fieldset>
+        <label class="extras-check"><input type="checkbox" name="active_only" checked> Yalnız şu an etkin personel</label>
+        <button type="submit" class="button button-primary">Rapor tanımını kaydet</button>
+      </form>
+    </details>
+    <details id="custom-report-edit-panel"><summary>Seçili rapor tanımını düzenle</summary>
+      <p>Düzenlemek için yukarıdan rapor seçip “Tanımı düzenle” düğmesine basın.</p>
+      <p id="custom-report-edit-target" aria-live="polite"></p>
+      <form id="custom-report-edit-form" class="forms-fields" hidden>
+        <label>Rapor adı <input name="name" maxlength="80" required></label>
+        <fieldset><legend>Gösterilecek alanlar</legend>${initial.fields.map((field) =>
+          `<label class="extras-check"><input type="checkbox" name="fields" value="${escapeHtml(field.id)}"> ${escapeHtml(field.label)}</label>`).join("")}</fieldset>
+        <fieldset><legend>Her çalıştırmada sayılacak puantaj kodları</legend>${initial.count_codes.map((item) =>
+          `<label class="extras-check"><input type="checkbox" name="count_codes" value="${escapeHtml(item.code)}"> ${escapeHtml(item.label)}</label>`).join("")}</fieldset>
+        <label class="extras-check"><input type="checkbox" name="active_only"> Yalnız şu an etkin personel</label>
+        <button type="submit" class="button button-primary">Değişiklikleri kaydet</button>
+      </form>
+    </details>`;
+  const choice = body.querySelector("#custom-report-choice");
+  const monthInput = body.querySelector("#custom-report-month");
+  const compareInput = body.querySelector("#custom-report-compare-month");
+  const personInput = body.querySelector("#custom-report-person");
+  const overtimeInput = body.querySelector("#custom-report-min-overtime");
+  const tasksInput = body.querySelector("#custom-report-open-tasks");
+  const codeInputs = [...body.querySelectorAll("#custom-report-count-codes input")];
+  const exportButton = body.querySelector("[data-custom-export]");
+  const editForm = body.querySelector("#custom-report-edit-form");
+  let editing = null, shown = null, exporting = false, runSequence = 0;
+  const clearResult = () => {
+    runSequence++;
+    shown = null;
+    exportButton.disabled = true;
+    body.querySelector("#custom-report-result").textContent = "";
+  };
+  const refreshChoices = (reports, selected = "") => {
+    if (choice.value !== selected) clearResult();
+    choice.innerHTML = '<option value="">Rapor seçin</option>' + reports.map((report) =>
+      `<option value="${escapeHtml(report.id)}">${escapeHtml(report.name)}</option>`).join("");
+    choice.value = selected;
+  };
+  refreshChoices(initial.reports, selectedReportId);
+  choice.onchange = clearResult;
+  monthInput.onchange = clearResult;
+  [personInput, overtimeInput, tasksInput, compareInput, ...codeInputs].forEach((input) => {
+    input.addEventListener("input", clearResult);
+    input.addEventListener("change", clearResult);
+  });
+  const filterQuery = () => {
+    if (!overtimeInput.reportValidity()) throw new Error("Geçerli bir en az mesai saati girin.");
+    const params = new URLSearchParams();
+    if (personInput.value) params.set("person_id", personInput.value);
+    if (overtimeInput.value !== "") params.set("min_overtime", overtimeInput.value);
+    if (tasksInput.checked) params.set("open_tasks", "1");
+    if (compareInput.value) params.set("compare_month", compareInput.value);
+    codeInputs.filter((input) => input.checked).forEach((input) => params.append("count_codes", input.value));
+    const text = params.toString();
+    return text ? `&${text}` : "";
+  };
+  body.querySelector("[data-custom-edit]").onclick = (event) => extrasRun(event.currentTarget, async () => {
+    const selected = choice.value;
+    if (!selected) throw new Error("Önce bir rapor seçin.");
+    const fresh = await request("/api/custom-reports");
+    const report = fresh.reports.find((item) => item.id === selected);
+    if (!report) throw new Error("Rapor bulunamadı; listeyi yenileyin.");
+    if (choice.value !== selected) throw new Error("Seçilen rapor değişti; tekrar düzenleyin.");
+    refreshChoices(fresh.reports, selected);
+    editing = report;
+    body.querySelector("#custom-report-edit-target").textContent = `Düzenlenen rapor: ${report.name}`;
+    editForm.elements.name.value = report.name;
+    editForm.elements.active_only.checked = report.active_only;
+    editForm.querySelectorAll('input[name="fields"]').forEach((input) => { input.checked = report.fields.includes(input.value); });
+    editForm.querySelectorAll('input[name="count_codes"]').forEach((input) => {
+      input.checked = (report.count_codes || []).includes(input.value);
+    });
+    editForm.hidden = false;
+    body.querySelector("#custom-report-edit-panel").open = true;
+    editForm.elements.name.focus();
+  });
+  editForm.onsubmit = (event) => {
+    event.preventDefault();
+    if (!editing) { toast("Önce bir rapor seçin.", true); return; }
+    const expected = editing;
+    const values = new FormData(editForm);
+    const selected = values.getAll("fields");
+    const fields = expected.fields.filter((field) => selected.includes(field))
+      .concat(selected.filter((field) => !expected.fields.includes(field)));
+    const snapshot = {name:values.get("name"), fields, active_only:values.has("active_only"),
+      count_codes:values.getAll("count_codes")};
+    extrasRun(editForm.querySelector("button"), async () => {
+      const saved = await request("/api/custom-reports", {method:"POST",
+        body:JSON.stringify({id:expected.id, expected, update:snapshot})});
+      if (editing === expected) {
+        editing = saved.report;
+        body.querySelector("#custom-report-edit-target").textContent = `Düzenlenen rapor: ${saved.report.name}`;
+      }
+      if (choice.value === expected.id) clearResult();
+      let fresh;
+      try { fresh = await request("/api/custom-reports"); }
+      catch (error) { throw new Error(`Rapor güncellendi ancak liste yenilenemedi: ${error.message}`); }
+      const currentChoice = choice.value;
+      refreshChoices(fresh.reports, currentChoice);
+      toast("Rapor tanımı güncellendi.");
+    });
+  };
+  body.querySelector("#custom-report-form").onsubmit = (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    const snapshot = {name:values.get("name"), fields:values.getAll("fields"), active_only:values.has("active_only"),
+      count_codes:values.getAll("count_codes")};
+    extrasRun(form.querySelector("button"), async () => {
+      const saved = await request("/api/custom-reports", {method:"POST", body:JSON.stringify(snapshot)});
+      let fresh;
+      try { fresh = await request("/api/custom-reports"); }
+      catch (error) { throw new Error(`Rapor kaydedildi ancak liste yenilenemedi: ${error.message}`); }
+      refreshChoices(fresh.reports, saved.report.id);
+      const current = new FormData(form);
+      if (current.get("name") === snapshot.name && current.has("active_only") === snapshot.active_only &&
+          JSON.stringify(current.getAll("fields")) === JSON.stringify(snapshot.fields) &&
+          JSON.stringify(current.getAll("count_codes")) === JSON.stringify(snapshot.count_codes)) form.reset();
+      toast("Rapor tanımı kaydedildi.");
+    });
+  };
+  body.querySelector("[data-custom-run]").onclick = (event) => extrasRun(event.currentTarget, async () => {
+    if (!choice.value) throw new Error("Önce bir rapor seçin.");
+    const month = monthInput.value, id = choice.value, filters = filterQuery();
+    if (!month) throw new Error("Rapor dönemini seçin.");
+    clearResult();
+    const sequence = runSequence;
+    const result = await request(`/api/custom-reports/run?id=${encodeURIComponent(id)}&month=${encodeURIComponent(month)}${filters}`);
+    if (sequence !== runSequence || choice.value !== id || monthInput.value !== month) return;
+    body.querySelector("#custom-report-result").innerHTML =
+      `<h3>${escapeHtml(result.name)} · ${escapeHtml(result.month)}</h3>` +
+      (result.rows.length ? `<div class="continuity-scroll"><table class="archive-table"><thead><tr>${result.columns.map((column) =>
+        `<th scope="col">${escapeHtml(column)}</th>`).join("")}</tr></thead><tbody>${result.rows.map((row) =>
+        `<tr>${row.map((value) => `<td>${value === null ? "Puantaj kaydı yok" : escapeHtml(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>` :
+        '<p>Seçilen filtreye uygun personel yok.</p>');
+    shown = {id, month, filters, fingerprint: result.fingerprint};
+    exportButton.disabled = exporting;
+  });
+  exportButton.onclick = () => extrasRun(null, async () => {
+    if (!shown) throw new Error("Önce raporu çalıştırın.");
+    if (exporting) return;
+    const {id, month, filters, fingerprint} = shown;
+    exporting = true;
+    exportButton.disabled = true;
+    try {
+      const path = `/api/custom-reports/xlsx?id=${encodeURIComponent(id)}&month=${encodeURIComponent(month)}&fingerprint=${encodeURIComponent(fingerprint)}${filters}`;
+      await saveReportFile(path, "xlsx", `OZEL_RAPOR_${month}.xlsx`,
+        () => Boolean(shown && shown.id === id && shown.month === month &&
+          shown.filters === filters && shown.fingerprint === fingerprint));
+    } finally {
+      exporting = false;
+      exportButton.disabled = !shown;
+    }
+  });
+  body.querySelector("[data-custom-delete]").onclick = (event) => {
+    if (!choice.value) { toast("Önce bir rapor seçin.", true); return; }
+    if (!confirm("Seçili rapor tanımı silinsin mi? Kaynak kayıtlar değişmez.")) return;
+    const selected = choice.value;
+    extrasRun(event.currentTarget, async () => {
+      await request("/api/custom-reports", {method:"POST", body:JSON.stringify({delete:selected})});
+      let fresh;
+      try { fresh = await request("/api/custom-reports"); }
+      catch (error) { throw new Error(`Rapor tanımı silindi ancak liste yenilenemedi: ${error.message}`); }
+      refreshChoices(fresh.reports);
+      clearResult();
+      toast("Rapor tanımı silindi.");
+    });
+  };
   showExtras(dialog);
 }
 
 if (typeof EXTRAS_MENU !== "undefined" && !EXTRAS_MENU.some((item) => item[0] === "Görev panosu ve devir notları")) {
   EXTRAS_MENU.push(
     ["Görev panosu ve devir notları", () => openDutyBoard().catch((error) => toast(error.message, true))],
+    ["Özel raporlar", () => openCustomReports().catch((error) => toast(error.message, true))],
     ["Grafikler (ay özeti)", () => openMonthCharts().catch((error) => toast(error.message, true))],
     ["Kişisel vardiya kartı (PNG)", () => openPersonalCard().catch((error) => toast(error.message, true))],
   );

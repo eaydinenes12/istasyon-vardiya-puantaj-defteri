@@ -278,7 +278,17 @@ def normalize(payload: Any) -> dict[str, Any]:
             if len(json.dumps(filters, ensure_ascii=False)) > 2000:
                 raise ValueError("Liste filtreleri çok uzun.")
             columns = _string_list(view.get("columns", []), 30, 40, "Sütun")
-            clean_views.append({"name": name, "filters": filters, "columns": columns})
+            widths = view.get("widths", {})
+            valid_columns = {"title", "home_section", "staff_type", "payroll_code", "phone", "hire_date", "exit_date", "color_tag"}
+            if not isinstance(widths, dict) or any(
+                key not in valid_columns or type(value) is not int or not 80 <= value <= 600
+                for key, value in widths.items()
+            ):
+                raise ValueError("Sütun genişlikleri 80–600 piksel arasında olmalıdır.")
+            clean = {"name": name, "filters": filters, "columns": columns}
+            if "widths" in view:
+                clean["widths"] = widths
+            clean_views.append(clean)
         result["personnel_views"] = clean_views
     if "export" in payload:
         prefs = payload["export"]
@@ -356,12 +366,26 @@ def load(store) -> dict[str, Any]:
     return merged(store._setting(SETTING_NAME, {}))
 
 
-def save(store, payload: Any) -> dict[str, Any]:
-    current = load(store)
-    current.update({key: value for key, value in (payload or {}).items()} if isinstance(payload, dict) else {})
-    normalized = normalize(current)
+def save(store, payload: Any, authorize=None) -> dict[str, Any]:
+    if authorize:
+        authorize()
     with store.connection:
+        if not store.connection.in_transaction:
+            store.connection.execute("BEGIN IMMEDIATE")
+        if authorize:
+            authorize()
+        current = load(store)
+        updated = dict(current)
+        updated.update({key: value for key, value in (payload or {}).items()} if isinstance(payload, dict) else {})
+        normalized = normalize(updated)
         store._write_setting(SETTING_NAME, normalized)
+        changed = {
+            key: {"before": current[key], "after": normalized[key]}
+            for key in ("half_day_max_hours", "auto_type_color", "density", "hide_empty_rows")
+            if current[key] != normalized[key]
+        }
+        if changed:
+            store.record_change("settings.table_display", "Tablo kullanım ayarları değiştirildi", {"changes": changed})
     return normalized
 
 
@@ -476,8 +500,14 @@ def _ready_library() -> list[dict[str, Any]]:
 READY_LIBRARY = _ready_library()
 
 
-def save_library(store, items: Any) -> list[dict[str, Any]]:
+def save_library(store, items: Any, authorize=None) -> list[dict[str, Any]]:
     clean = normalize_library(items)
+    if authorize:
+        authorize()
     with store.connection:
+        if authorize:
+            if not store.connection.in_transaction:
+                store.connection.execute("BEGIN IMMEDIATE")
+            authorize()
         store._write_setting(LIBRARY_SETTING, clean)
     return clean

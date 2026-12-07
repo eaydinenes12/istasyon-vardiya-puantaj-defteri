@@ -1,24 +1,30 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import shutil
+import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import server as app_server
 
@@ -62,6 +68,1937 @@ class ApplicationTests(unittest.TestCase):
         self.thread.join(timeout=3)
         self.temp.cleanup()
 
+    def test_period_lock_history_records_actual_transition_atomically(self):
+        with Store(self.server.data_path) as store:
+            store.set_period_locked("2026-10", True, "Sentetik")
+            store.set_period_locked("2026-10", True)
+            store.set_period_locked("2026-10", False)
+            history = store.change_history(action="archive.period_lock")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(
+                [(entry["details"]["previous_locked"], entry["details"]["locked"]) for entry in history],
+                [(True, False), (False, True)],
+            )
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaises(RuntimeError):
+                    store.set_period_locked("2026-10", True)
+            self.assertNotIn("2026-10", store.locked_periods())
+            self.assertEqual(len(store.change_history(action="archive.period_lock")), 2)
+
+    def test_pdks_trend_http_reads_consistent_snapshot_during_schedule_change(self):
+        person = self.add_person("Sentetik PDKS")
+        month, day = "2026-10", "2026-10-01"
+        status, result = self.json_request("/api/schedule", "PUT", {"month": month, "revision": "", "entries": [{
+            "row_id": "trend-person", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+            "days": {day: {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]})
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            store.connection.execute("PRAGMA journal_mode=WAL")
+            with store.connection:
+                store._write_setting("pdks_records", {month: {"file": "synthetic.csv", "records": [
+                    {"name": person["name"], "date": day, "in": "08:30", "out": "16:00"},
+                ]}})
+        original = Store._setting
+        changed = []
+        def mutate_after_pdks_read(store, name, default):
+            value = original(store, name, default)
+            if name == "pdks_records" and store.connection.in_transaction and not changed:
+                with closing(sqlite3.connect(self.server.data_path)) as other, other:
+                    row = other.execute("SELECT payload FROM schedule_months WHERE period=?", (month,)).fetchone()
+                    entries = json.loads(row[0])
+                    entries[0]["days"][day]["start"] = "10:00"
+                    other.execute("UPDATE schedule_months SET payload=?, revision=? WHERE period=?",
+                                  (json.dumps(entries), "concurrent-revision", month))
+                changed.append(True)
+            return value
+        with patch.object(Store, "_setting", mutate_after_pdks_read):
+            status, report = self.json_request(f"/api/operations/trends?month={month}&months=1")
+        self.assertEqual(status, 200, report)
+        self.assertEqual(changed, [True])
+        comparison = report["pdks_comparisons"][0]
+        self.assertEqual((comparison["planned_hours"], comparison["observed_hours"]), (8, 7.5))
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month(month)["entries"][0]["days"][day]["start"], "10:00")
+
+    def test_pdks_trend_http_reports_unreadable_source_without_hiding_other_metrics(self):
+        for raw in ('{', '[]', '{"2026-10":"broken"}'):
+            with self.subTest(raw=raw):
+                with Store(self.server.data_path) as store, store.connection:
+                    store.connection.execute(
+                        "INSERT INTO app_settings(name,payload) VALUES('pdks_records',?) "
+                        "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", (raw,))
+                status, result = self.json_request("/api/operations/trends?month=2026-10&months=1")
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result["pdks_comparisons"][0]["status"], "error")
+                self.assertIn("PDKS kaynak bilgisi okunamıyor", result["report_meta"]["missing_sources"])
+                self.assertEqual(len(result["months"]), 1)
+
+    def test_staffing_rule_conflicts_http_requires_admin(self):
+        import operations
+        self.add_person("Sentetik kontrol")
+        with Store(self.server.data_path) as store:
+            base = {"type": "staffing", "start_date": "2026-10-01", "end_date": "2026-10-01", "minimum": 1}
+            operations.save_rules(store.connection, [
+                {**base, "id": "market", "section": "MARKET", "skill": "Kasa"},
+                {**base, "id": "clean", "section": "TEMİZLİK", "skill": "Kasa"},
+            ])
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        path = "/api/operations/rule-conflicts?month=2026-10"
+        status, result, _ = self.cookie_request(path, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["active_people"], result["total"]), (1, 1))
+        self.assertEqual((result["skill_total"], result["skill_conflicts"][0]["available"]), (1, 0))
+        with Store(self.server.data_path) as store:
+            store.add_people(["Sentetik ikinci"])
+            operations.save_rules(store.connection, [
+                {**base, "id": "market", "section": "MARKET"},
+                {**base, "id": "clean", "section": "TEMİZLİK"},
+                {**base, "id": "osse", "section": "ÖSSE"},
+            ])
+        status, result, _ = self.cookie_request(path, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["active_people"], result["total"], result["group_total"]), (2, 0, 1))
+        self.assertEqual(result["group_conflicts"][0]["required"], 3)
+        with Store(self.server.data_path) as store:
+            store.save_employee_profile(store.people()[0]["id"], {"skills": ["Kasa", "Teknik"]})
+            operations.save_rules(store.connection, [
+                {**base, "id": "market", "section": "MARKET", "skill": "Kasa"},
+                {**base, "id": "clean", "section": "TEMİZLİK", "skill": "Teknik"},
+            ])
+        status, result, _ = self.cookie_request(path, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["total"], result["skill_total"], result["shared_skill_total"]), (0, 0, 1))
+        self.assertEqual((result["shared_skill_conflicts"][0]["required"],
+                          result["shared_skill_conflicts"][0]["available"]), (2, 1))
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.cookie_request("/api/users", "PUT",
+                {"username": role, "password": "parola1", "role": role}, cookie=admin)[0], 200)
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST",
+                {"username": role, "password": "parola1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.cookie_request(path, cookie=cookie)[0], 403)
+        with Store(self.server.data_path) as store:
+            operations.save_rules(store.connection, [{**base, "id": "market", "section": "MARKET", "skill": "Kasa"}])
+            with store.connection:
+                store._write_setting("employee_profiles", {"1": {"skills": "bozuk"}})
+        status, result, _ = self.cookie_request(path, cookie=admin)
+        self.assertEqual(status, 400, result)
+
+    def test_disconnect_during_response_does_not_send_a_second_response(self):
+        ready, release, logged = threading.Event(), threading.Event(), threading.Event()
+        messages = []
+        original_handler = self.server.RequestHandlerClass
+
+        class InterruptHandler(original_handler):
+            def _send(self, body, content_type, status=200, filename=""):
+                ready.set()
+                if not release.wait(10):
+                    raise TimeoutError("Test client did not disconnect")
+                return super()._send(body, content_type, status, filename)
+
+            def log_error(self, format_string, *args):
+                messages.append(format_string % args)
+                logged.set()
+
+        self.server.RequestHandlerClass = InterruptHandler
+        try:
+            for method, path, body in (
+                ("GET", "/api/archive", b""),
+                ("POST", "/api/people", b'{"name":"Synthetic"}'),
+            ):
+                with self.subTest(method=method):
+                    ready.clear()
+                    release.clear()
+                    logged.clear()
+                    messages.clear()
+                    client = socket.create_connection(self.server.server_address, timeout=10)
+                    try:
+                        client.sendall(
+                            f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+                            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+                            + body
+                        )
+                        self.assertTrue(ready.wait(10), "Response was not reached")
+                        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        client.close()
+                        release.set()
+                        self.assertTrue(logged.wait(10), "Disconnected response was not logged")
+                        self.assertEqual(len(messages), 1)
+                        self.assertIn("response delivery failed", messages[0])
+                        self.assertIn("outcome must be checked before retrying", messages[0])
+                    finally:
+                        release.set()
+                        client.close()
+                    with Store(self.server.data_path) as store:
+                        self.assertEqual(store.technical_error_history(), [])
+                        self.assertEqual([person["name"] for person in store.people()],
+                                         [] if method == "GET" else ["Synthetic"])
+        finally:
+            self.server.RequestHandlerClass = original_handler
+
+    def test_internal_connection_error_remains_a_reported_server_error(self):
+        with patch.object(app_server.ScheduleRequestHandler, "_dashboard",
+                          side_effect=ConnectionError("Synthetic upstream failure")):
+            status, failed = self.json_request("/api/dashboard?date=2026-10-01")
+        self.assertEqual(status, 500)
+        with Store(self.server.data_path) as store:
+            event = store.technical_error_history()[0]
+        self.assertEqual(event["error_type"], "ConnectionError")
+        self.assertEqual(event["operation_id"], failed["operation_id"])
+
+    def test_editing_presence_scopes_access_and_tracks_live_permissions(self):
+        route = "/api/schedule/presence"
+        notice = {"client": "a" * 32, "month": "2026-10", "editing": True}
+        self.assertFalse(self.cookie_request(route, "POST", notice)[1]["available"])
+        status, _, first = self.cookie_request("/api/users", "PUT",
+            {"username": "Admin1", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        for username, role in (("Admin2", "admin"), ("Viewer", "viewer")):
+            status, result, _ = self.cookie_request("/api/users", "PUT",
+                {"username": username, "password": "abcdef", "role": role, "confirm_admin": True}, cookie=first)
+            self.assertEqual(status, 200, result)
+        _, _, second = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Admin2", "password": "abcdef"})
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Viewer", "password": "abcdef"})
+        self.assertEqual(self.cookie_request(route, "POST", notice, cookie=second)[0], 200)
+        read = {**notice, "client": "b" * 32, "editing": False}
+        self.assertEqual(self.cookie_request(route, "POST", read, cookie=first)[1]["names"], ["Admin2"])
+        result = self.cookie_request(route, "POST", read, cookie=viewer)[1]
+        self.assertEqual((result["count"], result["names"]), (1, []))
+        self.assertEqual(self.cookie_request(route, "POST", {**read, "editing": True}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(route, "POST", {**read, "month": "2026-11"}, cookie=first)[1]["count"], 0)
+        self.assertEqual(self.cookie_request("/api/attendance/presence", "POST", read, cookie=first)[1]["count"], 0)
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+            {"username": "Admin2", "password": "", "role": "viewer"}, cookie=first)[0], 200)
+        self.assertEqual(self.cookie_request(route, "POST", read, cookie=first)[1]["count"], 0)
+        self.assertEqual(self.cookie_request(route, "POST", notice, cookie=second)[0], 403)
+        self.assertEqual(self.cookie_request("/api/auth/logout", "POST", {}, cookie=second)[0], 200)
+        self.assertEqual(self.cookie_request(route, "POST", read, cookie=second)[0], 401)
+
+    def test_personnel_view_column_widths_are_validated_without_losing_settings(self):
+        view = {"name": "Liste", "filters": {"status": "active"},
+                "columns": ["phone", "title"], "widths": {"phone": 240, "title": 80}}
+        status, result = self.json_request("/api/ui-settings", "PUT", {"personnel_views": [view]})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["settings"]["personnel_views"], [view])
+        for widths in ({"phone": 79}, {"title": 601}, {"phone": True}, {"phone": "240"}, {"unknown": 100}, []):
+            with self.subTest(widths=widths):
+                status, _ = self.json_request("/api/ui-settings", "PUT", {"personnel_views": [{**view, "widths": widths}]})
+                self.assertEqual(status, 400)
+                self.assertEqual(self.json_request("/api/ui-settings")[1]["settings"]["personnel_views"], [view])
+        legacy = {key: value for key, value in view.items() if key != "widths"}
+        self.assertEqual(self.json_request("/api/ui-settings", "PUT", {"personnel_views": [legacy]})[1]
+                         ["settings"]["personnel_views"], [legacy])
+
+    def test_personnel_views_are_scoped_and_reject_stale_writes(self):
+        legacy = {"name": "Ortak eski", "filters": {}, "columns": ["title"]}
+        self.assertEqual(self.json_request("/api/ui-settings", "PUT", {"personnel_views": [legacy]})[0], 200)
+        route = "/api/personnel-views"
+        local = self.json_request(route)[1]
+        self.assertEqual(local["views"], [legacy])
+        self.assertEqual(self.json_request(route, "PUT", {"views": [], "revision": local["revision"]})[0], 200)
+        self.assertEqual(self.json_request(route, "PUT", {"views": [legacy], "revision": local["revision"]})[0], 400)
+        revision = self.json_request(route)[1]["revision"]
+        barrier = threading.Barrier(2)
+        outcomes = []
+        def write_view(name):
+            barrier.wait(timeout=5)
+            outcomes.append(self.json_request(route, "PUT", {
+                "views": [{**legacy, "name": name}], "revision": revision})[0])
+        threads = [threading.Thread(target=write_view, args=(name,)) for name in ("A", "B")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(sorted(outcomes), [200, 400])
+        status, _, first = self.cookie_request("/api/users", "PUT",
+            {"username": "Admin1", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, created, _ = self.cookie_request("/api/users", "PUT",
+            {"username": "Admin2", "password": "abcdef", "role": "admin", "confirm_admin": True}, cookie=first)
+        self.assertEqual(status, 200, created)
+        status, _, second = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Admin2", "password": "abcdef"})
+        self.assertEqual(status, 200)
+        _, before_first, _ = self.cookie_request(route, cookie=first)
+        _, before_second, _ = self.cookie_request(route, cookie=second)
+        self.assertEqual(before_first["views"], [legacy])
+        own = {**legacy, "name": "Birinci"}
+        status, saved, _ = self.cookie_request(route, "PUT",
+            {"views": [own], "revision": before_first["revision"]}, cookie=first)
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(self.cookie_request(route, cookie=second)[1]["views"], [legacy])
+        self.assertEqual(self.cookie_request(route, "PUT",
+            {"views": [], "revision": before_first["revision"]}, cookie=first)[0], 400)
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+            {"username": "Admin1", "password": "newpass", "role": "admin"}, cookie=first)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request(route, cookie=first)[1]["views"], [own])
+        second_own = {**legacy, "name": "İkinci"}
+        self.assertEqual(self.cookie_request(route, "PUT",
+            {"views": [second_own], "revision": before_second["revision"]}, cookie=second)[0], 200)
+        old_token = second.split("=", 1)[1]
+        stale_session = dict(self.server.sessions[old_token])
+        self.assertEqual(self.cookie_request("/api/users/delete", "POST", {"username": "Admin2"}, cookie=first)[0], 200)
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+            {"username": "Admin2", "password": "abcdef", "role": "admin", "confirm_admin": True}, cookie=first)[0], 200)
+        self.server.sessions[old_token] = stale_session
+        self.assertIsNone(self.cookie_request("/api/auth/status", cookie=second)[1]["user"])
+        self.server.sessions[old_token] = stale_session
+        self.assertEqual(self.cookie_request("/api/people", cookie=second)[0], 401)
+        self.server.sessions[old_token] = stale_session
+        self.assertEqual(self.cookie_request(route, cookie=second)[0], 401)
+        _, _, replacement = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Admin2", "password": "abcdef"})
+        self.assertEqual(self.cookie_request(route, cookie=replacement)[1]["views"], [legacy])
+        self.assertEqual(self.cookie_request(route, cookie=first)[1]["views"], [own])
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+            {"username": "Operator", "password": "abcdef", "role": "operator"}, cookie=first)[0], 200)
+        _, _, operator = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Operator", "password": "abcdef"})
+        self.assertEqual(self.cookie_request(route, cookie=operator)[0], 403)
+        self.assertEqual(self.cookie_request("/api/access/permissions", "PUT",
+            {"username": "Operator", "permissions": ["documents"], "confirm_sensitive": True}, cookie=first)[0], 200)
+        operator_views = self.cookie_request(route, cookie=operator)[1]
+        self.assertEqual(self.cookie_request(route, "PUT",
+            {"views": [second_own], "revision": operator_views["revision"]}, cookie=operator)[0], 200)
+        import personnel_views
+        stale_operator = Store(self.server.data_path)
+        stale_operator.actor = "Operator"
+        operator_record = next(item for item in stale_operator._user_records() if item["username"] == "Operator")
+        stale_operator.personnel_view_guard = personnel_views.account_guard(operator_record)
+        self.assertEqual(self.cookie_request("/api/access/permissions", "PUT",
+            {"username": "Operator", "permissions": [], "confirm_sensitive": False}, cookie=first)[0], 200)
+        self.assertEqual(self.cookie_request(route, cookie=operator)[0], 403)
+        with stale_operator:
+            with self.assertRaisesRegex(ValueError, "yetkisi"):
+                personnel_views.save(stale_operator, {"views": [], "revision": operator_views["revision"]})
+        self.assertNotEqual(self.cookie_request(route, "PUT",
+            {"views": [], "revision": saved["revision"]}, cookie=first,
+            headers={"Origin": "https://invalid.example"})[0], 200)
+        import data_continuity
+        self.assertTrue(data_continuity._safe_setting(personnel_views.PREFIX + "local"))
+        self.assertFalse(data_continuity._safe_setting(personnel_views.PREFIX + "a" * 32))
+        with Store(self.server.data_path) as stale:
+            stale.actor = "Admin1"
+            record = next(item for item in stale._user_records() if item["username"] == "Admin1")
+            stale.personnel_view_guard = personnel_views.account_guard(record)
+            with Store(self.server.data_path) as concurrent:
+                concurrent.save_user("Admin1", "anotherpass", "admin")
+            with self.assertRaisesRegex(ValueError, "hesabı değişti"):
+                personnel_views.save(stale, {"views": [], "revision": saved["revision"]})
+        self.assertEqual(self.cookie_request(route, cookie=first)[0], 401)
+        _, _, first = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Admin1", "password": "anotherpass"})
+        self.assertEqual(self.cookie_request(route, cookie=first)[1]["views"], [own])
+        with Store(self.server.data_path) as corrupt, corrupt.connection:
+            account = next(item for item in corrupt._user_records() if item["username"] == "Admin1")
+            corrupt.connection.execute("DELETE FROM app_settings WHERE name=?",
+                (personnel_views.PREFIX + account["personnel_view_scope"],))
+        status, failure, _ = self.cookie_request(route, cookie=first)
+        self.assertEqual(status, 400)
+        self.assertIn("bulunamadı", failure["error"])
+
+    def test_history_action_filter_treats_wildcards_as_literals(self):
+        with Store(self.server.data_path) as store:
+            store.record_change("linked_leave.create", "İzin")
+            store.record_change("linkedXleave.create", "Başka")
+            store.record_change("literal%.create", "Yüzde")
+            store.record_change(r"literal\path.create", "Ters eğik çizgi")
+            self.assertEqual([row["action"] for row in store.change_history(action="linked_leave.")],
+                             ["linked_leave.create"])
+            self.assertEqual([row["action"] for row in store.change_history(action="literal%")],
+                             ["literal%.create"])
+            self.assertEqual([row["action"] for row in store.change_history(action="literal\\")],
+                             [r"literal\path.create"])
+
+    def test_user_role_history_records_changes_without_passwords(self):
+        labels = self.json_request("/api/history?limit=1")[1]["permission_labels"]
+        self.assertEqual(labels["attendance.write"], "Puantaj düzenleme")
+        with Store(self.server.data_path) as store:
+            store.save_user("Admin", "abcdef", "admin")
+            store.save_user("Other", "abcdef", "viewer")
+            store.save_user("Other", "", "operator")
+            store.save_user("Other", "yeniParola", "operator")
+            self.assertIsNone(store.authenticate("Other", "abcdef"))
+            self.assertIsNotNone(store.authenticate("Other", "yeniParola"))
+            store.delete_user("Other")
+            history = store.change_history(action="settings.users")
+            self.assertEqual([item["details"] for item in reversed(history)], [
+                {"previous_role": None, "role": "admin"},
+                {"previous_role": None, "role": "viewer"},
+                {"previous_role": "viewer", "role": "operator"},
+                {"previous_role": "operator", "role": "operator", "password_updated": True},
+                {"previous_role": "operator", "role": None},
+            ])
+            self.assertNotIn("abcdef", str(history))
+            self.assertNotIn("yeniParola", str(history))
+            self.assertNotIn("salt", str(history))
+            self.assertNotIn("hash", str(history))
+            from unittest.mock import patch
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaises(RuntimeError):
+                    store.save_user("Other", "abcdef", "viewer")
+            self.assertEqual([user["username"] for user in store.users()], ["Admin"])
+
+    def test_invalid_user_changes_do_not_rollback_pending_data(self):
+        with Store(self.server.data_path) as store:
+            store.connection.execute("INSERT INTO app_settings(name, payload) VALUES ('pending_test', '123')")
+            with self.assertRaises(ValueError):
+                store.save_user("first", "abcdef", "viewer")
+            with self.assertRaises(ValueError):
+                store.delete_user("missing")
+            self.assertTrue(store.connection.in_transaction)
+            self.assertEqual(store._setting("pending_test", None), 123)
+            store.connection.rollback()
+
+    def test_custom_reports_use_saved_data_and_keep_missing_rows_distinct(self):
+        person = self.add_person("Rapor kişisi")
+        missing = self.add_person("Planı olmayan kişi")
+        route = "/api/custom-reports"
+        invalid = {"name": "Rapor", "fields": ["name", "unknown"], "active_only": True}
+        self.assertEqual(self.json_request(route, "POST", invalid)[0], 400)
+        payload = {"name": "Dönem raporu", "fields": ["name", "planned_hours", "annual_leave_codes",
+                   "overtime_hours", "open_tasks"], "active_only": True}
+        status, response = self.json_request(route, "POST", payload)
+        self.assertEqual(status, 200, response)
+        report_id = response["report"]["id"]
+        self.assertEqual(self.json_request(route, "POST", payload)[0], 400)
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "report", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                "days": {"2026-10-10": {"kind": "work", "start": "08:00", "end": "16:00"},
+                         "2026-10-11": {"kind": "annual_leave"}}}]})
+        self.assertEqual(status, 200, saved)
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Devir"}
+        self.assertEqual(self.json_request("/api/handover", "POST", task)[0], 200)
+        status, result = self.json_request(f"{route}/run?id={report_id}&month=2026-10")
+        self.assertEqual(status, 200, result)
+        rows = {row[0]: row[1:] for row in result["rows"]}
+        self.assertEqual(rows[person["name"]], [8, 1, 0, 1])
+        self.assertEqual(rows[missing["name"]], [None, None, None, 0])
+        export = f"{route}/xlsx?id={report_id}&month=2026-10&fingerprint={result['fingerprint']}"
+        status, headers, content = self.request(export)
+        self.assertEqual(status, 200)
+        self.assertIn("spreadsheetml", headers["Content-Type"])
+        book = load_workbook(BytesIO(content), data_only=False)
+        self.assertEqual(list(book["Rapor"].values), [
+            tuple(result["columns"]),
+            *[tuple("Puantaj kaydı yok" if value is None else value for value in row)
+              for row in result["rows"]]])
+        self.assertIn("gerçek giriş-çıkış", book["Açıklama"]["A4"].value)
+        book.close()
+        filters = f"&person_id={person['id']}&min_overtime=0&open_tasks=1"
+        status, filtered = self.json_request(f"{route}/run?id={report_id}&month=2026-10{filters}")
+        self.assertEqual(status, 200, filtered)
+        self.assertEqual(filtered["rows"], [[person["name"], 8, 1, 0, 1]])
+        filtered_export = f"{route}/xlsx?id={report_id}&month=2026-10&fingerprint={filtered['fingerprint']}{filters}"
+        status, _, content = self.request(filtered_export)
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(content), data_only=False)
+        self.assertEqual(len(list(book["Rapor"].values)), 2)
+        explanation = [row[0].value for row in book["Açıklama"]]
+        self.assertTrue(any("Filtreler:" in text and "mesai" in text for text in explanation))
+        book.close()
+        self.assertEqual(self.request(filtered_export.replace("&open_tasks=1", ""))[0], 400)
+        status, overtime_only = self.json_request(f"{route}/run?id={report_id}&month=2026-10&min_overtime=0")
+        self.assertEqual(status, 200)
+        self.assertNotIn(missing["name"], [row[0] for row in overtime_only["rows"]])
+        for invalid in ("min_overtime=-1", "min_overtime=nan", "min_overtime=inf", "min_overtime=",
+                        "min_overtime=&min_overtime=0", "person_id=", "person_id=0",
+                        "person_id=1&person_id=2", "open_tasks=0"):
+            self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=2026-10&{invalid}")[0], 400)
+        self.add_person("Sonradan eklenen")
+        self.assertEqual(self.request(export)[0], 400)
+        self.assertEqual(self.request(f"{route}/xlsx?id={report_id}&month=2026-10")[0], 400)
+        self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=invalid")[0], 400)
+        self.assertEqual(self.json_request(route, "POST", {"delete": report_id})[0], 200)
+        self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=2026-10")[0], 400)
+        self.assertEqual(len(self.json_request("/api/duty-board?date=2026-10-10")[1]["notes"]), 1)
+
+    def test_custom_report_desktop_export_validates_and_saves(self):
+        self.add_person("Rapor kişisi")
+        status, created = self.json_request("/api/custom-reports", "POST", {
+            "name": "Rapor", "fields": ["name"], "active_only": True,
+        })
+        self.assertEqual(status, 200, created)
+        route = f"/api/custom-reports/xlsx?id={created['report']['id']}&month=2026-10"
+        status, report = self.json_request(route.replace("/xlsx?", "/run?"))
+        self.assertEqual(status, 200, report)
+        export = f"{route}&fingerprint={report['fingerprint']}&save=1"
+        save = Mock(return_value={"cancelled": False, "path": "rapor.xlsx"})
+        self.server.save_form = save
+        status, result = self.json_request(export, "POST", {})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["path"], "rapor.xlsx")
+        kind, content, filename = save.call_args.args
+        self.assertEqual((kind, filename), ("xlsx", "OZEL_RAPOR_2026-10.xlsx"))
+        book = load_workbook(BytesIO(content))
+        self.assertEqual(book["Rapor"]["A2"].value, "Rapor kişisi")
+        book.close()
+        save.reset_mock()
+        self.assertEqual(self.json_request(export.replace("&save=1", ""), "POST", {})[0], 400)
+        self.assertEqual(self.json_request(export + "&save=1", "POST", {})[0], 400)
+        self.assertEqual(self.json_request(export, "POST", {"extra": 1})[0], 400)
+        self.add_person("Değişen veri")
+        self.assertEqual(self.json_request(export, "POST", {})[0], 400)
+        save.assert_not_called()
+        status, report = self.json_request(route.replace("/xlsx?", "/run?"))
+        fresh = f"{route}&fingerprint={report['fingerprint']}&save=1"
+        save.return_value = {"cancelled": True}
+        self.assertEqual(self.json_request(fresh, "POST", {})[1], {"cancelled": True})
+        self.server.save_form = None
+        self.assertEqual(self.json_request(fresh, "POST", {})[0], 400)
+
+    def test_custom_report_comparison_uses_both_periods_and_invalidates_export(self):
+        person = self.add_person("Karşılaştırma kişisi")
+        missing = self.add_person("Önceki dönemi olmayan")
+        previous_only = self.add_person("Yalnız önceki dönem")
+        route = "/api/custom-reports"
+        status, response = self.json_request(route, "POST", {
+            "name": "Karşılaştırma", "fields": ["name", "planned_hours", "annual_leave_codes", "overtime_hours"],
+            "active_only": True,
+        })
+        self.assertEqual(status, 200, response)
+        report_id = response["report"]["id"]
+        for month, hours, leave, people in (
+            ("2026-09", "14:00", False, [person, previous_only]),
+            ("2026-10", "16:00", True, [person, missing]),
+        ):
+            entries = [{
+                "row_id": f"report-{item['id']}", "employee_id": item["id"], "section": "MARKET", "slot": index + 1,
+                "days": {f"{month}-10": {"kind": "work", "start": "08:00", "end": hours},
+                         **({f"{month}-11": {"kind": "annual_leave"}} if leave else {})},
+            } for index, item in enumerate(people)]
+            status, saved = self.json_request("/api/schedule", "PUT",
+                                              {"month": month, "revision": "", "entries": entries})
+            self.assertEqual(status, 200, saved)
+        _, previous = self.json_request("/api/schedule?month=2026-09")
+        query = f"id={report_id}&month=2026-10&compare_month=2026-09"
+        status, result = self.json_request(f"{route}/run?{query}")
+        self.assertEqual(status, 200, result)
+        rows = {row[0]: row[1:] for row in result["rows"]}
+        self.assertEqual(rows[person["name"]], [8, 6, 2, 1, 0, 1, 0, 0, 0])
+        self.assertEqual(rows[missing["name"]], [8, None, None, 1, None, None, 0, None, None])
+        self.assertEqual(rows[previous_only["name"]], [None, 6, None, None, 0, None, None, 0, None])
+        self.assertIn("2026-09", result["columns"][2])
+        status, reverse = self.json_request(f"{route}/run?id={report_id}&month=2026-09&compare_month=2026-10")
+        self.assertEqual(status, 200)
+        self.assertEqual(next(row for row in reverse["rows"] if row[0] == person["name"])[1:4], [6, 8, -2])
+        status, filtered = self.json_request(f"{route}/run?{query}&person_id={person['id']}&min_overtime=0")
+        self.assertEqual(status, 200)
+        self.assertEqual(filtered["rows"], [next(row for row in result["rows"] if row[0] == person["name"])])
+        export = f"{route}/xlsx?{query}&fingerprint={result['fingerprint']}"
+        status, _, content = self.request(export)
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(content), data_only=False)
+        self.assertEqual(list(book["Rapor"].values)[1:],
+                         [tuple("Puantaj kaydı yok" if value is None else value for value in row)
+                          for row in result["rows"]])
+        self.assertTrue(any("rapor dönemi eksi karşılaştırma" in row[0].value
+                            for row in book["Açıklama"] if row[0].value))
+        book.close()
+        for invalid in ("compare_month=", "compare_month=invalid", "compare_month=2026-10",
+                        "compare_month=2026-09&compare_month=2026-08"):
+            self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=2026-10&{invalid}")[0], 400)
+        status, text_only = self.json_request(route, "POST",
+                                              {"name": "Metin", "fields": ["name"], "active_only": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.json_request(
+            f"{route}/run?id={text_only['report']['id']}&month=2026-10&compare_month=2026-09")[0], 400)
+        previous["entries"][0]["days"]["2026-09-10"]["end"] = "15:00"
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-09", "revision": previous["revision"], "entries": previous["entries"],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request(export)[0], 400)
+
+    def test_custom_report_compares_night_and_ubgt_hours(self):
+        import custom_reports
+        from storage import Store
+
+        person = self.add_person("Gece ve UBGT raporu")
+        status, created = self.json_request("/api/custom-reports", "POST", {
+            "name": "Gece-UBGT kıyas", "fields": ["name", "night_hours", "ubgt_hours"],
+            "active_only": True,
+        })
+        self.assertEqual(status, 200, created)
+        definitions = self.json_request("/api/custom-reports")[1]
+        self.assertIn({"id": "night_hours", "label": "Puantaj gece saati"}, definitions["fields"])
+        self.assertIn({"id": "ubgt_hours", "label": "Puantaj UBGT saati"}, definitions["fields"])
+        current = {"rows": [{
+            "employee_id": person["id"], "name": person["name"], "codes": {"2026-10-10": "X"},
+            "worked_hours": 8, "overtime_hours": 2, "night_hours": 5, "ubgt_hours": 1,
+        }]}
+        previous = {"rows": [{
+            "employee_id": person["id"], "name": person["name"], "codes": {"2026-09-10": "X"},
+            "worked_hours": 8, "overtime_hours": 1, "night_hours": 3, "ubgt_hours": 0,
+        }]}
+        with Store(self.server.data_path) as store:
+            result = custom_reports.run(store, created["report"]["id"], "2026-10", current,
+                                        {"compare_month": "2026-09"}, previous)
+        self.assertEqual(result["rows"], [[person["name"], 5, 3, 2, 1, 0, 1]])
+        self.assertIn("Puantaj gece saati · fark", result["columns"])
+        self.assertIn("Puantaj UBGT saati · fark", result["columns"])
+        book = load_workbook(BytesIO(custom_reports.workbook(result)), data_only=True)
+        sheet = book["Rapor"]
+        self.assertEqual(list(next(sheet.iter_rows(values_only=True))), result["columns"])
+        self.assertEqual(list(next(sheet.iter_rows(min_row=2, values_only=True))), result["rows"][0])
+        notes = " ".join(row[0] for row in book["Açıklama"].iter_rows(values_only=True))
+        self.assertIn("gece ve UBGT", notes)
+        book.close()
+
+    def test_custom_report_optional_code_counts_and_comparison(self):
+        person = self.add_person("Kod kişisi")
+        missing = self.add_person("Puantajı olmayan")
+        route = "/api/custom-reports"
+        status, response = self.json_request(route, "POST", {
+            "name": "Kod sayısı", "fields": ["name"], "active_only": True,
+        })
+        self.assertEqual(status, 200, response)
+        report_id = response["report"]["id"]
+        for month, kinds in (("2026-09", ["sick_leave"]), ("2026-10", ["sick_leave", "sick_leave", "unpaid_leave"])):
+            status, response = self.json_request("/api/schedule", "PUT", {
+                "month": month, "revision": "", "entries": [{
+                    "row_id": "code-test", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                    "days": {f"{month}-{index + 10:02d}": {"kind": kind} for index, kind in enumerate(kinds)},
+                }],
+            })
+            self.assertEqual(status, 200, response)
+        query = urlencode({"id": report_id, "month": "2026-10", "compare_month": "2026-09", "count_code": "R"})
+        status, result = self.json_request(f"{route}/run?{query}")
+        self.assertEqual(status, 200, result)
+        rows = {row[0]: row[1:] for row in result["rows"]}
+        self.assertEqual(rows[person["name"]], [2, 1, 1])
+        self.assertEqual(rows[missing["name"]], [None, None, None])
+        self.assertIn("R kodu", result["columns"][1])
+        export = f"{route}/xlsx?{query}&fingerprint={result['fingerprint']}"
+        status, _, content = self.request(export)
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(content), data_only=True)
+        self.assertIn((person["name"], 2, 1, 1), list(book["Rapor"].values))
+        self.assertTrue(any("kod sayısı izin hakkı" in str(row[0].value) for row in book["Açıklama"]))
+        book.close()
+        other_query = urlencode({"id": report_id, "month": "2026-10", "compare_month": "2026-09", "count_code": "Ü"})
+        status, other = self.json_request(f"{route}/run?{other_query}")
+        self.assertEqual(status, 200, other)
+        self.assertEqual(next(row for row in other["rows"] if row[0] == person["name"])[1:], [1, 0, 1])
+        self.assertEqual(self.request(f"{route}/xlsx?{other_query}&fingerprint={result['fingerprint']}")[0], 400)
+        single_query = urlencode({"id": report_id, "month": "2026-10", "count_code": "R"})
+        status, single = self.json_request(f"{route}/run?{single_query}")
+        self.assertEqual(status, 200, single)
+        self.assertEqual(next(row for row in single["rows"] if row[0] == person["name"])[1:], [2])
+        multi_query = urlencode({"id": report_id, "month": "2026-10", "compare_month": "2026-09",
+                                 "count_codes": ["R", "Ü"]}, doseq=True)
+        status, multiple = self.json_request(f"{route}/run?{multi_query}")
+        self.assertEqual(status, 200, multiple)
+        multiple_rows = {row[0]: row[1:] for row in multiple["rows"]}
+        self.assertEqual(multiple_rows[person["name"]], [2, 1, 1, 1, 0, 1])
+        self.assertEqual(multiple_rows[missing["name"]], [None] * 6)
+        status, _, content = self.request(f"{route}/xlsx?{multi_query}&fingerprint={multiple['fingerprint']}")
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(content), data_only=True)
+        self.assertIn((person["name"], 2, 1, 1, 1, 0, 1), list(book["Rapor"].values))
+        self.assertTrue(any("R, Ü" in str(row[0].value) for row in book["Açıklama"]))
+        book.close()
+        self.assertEqual(self.request(f"{route}/xlsx?{other_query}&fingerprint={multiple['fingerprint']}")[0], 400)
+        for value in ("count_codes=", "count_codes=invalid", "count_codes=R&count_codes=R",
+                      "count_code=R&count_codes=%C3%9C"):
+            self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=2026-10&{value}")[0], 400)
+        for value in ("count_code=", "count_code=invalid", "count_code=R&count_code=R"):
+            self.assertEqual(self.json_request(f"{route}/run?id={report_id}&month=2026-10&{value}")[0], 400)
+        listing = self.json_request(route)[1]
+        self.assertEqual(listing["reports"][0]["fields"], ["name"])
+        self.assertIn({"code": "Ü", "label": "Ücretsiz izin · Ü"}, listing["count_codes"])
+
+    def test_custom_report_saved_code_counts_run_and_can_be_updated(self):
+        person = self.add_person("Kayıtlı kod raporu")
+        route = "/api/custom-reports"
+        status, created = self.json_request(route, "POST", {
+            "name": "Kayıtlı kodlar", "fields": ["name"], "active_only": True, "count_codes": ["R", "Ü"],
+        })
+        self.assertEqual(status, 200, created)
+        report = created["report"]
+        self.assertEqual(report["count_codes"], ["R", "Ü"])
+        for month, kinds in (("2026-09", ["sick_leave"]), ("2026-10", ["sick_leave", "unpaid_leave"])):
+            status, result = self.json_request("/api/schedule", "PUT", {
+                "month": month, "revision": "", "entries": [{
+                    "row_id": f"saved-codes-{month}", "employee_id": person["id"],
+                    "section": "MARKET", "slot": 1,
+                    "days": {f"{month}-{index + 10:02d}": {"kind": kind}
+                             for index, kind in enumerate(kinds)},
+                }],
+            })
+            self.assertEqual(status, 200, result)
+        status, result = self.json_request(
+            f"{route}/run?id={report['id']}&month=2026-10",
+        )
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["rows"], [[person["name"], 1, 1]])
+        self.assertEqual(result["filters"]["count_codes"], ["R", "Ü"])
+        comparison = self.json_request(
+            f"{route}/run?id={report['id']}&month=2026-10&compare_month=2026-09",
+        )[1]
+        self.assertEqual(comparison["rows"], [[person["name"], 1, 1, 0, 1, 0, 1]])
+        status, _, content = self.request(
+            f"{route}/xlsx?id={report['id']}&month=2026-10&fingerprint={result['fingerprint']}",
+        )
+        self.assertEqual(status, 200)
+        book = load_workbook(BytesIO(content), data_only=True)
+        self.assertIn((person["name"], 1, 1), list(book["Rapor"].values))
+        book.close()
+        updated_payload = {
+            "name": report["name"], "fields": report["fields"], "active_only": report["active_only"],
+            "count_codes": ["Ü"],
+        }
+        status, updated = self.json_request(route, "POST", {
+            "id": report["id"], "expected": report, "update": updated_payload,
+        })
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["report"]["count_codes"], ["Ü"])
+        status, rerun = self.json_request(f"{route}/run?id={report['id']}&month=2026-10")
+        self.assertEqual(status, 200, rerun)
+        self.assertEqual(rerun["rows"], [[person["name"], 1]])
+        self.assertEqual(self.json_request(route, "POST", {
+            "name": "Yinelenen kod", "fields": ["name"], "active_only": True,
+            "count_codes": ["R", "R"],
+        })[0], 400)
+
+    def test_custom_reports_require_admin_http_session(self):
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        for role in ("viewer", "operator"):
+            status, _, _ = self.cookie_request("/api/users", "PUT",
+                {"username": role, "password": "parola1", "role": role}, cookie=admin)
+            self.assertEqual(status, 200)
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST",
+                {"username": role, "password": "parola1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.cookie_request("/api/custom-reports", cookie=cookie)[0], 403)
+            self.assertEqual(self.cookie_request("/api/custom-reports/run?id=x&month=2026-10", cookie=cookie)[0], 403)
+            self.assertEqual(self.cookie_request("/api/custom-reports/xlsx?id=x&month=2026-10", cookie=cookie)[0], 403)
+            self.assertEqual(self.cookie_request("/api/custom-reports/xlsx?id=x&month=2026-10&save=1",
+                                                 "POST", {}, cookie=cookie)[0], 403)
+            self.assertEqual(self.cookie_request("/api/custom-reports", "POST",
+                {"name": "Rapor", "fields": ["name"], "active_only": False}, cookie=cookie)[0], 403)
+            self.assertEqual(self.cookie_request("/api/custom-reports", "POST",
+                {"id": "x", "expected": {}, "update": {"name": "Rapor", "fields": ["name"], "active_only": False}},
+                cookie=cookie)[0], 403)
+        self.assertEqual(self.cookie_request("/api/custom-reports")[0], 401)
+        self.assertEqual(self.cookie_request("/api/custom-reports", cookie=admin)[0], 200)
+
+    def test_custom_report_export_preserves_formula_like_text_as_text(self):
+        import custom_reports
+        result = {"name": "=1+1", "month": "2026-10", "columns": ["Personel", "Saat"],
+                  "rows": [["=HYPERLINK(\"https://example.invalid\")", 1.5], ["+metin", None]]}
+        book = load_workbook(BytesIO(custom_reports.workbook(result)), data_only=False)
+        self.assertEqual(book["Rapor"]["A2"].value, result["rows"][0][0])
+        self.assertEqual(book["Rapor"]["A2"].data_type, "s")
+        self.assertEqual(book["Rapor"]["A3"].data_type, "s")
+        self.assertEqual(book["Rapor"]["B2"].value, 1.5)
+        self.assertEqual(book["Rapor"]["B3"].value, "Puantaj kaydı yok")
+        self.assertEqual(book["Açıklama"]["A1"].data_type, "s")
+        book.close()
+
+    def test_attendance_period_review_routes_require_admin_and_check_preview(self):
+        person = self.add_person("Teyit kişisi")
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "period-review", "employee_id": person["id"], "section": "MARKET",
+                "days": {"2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"}}}]})
+        self.assertEqual(status, 200, saved)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+            {"username": "viewer", "password": "parola1", "role": "viewer"}, cookie=admin)
+        self.assertEqual(status, 200)
+        status, _, viewer = self.cookie_request("/api/auth/login", "POST",
+            {"username": "viewer", "password": "parola1"})
+        self.assertEqual(status, 200)
+        root = "/api/attendance-period-reviews"
+        self.assertEqual(self.cookie_request(root, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(root + "/preview?month=2026-10", cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(root + "/publish", "POST",
+            {"month": "2026-10", "fingerprint": "bad"}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(root + "/decision", "POST", {}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(root)[0], 401)
+        status, preview, _ = self.cookie_request(root + "/preview?month=2026-10", cookie=admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["people"][0]["id"], person["id"])
+        for route, payload in (
+            ("/publish", {"month": "2026-10", "fingerprint": preview["fingerprint"]}),
+            ("/decision", {"id": "a" * 32, "employee_id": person["id"], "kind": "accepted", "note": "Deneme"}),
+        ):
+            with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                self.assertEqual(self.cookie_request(root + route, "POST", payload, cookie=admin)[0], 500)
+            authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+            with patch("operations._manager_authorizer", return_value=authorization):
+                with patch.object(Store, "_backup_before_change"):
+                    self.assertEqual(self.cookie_request(root + route, "POST", payload, cookie=admin)[0], 400)
+            self.assertEqual(authorization.call_count, 2)
+        self.assertEqual(self.cookie_request(root, cookie=admin)[1]["publications"], [])
+        status, result, _ = self.cookie_request(root + "/publish", "POST",
+            {"month": "2026-10", "fingerprint": preview["fingerprint"]}, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.cookie_request(root, cookie=admin)[1]["publications"][0]["id"], result["id"])
+        for unsafe in (2**53, 2**53 + 1):
+            status, decision, _ = self.cookie_request(root + "/decision", "POST",
+                {"id": result["id"], "employee_id": unsafe, "kind": "accepted", "note": "Kontrol edildi"},
+                cookie=admin)
+            self.assertEqual(status, 400, decision)
+            self.assertIn("güvenle okunamıyor", decision["error"])
+        self.assertIsNone(self.cookie_request(root, cookie=admin)[1]["publications"][0]["people"][0]["decision"])
+        self.assertEqual(self.cookie_request(root + "/publish", "POST",
+            {"month": "2026-10", "fingerprint": preview["fingerprint"]}, cookie=admin)[0], 400)
+
+    def test_custom_report_definitions_roll_back_and_preserve_corrupt_data(self):
+        import custom_reports
+        payload = {"name": "Kayıt", "fields": ["name"], "active_only": False}
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    custom_reports.create(store, payload)
+            self.assertEqual(custom_reports.definitions(store), [])
+            item = custom_reports.create(store, payload)
+            changed = {"name": "Değişen", "fields": ["active", "name"], "active_only": True}
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    custom_reports.update(store, item["id"], item, changed)
+            self.assertEqual(custom_reports.definitions(store), [item])
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    custom_reports.delete(store, item["id"])
+            self.assertEqual(custom_reports.definitions(store), [item])
+            store._write_setting("custom_reports", [{"id": "bozuk"}])
+            store.connection.commit()
+            with self.assertRaisesRegex(ValueError, "okunamıyor"):
+                custom_reports.create(store, payload)
+            self.assertEqual(store._setting("custom_reports", []), [{"id": "bozuk"}])
+
+    def test_custom_report_history_records_safe_definitions(self):
+        import custom_reports
+        with Store(Path(self.temp.name) / "reports.sqlite3") as store:
+            item = custom_reports.create(store, {"name": "Özel bilgi", "fields": ["name"],
+                                                "active_only": False, "count_codes": ["S"]})
+            saved = custom_reports.update(store, item["id"], item,
+                {"name": "Başka özel bilgi", "fields": ["active", "name"],
+                 "active_only": True, "count_codes": ["R"]})
+            with self.assertRaises(ValueError):
+                custom_reports.update(store, item["id"], item,
+                    {"name": "Eski", "fields": ["name"], "active_only": False})
+            custom_reports.delete(store, item["id"])
+            history = store.change_history(action="custom_report.")
+            self.assertEqual(len(history), 3)
+            before = {"fields": ["name"], "active_only": False, "count_codes": ["S"]}
+            after = {"fields": ["active", "name"], "active_only": True, "count_codes": ["R"]}
+            self.assertEqual(history[2]["details"], {"id": item["id"], "before": None, "after": before})
+            self.assertEqual(history[1]["details"],
+                             {"id": item["id"], "before": before, "after": after, "name_changed": True})
+            self.assertEqual(history[0]["details"], {"id": item["id"], "before": after, "after": None})
+            self.assertNotIn(saved["name"], json.dumps(history, ensure_ascii=False))
+
+    def test_custom_report_writes_require_backup_and_live_authorization(self):
+        import custom_reports
+        payload = {"name": "Sentetik", "fields": ["name"], "active_only": False}
+        with Store(Path(self.temp.name) / "reports.sqlite3") as store:
+            item = custom_reports.create(store, payload)
+            backup = next(store.backup_directory.glob("automatic-*.sqlite3"))
+            with closing(sqlite3.connect(backup)) as copy:
+                self.assertEqual(copy.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                self.assertIsNone(copy.execute(
+                    "SELECT payload FROM app_settings WHERE name='custom_reports'").fetchone())
+            history = store.change_history(action="custom_report.")
+            actions = (
+                lambda authorize=None: custom_reports.create(store, {**payload, "name": "İkinci"}, authorize),
+                lambda authorize=None: custom_reports.update(store, item["id"], item,
+                                                              {**payload, "name": "Yeni"}, authorize),
+                lambda authorize=None: custom_reports.delete(store, item["id"], authorize),
+            )
+            for action in actions:
+                with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    with self.assertRaisesRegex(OSError, "yedek hatası"):
+                        action()
+                authorize = Mock(side_effect=[None, ValueError("yetki değişti")])
+                with self.assertRaisesRegex(ValueError, "yetki değişti"):
+                    action(authorize)
+                self.assertEqual(authorize.call_count, 2)
+                self.assertEqual(custom_reports.definitions(store), [item])
+                self.assertEqual(store.change_history(action="custom_report."), history)
+
+    def test_custom_report_http_rechecks_session_after_backup(self):
+        payload = {"name": "Sentetik", "fields": ["name"], "active_only": False}
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/custom-reports", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        item = result["report"]
+        backup = Store._backup_before_change
+        def revoke(store):
+            backup(store)
+            self.server.sessions.clear()
+        with patch.object(Store, "_backup_before_change", revoke):
+            status, _, _ = self.cookie_request("/api/custom-reports", "POST",
+                {"id": item["id"], "expected": item, "update": {**payload, "name": "Yeni"}}, cookie=admin)
+        self.assertEqual(status, 400)
+        with Store(self.server.data_path) as store:
+            import custom_reports
+            self.assertEqual(custom_reports.definitions(store), [item])
+            self.assertEqual(len(store.change_history(action="custom_report.")), 1)
+
+    def test_custom_report_update_rejects_stale_and_duplicate_changes(self):
+        route = "/api/custom-reports"
+        original = {"name": "İlk rapor", "fields": ["planned_hours", "name"], "active_only": True}
+        status, response = self.json_request(route, "POST", original)
+        self.assertEqual(status, 200, response)
+        saved = response["report"]
+        second = {"name": "Diğer", "fields": ["name"], "active_only": False}
+        self.assertEqual(self.json_request(route, "POST", second)[0], 200)
+        update = {"name": "Güncel", "fields": ["planned_hours", "name", "active"], "active_only": False}
+        request = {"id": saved["id"], "expected": saved, "update": update}
+        status, response = self.json_request(route, "POST", request)
+        self.assertEqual(status, 200, response)
+        self.assertEqual(response["report"], {"id": saved["id"], **update})
+        status, result = self.json_request(f"{route}/run?id={saved['id']}&month=2026-10")
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["columns"], ["Planda hesaplanan çalışma saati", "Personel", "Güncel personel durumu"])
+        self.assertEqual(self.json_request(route, "POST", request)[0], 400)
+        duplicate = {"id": saved["id"], "expected": response["report"], "update": second}
+        self.assertEqual(self.json_request(route, "POST", duplicate)[0], 400)
+        reports = self.json_request(route)[1]["reports"]
+        self.assertEqual(reports[0], response["report"])
+        self.assertEqual(reports[1]["name"], "Diğer")
+
+    def test_preference_collection_http_route_enforces_manager_role(self):
+        from datetime import datetime, timezone
+        import access_services
+        now = int(datetime(2026, 1, 1, 9, tzinfo=timezone.utc).timestamp())
+        route = "/api/access/preference-windows"
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+            {"username": "viewer", "password": "parola1", "role": "viewer"}, cookie=admin)
+        self.assertEqual(status, 200)
+        status, _, viewer = self.cookie_request("/api/auth/login", "POST",
+            {"username": "viewer", "password": "parola1"})
+        self.assertEqual(status, 200)
+        payload = {"week": "2026-01-05", "deadline": "2026-01-03T09:00:00+00:00"}
+        with patch.object(access_services, "_now", return_value=now):
+            self.assertEqual(self.cookie_request(route, "POST", payload, cookie=viewer)[0], 403)
+            self.assertEqual(self.cookie_request(route, cookie=viewer)[0], 403)
+            status, response, _ = self.cookie_request(route, "POST", payload, cookie=admin)
+            self.assertEqual(status, 200, response)
+            status, response, _ = self.cookie_request(route, cookie=admin)
+            self.assertEqual(status, 200, response)
+            self.assertTrue(response["can_open"])
+            self.assertEqual(response["windows"][0]["week"], payload["week"])
+
+    def test_handover_tasks_require_responsible_due_date_and_shift(self):
+        person = self.add_person("Görevli")
+        base = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-11", "text": "Sayımı tamamla"}
+        for field in ("section", "shift", "assignee_id", "due_date"):
+            payload = dict(base, **{field: None if field == "assignee_id" else ""})
+            status, result = self.json_request("/api/handover", "POST", payload)
+            self.assertEqual(status, 400, result)
+            self.assertIn("bölüm, vardiya, sorumlu ve son tarih", result["error"])
+        status, result = self.json_request("/api/handover", "POST", base)
+        self.assertEqual(status, 200, result)
+        status, data = self.json_request("/api/duty-board?date=2026-10-12")
+        self.assertEqual(status, 200)
+        self.assertIn("MARKET", data["available_sections"])
+        self.assertEqual(data["sections"], [])
+        self.assertEqual(len(data["notes"]), 1)
+        note = data["notes"][0]
+        self.assertEqual((note["kind"], note["assignee_id"], note["due_date"], note["shift"], note["status"]),
+                         ("task", person["id"], "2026-10-11", "Sabah", "open"))
+        status, result = self.json_request("/api/handover", "POST", {
+            "date": "2026-10-10", "text": "Bilgi notu",
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["note"]["kind"], "note")
+
+    def test_handover_link_detects_changed_saved_shift(self):
+        person = self.add_person("Vardiyalı")
+        entry = {"row_id": "linked-row", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                 "days": {"2026-10-10": {"kind": "work", "start": "08:00", "end": "16:00"}}}
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [entry]})
+        self.assertEqual(status, 200, saved)
+        status, board = self.json_request("/api/duty-board?date=2026-10-10")
+        self.assertEqual(status, 200)
+        choice = board["shift_choices"][0]
+        link = {field: choice[field] for field in ("row_id", "employee_id", "start", "end")}
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "08:00–16:00",
+                "assignee_id": person["id"], "due_date": "2026-10-11", "text": "Sayım", "shift_link": link}
+        for invalid in (dict(task, section="POMPA"), dict(task, shift_link={"row_id": "linked-row"}),
+                        dict(task, kind="note")):
+            self.assertEqual(self.json_request("/api/handover", "POST", invalid)[0], 400)
+        status, created = self.json_request("/api/handover", "POST", task)
+        self.assertEqual(status, 200, created)
+        board = self.json_request("/api/duty-board?date=2026-10-11")[1]
+        self.assertTrue(board["notes"][0]["shift_link_current"])
+        revision = self.json_request("/api/schedule?month=2026-10")[1]["revision"]
+        entry["days"]["2026-10-10"]["end"] = "17:00"
+        status, result = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": revision, "entries": [entry]})
+        self.assertEqual(status, 200, result)
+        board = self.json_request("/api/duty-board?date=2026-10-11")[1]
+        self.assertFalse(board["notes"][0]["shift_link_current"])
+        self.assertEqual(board["notes"][0]["shift_link"], dict(link, date="2026-10-10"))
+        status, result = self.json_request("/api/handover", "POST", task)
+        self.assertEqual(status, 400, result)
+        self.assertIn("vardiya değişmiş", result["error"])
+        self.assertEqual(len(self.json_request("/api/duty-board?date=2026-10-11")[1]["notes"]), 1)
+        revision = self.json_request("/api/schedule?month=2026-10")[1]["revision"]
+        self.assertEqual(self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": revision, "entries": []})[0], 200)
+        self.assertFalse(self.json_request("/api/duty-board?date=2026-10-11")[1]["notes"][0]["shift_link_current"])
+
+    def test_handover_links_overnight_shift_across_month_and_rejects_non_overlapping_shift(self):
+        person = self.add_person("Gece")
+        entry = {"row_id": "night-row", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                 "days": {"2026-09-30": {"kind": "work", "start": "22:00", "end": "06:00"}}}
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-09", "revision": "", "entries": [entry]})
+        self.assertEqual(status, 200, saved)
+        status, board = self.json_request("/api/duty-board?date=2026-10-01")
+        self.assertEqual(status, 200)
+        choice = board["shift_choices"][0]
+        self.assertEqual(choice["date"], "2026-09-30")
+        link = {field: choice[field] for field in ("row_id", "employee_id", "start", "end", "date")}
+        task = {"date": "2026-10-01", "kind": "task", "section": "MARKET", "shift": "Gece",
+                "assignee_id": person["id"], "due_date": "2026-10-01", "text": "Devir", "shift_link": link}
+        for invalid_date in ("2026-09-29", "2026-10-02", "bad-date"):
+            invalid = dict(task, shift_link=dict(link, date=invalid_date))
+            self.assertEqual(self.json_request("/api/handover", "POST", invalid)[0], 400)
+        status, created = self.json_request("/api/handover", "POST", task)
+        self.assertEqual(status, 200, created)
+        self.assertTrue(self.json_request("/api/duty-board?date=2026-10-01")[1]["notes"][0]["shift_link_current"])
+        revision = self.json_request("/api/schedule?month=2026-09")[1]["revision"]
+        entry["days"]["2026-09-30"]["end"] = "00:00"
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-09", "revision": revision, "entries": [entry]})
+        self.assertEqual(status, 200, saved)
+        board = self.json_request("/api/duty-board?date=2026-10-01")[1]
+        self.assertEqual(board["shift_choices"], [])
+        self.assertFalse(board["notes"][0]["shift_link_current"])
+        self.assertEqual(self.json_request("/api/handover", "POST",
+                         dict(task, shift_link=dict(link, end="00:00")))[0], 400)
+
+    def test_handover_checklist_requires_explicit_receipt_before_completion(self):
+        person = self.add_person("Teslim alan")
+        base = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Devir",
+                "checklist": ["Kasa kontrolü", "Stok kontrolü"]}
+        for invalid in ([], [" "], ["x" * 101], ["x"] * 21, "adım"):
+            self.assertEqual(self.json_request("/api/handover", "POST", dict(base, checklist=invalid))[0], 400)
+        self.assertEqual(self.json_request("/api/handover", "POST", dict(base, kind="note"))[0], 400)
+        status, created = self.json_request("/api/handover", "POST", base)
+        self.assertEqual(status, 200, created)
+        note_id = created["note"]["id"]
+        def post(**fields):
+            return self.json_request("/api/handover", "POST", {"id": note_id, **fields})
+        self.assertEqual(post(receive=True)[0], 400)
+        self.assertEqual(post(status="claimed")[0], 200)
+        self.assertEqual(post(receive=True)[0], 400)
+        self.assertEqual(post(status="completed")[0], 400)
+        self.assertEqual(post(done=True)[0], 400)
+        self.assertEqual(post(checklist_index=0, checked=True, expected_checked=False)[0], 200)
+        self.assertEqual(post(checklist_index=0, checked=True, expected_checked=False)[0], 400)
+        self.assertEqual(post(checklist_index=True, checked=True, expected_checked=False)[0], 400)
+        self.assertEqual(post(checklist_index=1, checked=True, expected_checked=False)[0], 200)
+        self.assertEqual(post(done=True)[0], 400)
+        self.assertEqual(post(receive=True)[0], 200)
+        self.assertEqual(post(receive=True)[0], 400)
+        self.assertEqual(post(checklist_index=0, checked=False, expected_checked=True)[0], 200)
+        note = self.json_request("/api/duty-board?date=2026-10-10")[1]["notes"][0]
+        self.assertNotIn("received_at", note)
+        self.assertEqual(post(checklist_index=0, checked=True, expected_checked=False)[0], 200)
+        self.assertEqual(post(status="completed")[0], 400)
+        self.assertEqual(post(receive=True)[0], 200)
+        self.assertEqual(post(status="completed")[0], 200)
+        self.assertEqual(post(checklist_index=0, checked=False, expected_checked=True)[0], 400)
+        self.assertEqual(post(done=False)[0], 200)
+        self.assertEqual(post(done=True)[0], 400)
+        self.assertEqual(post(status="claimed")[0], 200)
+        self.assertEqual(post(receive=True)[0], 200)
+        self.assertEqual(post(done=True)[0], 200)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            records = [item for item in store.change_history(action="handover.")
+                       if item["details"].get("note_id") == note_id]
+            created_history = next(item for item in records if item["action"] == "handover.add")
+            self.assertEqual((created_history["details"]["previous_status"], created_history["details"]["status"]),
+                             (None, "open"))
+            completed = next(item for item in records if item["action"] == "handover.done"
+                             and item["details"]["status"] == "completed")
+            self.assertEqual(completed["details"]["previous_status"], "claimed")
+            self.assertNotIn("text", completed["details"])
+
+    def test_handover_checklist_templates_are_snapshotted_and_enforced(self):
+        person = self.add_person("Görevli")
+        route = "/api/handover-checklist-templates"
+        for invalid in ({"name": "", "steps": ["A"]}, {"name": "Kasa", "steps": []},
+                        {"name": "Kasa", "steps": ["x" * 101]}):
+            self.assertEqual(self.json_request(route, "POST", invalid)[0], 400)
+        status, created = self.json_request(route, "POST", {"name": "Kasa", "steps": ["Kontrol", "Sayım"]})
+        self.assertEqual(status, 200, created)
+        template = created["template"]
+        self.assertEqual(self.json_request(route, "POST", {"name": "kasa", "steps": ["A"]})[0], 400)
+        self.assertEqual(self.json_request("/api/duty-board?date=2026-10-10")[1]["checklist_templates"], [template])
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Devir", "template_id": template["id"]}
+        self.assertEqual(self.json_request("/api/handover", "POST", dict(task, checklist=["sahte"]))[0], 400)
+        status, created = self.json_request("/api/handover", "POST", task)
+        self.assertEqual(status, 200, created)
+        note = created["note"]
+        self.assertEqual(note["template_name"], "Kasa")
+        self.assertEqual(note["checklist"], [{"text": "Kontrol", "checked": False}, {"text": "Sayım", "checked": False}])
+        self.assertEqual(self.json_request(route, "POST", {"delete": template["id"]})[0], 200)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            for action in ("handover.template.add", "handover.template.delete"):
+                self.assertEqual(store.change_history(action=action)[0]["details"],
+                                 {"id": template["id"], "name": "Kasa", "step_count": 2})
+        self.assertEqual(self.json_request("/api/handover", "POST", task)[0], 400)
+        self.assertEqual(self.json_request(route, "POST", {"delete": template["id"]})[0], 400)
+        saved = self.json_request("/api/duty-board?date=2026-10-10")[1]["notes"][0]
+        self.assertEqual(saved["checklist"], note["checklist"])
+        self.assertEqual(self.json_request("/api/handover", "POST", {"id": note["id"], "status": "claimed"})[0], 200)
+        self.assertEqual(self.json_request("/api/handover", "POST", {"id": note["id"], "done": True})[0], 400)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.add_handover_checklist_template("Hata", ["Kontrol"])
+            self.assertEqual(store.handover_checklist_templates(), [])
+            template = store.add_handover_checklist_template("Korunan", ["Kontrol"])
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.delete_handover_checklist_template(template["id"])
+            self.assertEqual(store.handover_checklist_templates(), [template])
+            store._write_setting("handover_checklist_templates", [{"id": "bozuk"}])
+            store.connection.commit()
+            with self.assertRaisesRegex(ValueError, "okunamıyor"):
+                store.add_handover_checklist_template("Yeni", ["Kontrol"])
+            self.assertEqual(store._setting("handover_checklist_templates", []), [{"id": "bozuk"}])
+
+    def test_absence_simulation_cancels_running_http_without_changing_schedule(self):
+        import planning
+        person = self.add_person("Senaryo personeli")
+        _, schedule = self.json_request("/api/schedule?month=2026-10")
+        entries = [{"row_id": "cancel-person", "employee_id": person["id"], "section": "MARKET",
+                    "slot": 1, "days": {"2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"}}}]
+        status, saved = self.json_request("/api/schedule-months", "PUT", {
+            "months": {"2026-10": {"revision": schedule["revision"], "entries": entries}}})
+        self.assertEqual(status, 200, saved)
+        before = self.json_request("/api/schedule?month=2026-10")[1]
+        status, started = self.json_request("/api/operations/absence-simulation/start", "POST", {})
+        self.assertEqual(status, 200, started)
+        job_id = started["job_id"]
+        entered, release = threading.Event(), threading.Event()
+        original = planning.skill_items
+
+        def delayed(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError("Test hesaplaması zaman aşımına uğradı.")
+            return original(*args, **kwargs)
+
+        with patch.object(planning, "skill_items", side_effect=delayed):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(self.json_request, "/api/operations/absence-simulation", "POST", {
+                    "job_id": job_id, "scenario": {"date": "2026-10-12", "employee_ids": [person["id"]]}})
+                try:
+                    self.assertTrue(entered.wait(10))
+                    self.assertEqual(self.json_request("/api/operations/absence-simulation/cancel",
+                                                       "POST", {"job_id": job_id}), (200, {"cancel_requested": True}))
+                finally:
+                    release.set()
+                status, result = future.result(timeout=10)
+        self.assertEqual(status, 400, result)
+        self.assertIn("durduruldu", result["error"])
+        self.assertEqual(self.json_request("/api/schedule?month=2026-10")[1], before)
+        self.assertEqual(self.json_request("/api/operations/absence-simulation/cancel",
+                                           "POST", {"job_id": job_id})[0], 400)
+        status, started = self.json_request("/api/operations/absence-simulation/start", "POST", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.json_request("/api/operations/absence-simulation/cancel",
+                                           "POST", {"job_id": started["job_id"]})[0], 200)
+        status, result = self.json_request("/api/operations/absence-simulation", "POST", {
+            "job_id": started["job_id"], "scenario": {"date": "2026-10-12", "employee_ids": [person["id"]]}})
+        self.assertEqual(status, 400)
+        self.assertIn("durduruldu", result["error"])
+        self.assertEqual(self.json_request("/api/schedule?month=2026-10")[1], before)
+
+    def test_absence_simulation_job_http_requires_admin_and_same_session(self):
+        status, _, first = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, second = self.cookie_request("/api/auth/login", "POST",
+            {"username": "admin", "password": "parola1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+            {"username": "viewer", "password": "parola1", "role": "viewer"}, cookie=first)[0], 200)
+        status, _, viewer = self.cookie_request("/api/auth/login", "POST",
+            {"username": "viewer", "password": "parola1"})
+        self.assertEqual(status, 200)
+        path = "/api/operations/absence-simulation"
+        status, job, _ = self.cookie_request(path + "/start", "POST", {}, cookie=first)
+        self.assertEqual(status, 200, job)
+        self.assertEqual(self.cookie_request(path + "/start", "POST", {}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(path + "/cancel", "POST",
+                                             {"job_id": job["job_id"]}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(path + "/cancel", "POST",
+                                             {"job_id": job["job_id"]}, cookie=second)[0], 400)
+        self.assertEqual(self.cookie_request(path + "/cancel", "POST",
+                                             {"job_id": job["job_id"]}, cookie=first)[0], 200)
+
+    def test_absence_range_http_preserves_schedule(self):
+        person = self.add_person("Senaryo personeli")
+        _, schedule = self.json_request("/api/schedule?month=2026-10")
+        entries = [{"row_id": "scenario-person", "employee_id": person["id"], "section": "MARKET",
+                    "slot": 1, "days": {
+                        "2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"},
+                        "2026-10-13": {"kind": "work", "start": "08:00", "end": "16:00"}}}]
+        status, saved = self.json_request("/api/schedule-months", "PUT", {
+            "months": {"2026-10": {"revision": schedule["revision"], "entries": entries}}})
+        self.assertEqual(status, 200, saved)
+        before = self.json_request("/api/schedule?month=2026-10")[1]
+        payload = {"date": "2026-10-12", "end_date": "2026-10-13", "employee_ids": [person["id"]]}
+        status, result = self.json_request("/api/operations/absence-simulation", "POST", payload)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["date"], result["end_date"]), ("2026-10-12", "2026-10-13"))
+        status, result = self.json_request("/api/operations/absence-simulation", "POST",
+                                           {**payload, "date": "2026-10-01", "end_date": "2026-10-31"})
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["date"], result["end_date"]), ("2026-10-01", "2026-10-31"))
+        status, result = self.json_request("/api/operations/absence-simulation", "POST",
+                                           {**payload, "end_date": "2026-11-01"})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.json_request("/api/operations/absence-simulation", "POST",
+                                           {**payload, "end_date": "2026-11-12"})[0], 400)
+        self.assertEqual(self.json_request("/api/schedule?month=2026-10")[1], before)
+
+    def test_absence_skill_http_includes_previous_month_night(self):
+        night = self.add_person("Gece yetkin")
+        day = self.add_person("Gündüz")
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            store.save_employee_profile(night["id"], {"skills": ["Kasa"]})
+            with store.connection:
+                store._write_setting("skill_requirements", [{"skill": "Kasa", "section": "MARKET"}])
+            for month, person, shift_day, start, end in (
+                ("2026-09", night, "2026-09-30", "22:00", "02:00"),
+                ("2026-10", day, "2026-10-01", "08:00", "16:00"),
+            ):
+                schedule = store.schedule_month(month)
+                store.save_schedule_month(month, [{
+                    "row_id": f"row-{person['id']}", "employee_id": person["id"], "section": "MARKET",
+                    "slot": 1, "days": {shift_day: {"kind": "work", "start": start, "end": end}},
+                }], schedule["revision"])
+        before = {month: self.json_request(f"/api/schedule?month={month}")[1]
+                  for month in ("2026-09", "2026-10")}
+        status, result = self.json_request("/api/operations/absence-simulation", "POST", {
+            "date": "2026-10-01", "employee_ids": [night["id"]],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(len([item for item in result["before"] if item["type"] == "skill_coverage"]), 1)
+        self.assertEqual(len([item for item in result["after"] if item["type"] == "skill_coverage"]), 1)
+        self.assertIn("her saat aralığını", result["notice"])
+        self.assertEqual({month: self.json_request(f"/api/schedule?month={month}")[1] for month in before}, before)
+
+    def test_recurring_handover_tasks_are_atomic_and_idempotent(self):
+        person = self.add_person("Seri görevlisi")
+        status, created = self.json_request("/api/handover-checklist-templates", "POST",
+                                            {"name": "Kasa", "steps": ["Sayım"]})
+        self.assertEqual(status, 200)
+        task = {"date": "2026-10-25", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-26", "text": "Kontrol",
+                "template_id": created["template"]["id"]}
+        payload = {"request_id": "recurring-test-20261025", "task": task, "repeat": "weekly", "until": "2026-11-08"}
+        route = "/api/handover/recurring"
+        status, result = self.json_request(route, "POST", payload)
+        self.assertEqual(status, 200, result)
+        self.assertFalse(result["replayed"])
+        self.assertEqual(len(result["ids"]), 3)
+        notes = self.json_request("/api/handover?from=2026-10-25&to=2026-11-08")[1]["notes"]
+        self.assertEqual([(item["date"], item["due_date"]) for item in notes],
+                         [("2026-10-25", "2026-10-26"), ("2026-11-01", "2026-11-02"),
+                          ("2026-11-08", "2026-11-09")])
+        self.assertTrue(all(item["checklist"] == [{"text": "Sayım", "checked": False}] for item in notes))
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            history = [item for item in store.change_history() if item["action"] == "handover.recurring.add"]
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["details"]["assignee_id"], person["id"])
+            self.assertEqual(history[0]["details"]["recurring_request_id"], payload["request_id"])
+            self.assertEqual(history[0]["details"]["tasks"], [
+                {"id": item["id"], "date": item["date"], "due_date": item["due_date"]} for item in notes])
+        self.assertEqual(self.json_request("/api/handover", "POST", {"id": result["ids"][0], "status": "read"})[0], 200)
+        self.assertEqual(self.json_request("/api/handover", "POST", {"id": result["ids"][0], "delete": True})[0], 200)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            changes = store.change_history(query=payload["request_id"])
+            transitions = {item["action"]: item["details"] for item in changes}
+            self.assertEqual(transitions["handover.read"]["note_id"], result["ids"][0])
+            self.assertEqual((transitions["handover.read"]["previous_status"], transitions["handover.read"]["status"]),
+                             ("open", "read"))
+            self.assertEqual((transitions["handover.delete"]["previous_status"], transitions["handover.delete"]["status"]),
+                             ("read", None))
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            store.update_handover_note(result["ids"][1], status="claimed")
+            store.update_handover_note(result["ids"][1], checklist_index=0, checked=True, expected_checked=False)
+            store.update_handover_note(result["ids"][1], receive=True)
+            store.update_handover_note(result["ids"][1], status="completed")
+            transitions = {item["action"]: item["details"] for item in store.change_history(query=payload["request_id"])}
+            for action in ("handover.claimed", "handover.checklist", "handover.receive", "handover.completed"):
+                self.assertEqual(transitions[action]["note_id"], result["ids"][1])
+            self.assertEqual((transitions["handover.completed"]["previous_status"], transitions["handover.completed"]["status"]),
+                             ("claimed", "completed"))
+            before = store.handover_notes()
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.update_handover_note(result["ids"][2], status="read")
+            self.assertEqual(store.handover_notes(), before)
+        status, replay = self.json_request(route, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["ids"], result["ids"])
+        self.assertEqual(len(self.json_request("/api/handover?from=2026-10-25&to=2026-11-08")[1]["notes"]), 2)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            history_after = [item for item in store.change_history() if item["action"] == "handover.recurring.add"]
+            self.assertEqual(history_after, history)
+        self.assertEqual(self.json_request(route, "POST", dict(payload, until="2026-11-15"))[0], 400)
+        for change in ({"until": "2027-02-01"}, {"until": "2026-10-25"}, {"repeat": "yearly"},
+                       {"repeat": "daily", "until": "2026-12-01"}, {"request_id": "short"}):
+            self.assertEqual(self.json_request(route, "POST", dict(payload, **change))[0], 400)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            before = store.handover_notes()
+            failed = dict(payload, request_id="recurring-failure-2026")
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.add_recurring_handover_tasks(failed)
+            self.assertEqual(store.handover_notes(), before)
+            self.assertNotIn(failed["request_id"], store._setting("handover_recurring_requests", {}))
+            store._HANDOVER_LIMIT = len(before) + 1
+            with self.assertRaisesRegex(ValueError, "sınırına"):
+                store.add_recurring_handover_tasks(failed)
+            self.assertEqual(store.handover_notes(), before)
+            self.assertNotIn(failed["request_id"], store._setting("handover_recurring_requests", {}))
+        simultaneous = dict(payload, request_id="recurring-concurrent-2026")
+        barrier = threading.Barrier(2)
+        outputs, errors = [], []
+        def create_series():
+            try:
+                with Store(Path(self.temp.name) / "data.sqlite3") as store:
+                    barrier.wait(timeout=10)
+                    outputs.append(store.add_recurring_handover_tasks(simultaneous))
+            except Exception as error:
+                errors.append(error)
+        threads = [threading.Thread(target=create_series) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual(outputs[0]["ids"], outputs[1]["ids"])
+        self.assertEqual(sorted(item["replayed"] for item in outputs), [False, True])
+        notes = self.json_request("/api/handover?from=2026-10-25&to=2026-11-08")[1]["notes"]
+        self.assertEqual(len(notes), 5)
+
+    def test_recurring_tasks_link_each_selected_person_shift_atomically(self):
+        person = self.add_person("Vardiya sorumlusu")
+        other = self.add_person("Başka personel")
+        path = Path(self.temp.name) / "data.sqlite3"
+        night = {"kind": "work", "start": "22:00", "end": "06:00", "shift_label": "Gece"}
+        with Store(path) as store:
+            for month, row_id, days in (
+                ("2026-10", "oct-row", {"2026-10-24": night}),
+                ("2026-11", "nov-row", {"2026-11-07": night}),
+            ):
+                store.save_schedule_month(month, [{
+                    "row_id": row_id, "employee_id": person["id"], "section": "MARKET", "days": days,
+                }], store.schedule_month(month)["revision"])
+        task = {"date": "2026-10-25", "kind": "task", "section": "MARKET", "shift": "Gece",
+                "assignee_id": person["id"], "due_date": "2026-10-25", "text": "Sayım",
+                "shift_link": {"row_id": "oct-row", "employee_id": person["id"],
+                               "start": "22:00", "end": "06:00", "date": "2026-10-24"}}
+        payload = {"request_id": "linked-recurring-202610", "task": task,
+                   "repeat": "weekly", "until": "2026-11-08"}
+        status, result = self.json_request("/api/handover/recurring", "POST", payload)
+        self.assertEqual(status, 400, result)
+        self.assertIn("2026-11-01", result["error"])
+        with Store(path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            october = store.schedule_month("2026-10")
+            october["entries"][0]["days"]["2026-10-31"] = night
+            october["entries"].append({"row_id": "duplicate", "employee_id": person["id"],
+                                       "section": "MARKET", "days": {"2026-10-31": night}})
+            store.save_schedule_month("2026-10", october["entries"], october["revision"])
+        status, result = self.json_request("/api/handover/recurring", "POST", payload)
+        self.assertEqual(status, 400, result)
+        self.assertIn("2026-11-01", result["error"])
+        with Store(path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            october = store.schedule_month("2026-10")
+            october["entries"] = [row for row in october["entries"] if row["row_id"] != "duplicate"]
+            store.save_schedule_month("2026-10", october["entries"], october["revision"])
+        wrong = {**payload, "task": {**task, "assignee_id": other["id"]}}
+        status, result = self.json_request("/api/handover/recurring", "POST", wrong)
+        self.assertEqual(status, 400, result)
+        self.assertIn("sorumlu", result["error"])
+        status, result = self.json_request("/api/handover/recurring", "POST", payload)
+        self.assertEqual(status, 200, result)
+        with Store(path) as store:
+            notes = store.handover_notes()
+            self.assertEqual([(n["date"], n["shift_link"]["date"], n["shift_link"]["row_id"]) for n in notes],
+                             [("2026-10-25", "2026-10-24", "oct-row"),
+                              ("2026-11-01", "2026-10-31", "oct-row"),
+                              ("2026-11-08", "2026-11-07", "nov-row")])
+            self.assertTrue(all(store.handover_shift_is_current(note) for note in notes))
+            october = store.schedule_month("2026-10")
+            del october["entries"][0]["days"]["2026-10-31"]
+            store.save_schedule_month("2026-10", october["entries"], october["revision"])
+        status, replay = self.json_request("/api/handover/recurring", "POST", payload)
+        self.assertEqual(status, 200, replay)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["ids"], result["ids"])
+
+    def test_recurring_shift_assignee_preview_is_read_only_and_refuses_ambiguous_matches(self):
+        first = self.add_person("İlk sorumlu")
+        second = self.add_person("İkinci sorumlu")
+        third = self.add_person("Üçüncü sorumlu")
+        path = Path(self.temp.name) / "data.sqlite3"
+        night = {"kind": "work", "start": "22:00", "end": "06:00"}
+        with Store(path) as store:
+            store.save_schedule_month("2026-10", [
+                {"row_id": "first", "employee_id": first["id"], "section": "MARKET",
+                 "days": {"2026-10-24": night}},
+                {"row_id": "second", "employee_id": second["id"], "section": "MARKET",
+                 "days": {"2026-10-31": night}},
+            ], store.schedule_month("2026-10")["revision"])
+            store.save_schedule_month("2026-11", [
+                {"row_id": "second-nov", "employee_id": second["id"], "section": "MARKET",
+                 "days": {"2026-11-07": night}},
+                {"row_id": "third-nov", "employee_id": third["id"], "section": "MARKET",
+                 "days": {"2026-11-07": night}},
+            ], store.schedule_month("2026-11")["revision"])
+        task = {"date": "2026-10-25", "kind": "task", "section": "MARKET", "shift": "Gece",
+                "assignee_id": first["id"], "due_date": "2026-10-25", "text": "Sayım",
+                "shift_link": {"row_id": "first", "employee_id": first["id"],
+                               "start": "22:00", "end": "06:00", "date": "2026-10-24"}}
+        payload = {"task": task, "repeat": "weekly", "until": "2026-11-08"}
+        status, result = self.json_request("/api/handover/recurring-assignees-preview", "POST", payload)
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(entry["date"], entry["employee_id"], entry["matches"]) for entry in result["dates"]],
+                         [("2026-10-25", first["id"], 1), ("2026-11-01", second["id"], 1),
+                          ("2026-11-08", None, 2)])
+        with Store(path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            self.assertEqual(store._setting("handover_recurring_requests", {}), {})
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        route = "/api/handover/recurring-assignees-preview"
+        self.assertEqual(self.cookie_request(route, "POST", payload, cookie=admin)[0], 200)
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.cookie_request("/api/users", "PUT",
+                {"username": role, "password": "parola1", "role": role}, cookie=admin)[0], 200)
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST",
+                {"username": role, "password": "parola1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.cookie_request(route, "POST", payload, cookie=cookie)[0], 403)
+        with Store(path) as store:
+            with store.connection:
+                store.connection.execute("INSERT INTO employees(id, name, active) VALUES (?, ?, 1)",
+                                         (2**53, "Büyük kimlik"))
+            november = store.schedule_month("2026-11")
+            november["entries"] = [{"row_id": "unsafe", "employee_id": 2**53, "section": "MARKET",
+                                    "days": {"2026-11-07": night}}]
+            store.save_schedule_month("2026-11", november["entries"], november["revision"])
+        status, result, _ = self.cookie_request(route, "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["dates"][-1]["matches"], result["dates"][-1]["employee_id"],
+                          result["dates"][-1]["name"]), (1, None, None))
+        with Store(path) as store:
+            november = store.schedule_month("2026-11")
+            november["entries"].append({"row_id": "safe", "employee_id": second["id"], "section": "MARKET",
+                                         "days": {"2026-11-07": night}})
+            store.save_schedule_month("2026-11", november["entries"], november["revision"])
+        status, result, _ = self.cookie_request(route, "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual((result["dates"][-1]["matches"], result["dates"][-1]["employee_id"]), (2, None))
+        with Store(path) as store:
+            october = store.schedule_month("2026-10")
+            del october["entries"][0]["days"]["2026-10-24"]
+            store.save_schedule_month("2026-10", october["entries"], october["revision"])
+        status, result, _ = self.cookie_request(route, "POST", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("vardiya değişmiş", result["error"])
+
+    def test_handover_template_generated_id_collisions_preserve_records(self):
+        with Store(self.server.data_path) as store:
+            checklist = store.add_handover_checklist_template("Sayım", ["İncele"])
+            payload = {"name": "Seri", "section": "MARKET", "shift": "Sabah",
+                       "text": "Sayım", "repeat": "weekly", "checklist": []}
+            recurring = store.save_recurring_handover_template(payload)
+            before = (store.handover_checklist_templates(), store.recurring_handover_templates())
+            with patch("storage.secrets.token_hex", return_value=checklist["id"]):
+                with self.assertRaisesRegex(ValueError, "kimliği.*çakıştı"):
+                    store.add_handover_checklist_template("Yeni", ["Kontrol"])
+            with patch("storage.secrets.token_hex", return_value=recurring["id"]):
+                with self.assertRaisesRegex(ValueError, "kimliği.*çakıştı"):
+                    store.save_recurring_handover_template(dict(payload, name="Yeni seri"))
+            self.assertEqual((store.handover_checklist_templates(),
+                              store.recurring_handover_templates()), before)
+
+    def test_handover_template_changes_recheck_session_after_backup(self):
+        status, check = self.json_request("/api/handover-checklist-templates", "POST",
+                                          {"name": "Mevcut", "steps": ["Sayım"]})
+        self.assertEqual(status, 200, check)
+        route = "/api/handover/recurring-templates"
+        template = {"name": "Seri", "section": "MARKET", "shift": "Sabah",
+                    "text": "Sayım", "repeat": "weekly", "checklist": []}
+        status, recurring = self.json_request(route, "POST", template)
+        self.assertEqual(status, 200, recurring)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        cases = [
+            ("add_handover_checklist_template", "/api/handover-checklist-templates",
+             {"name": "Yeni", "steps": ["Kontrol"]}),
+            ("delete_handover_checklist_template", "/api/handover-checklist-templates",
+             {"delete": check["template"]["id"]}),
+            ("save_recurring_handover_template", route, dict(template, name="Yeni seri")),
+            ("delete_recurring_handover_template", route, {"delete": recurring["template"]["id"]}),
+        ]
+        with Store(self.server.data_path) as store:
+            before = (store.handover_checklist_templates(), store.recurring_handover_templates())
+        for index, (method, path, payload) in enumerate(cases, 2):
+            with self.subTest(method=method):
+                original = getattr(Store, method)
+                password = f"parola{index}"
+                def change_user_after_backup(store, *args, **kwargs):
+                    backup = store._backup_before_change
+                    def backup_then_change():
+                        backup()
+                        with Store(self.server.data_path) as other:
+                            other.save_user("Yönetici", password, "admin")
+                    with patch.object(store, "_backup_before_change", side_effect=backup_then_change):
+                        return original(store, *args, **kwargs)
+                with patch.object(Store, method, autospec=True, side_effect=change_user_after_backup):
+                    status, result, _ = self.cookie_request(path, "POST", payload, cookie=admin)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturumu", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual((store.handover_checklist_templates(),
+                                      store.recurring_handover_templates()), before)
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                    {"username": "Yönetici", "password": password})
+                self.assertEqual(status, 200)
+
+    def test_handover_generated_id_collision_preserves_existing_notes(self):
+        person = self.add_person("Görevli")
+        status, first = self.json_request("/api/handover", "POST",
+                                          {"date": "2026-10-10", "text": "Mevcut not"})
+        self.assertEqual(status, 200, first)
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Sayım"}
+        series = {"request_id": "recurring-collision-2026", "task": task,
+                  "repeat": "weekly", "until": "2026-10-17"}
+        with Store(self.server.data_path) as store:
+            before = store.handover_notes()
+            with patch("storage.secrets.token_hex", return_value=first["note"]["id"]):
+                with self.assertRaisesRegex(ValueError, "kimliği.*çakıştı"):
+                    store.add_handover_note({"date": "2026-10-11", "text": "Yeni not"})
+                with self.assertRaisesRegex(ValueError, "kimliği.*çakıştı"):
+                    store.add_recurring_handover_tasks(series)
+            with patch("storage.secrets.token_hex", side_effect=["a" * 12, "a" * 12]):
+                with self.assertRaisesRegex(ValueError, "kimliği.*çakıştı"):
+                    store.add_recurring_handover_tasks(series)
+            self.assertEqual(store.handover_notes(), before)
+            self.assertNotIn(series["request_id"], store._handover_recurring_requests())
+
+    def test_handover_duplicate_note_id_never_updates_or_deletes_either_record(self):
+        status, first = self.json_request("/api/handover", "POST",
+                                          {"date": "2026-10-10", "text": "İlk not"})
+        self.assertEqual(status, 200, first)
+        status, second = self.json_request("/api/handover", "POST",
+                                           {"date": "2026-10-11", "text": "Diğer not"})
+        self.assertEqual(status, 200, second)
+        with Store(self.server.data_path) as store, store.connection:
+            notes = store.handover_notes()
+            notes[1]["id"] = notes[0]["id"]
+            store._write_setting("handover_notes", notes)
+        for mutation in ({"status": "read"}, {"delete": True}):
+            with self.subTest(mutation=mutation):
+                status, result = self.json_request("/api/handover", "POST",
+                                                   {"id": notes[0]["id"], **mutation})
+                self.assertEqual(status, 400, result)
+                self.assertIn("birden fazla", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store.handover_notes(), notes)
+
+    def test_handover_changes_recheck_session_after_backup(self):
+        status, initial = self.json_request("/api/handover", "POST",
+                                            {"date": "2026-10-10", "text": "Mevcut not"})
+        self.assertEqual(status, 200, initial)
+        note_id = initial["note"]["id"]
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        cases = [
+            ("add_handover_note", {"date": "2026-10-11", "text": "Yeni not"}, "parola2"),
+            ("update_handover_note", {"id": note_id, "status": "read"}, "parola3"),
+        ]
+        for method, payload, new_password in cases:
+            with self.subTest(method=method):
+                original = getattr(Store, method)
+                def change_user_after_backup(store, *args, **kwargs):
+                    backup = store._backup_before_change
+                    def backup_then_change():
+                        backup()
+                        with Store(self.server.data_path) as other:
+                            other.save_user("Yönetici", new_password, "admin")
+                    with patch.object(store, "_backup_before_change", side_effect=backup_then_change):
+                        return original(store, *args, **kwargs)
+                with patch.object(Store, method, autospec=True, side_effect=change_user_after_backup):
+                    status, result, _ = self.cookie_request("/api/handover", "POST", payload, cookie=admin)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturumu", result["error"])
+                with Store(self.server.data_path) as store:
+                    notes = store.handover_notes()
+                    self.assertEqual(len(notes), 1)
+                    self.assertEqual((notes[0]["id"], notes[0]["status"]), (note_id, "open"))
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                    {"username": "Yönetici", "password": new_password})
+                self.assertEqual(status, 200)
+
+    def test_recurring_task_creation_rechecks_session_after_backup(self):
+        person = self.add_person("Görevli")
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Sayım"}
+        payload = {"request_id": "recurring-auth-test-2026", "task": task,
+                   "repeat": "weekly", "until": "2026-10-17"}
+        original = Store.add_recurring_handover_tasks
+        def change_user_after_backup(store, data, authorize=None):
+            backup = store._backup_before_change
+            def backup_then_change():
+                backup()
+                with Store(self.server.data_path) as other:
+                    other.save_user("Yönetici", "yeni-parola", "admin")
+            with patch.object(store, "_backup_before_change", side_effect=backup_then_change):
+                return original(store, data, authorize=authorize)
+        with patch.object(Store, "add_recurring_handover_tasks", autospec=True, side_effect=change_user_after_backup):
+            status, result, _ = self.cookie_request("/api/handover/recurring", "POST", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            self.assertEqual(store._setting("handover_recurring_requests", {}), {})
+
+    def test_recurring_tasks_allow_one_assignee_per_date_with_atomic_shift_checks(self):
+        first = self.add_person("İlk sorumlu")
+        second = self.add_person("Diğer sorumlu")
+        path = Path(self.temp.name) / "data.sqlite3"
+        shift = {"kind": "work", "start": "08:00", "end": "16:00"}
+        with Store(path) as store:
+            store.save_schedule_month("2026-10", [
+                {"row_id": "first", "employee_id": first["id"], "section": "MARKET",
+                 "days": {"2026-10-10": shift}},
+                {"row_id": "second", "employee_id": second["id"], "section": "MARKET",
+                 "days": {"2026-10-17": shift}},
+            ], store.schedule_month("2026-10")["revision"])
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": first["id"], "due_date": "2026-10-10", "text": "Sayım",
+                "shift_link": {"row_id": "first", "employee_id": first["id"],
+                               "start": "08:00", "end": "16:00", "date": "2026-10-10"}}
+        payload = {"request_id": "per-date-recurring-2026", "task": task,
+                   "repeat": "weekly", "until": "2026-10-17",
+                   "assignees_by_date": {"2026-10-10": first["id"], "2026-10-17": second["id"]}}
+        route = "/api/handover/recurring"
+        for invalid in (
+            {"2026-10-10": first["id"]},
+            {"2026-10-10": second["id"], "2026-10-17": second["id"]},
+            {"2026-10-10": first["id"], "2026-10-17": 2**53},
+            {"2026-10-10": first["id"], "2026-10-17": first["id"]},
+        ):
+            status, _ = self.json_request(route, "POST", {**payload, "assignees_by_date": invalid})
+            self.assertEqual(status, 400)
+        with Store(path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            self.assertEqual(store._setting("handover_recurring_requests", {}), {})
+        status, result = self.json_request(route, "POST", payload)
+        self.assertEqual(status, 200, result)
+        with Store(path) as store:
+            notes = store.handover_notes()
+            self.assertEqual([note["assignee_id"] for note in notes], [first["id"], second["id"]])
+            self.assertEqual([note["shift_link"]["employee_id"] for note in notes], [first["id"], second["id"]])
+            self.assertTrue(all(store.handover_shift_is_current(note) for note in notes))
+            history = next(item for item in store.change_history() if item["action"] == "handover.recurring.add")
+            self.assertEqual([item["assignee_id"] for item in history["details"]["tasks"]], [first["id"], second["id"]])
+        status, replay = self.json_request(route, "POST", payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["ids"], result["ids"])
+        changed = {**payload, "assignees_by_date": {
+            "2026-10-10": first["id"], "2026-10-17": first["id"]}}
+        self.assertEqual(self.json_request(route, "POST", changed)[0], 400)
+
+    def test_recurring_date_assignees_accept_the_31_task_limit(self):
+        first = self.add_person("Gündüz görevlisi")
+        second = self.add_person("Akşam görevlisi")
+        task = {"date": "2026-10-01", "kind": "task", "section": "MARKET", "shift": "Günlük",
+                "assignee_id": first["id"], "due_date": "2026-10-01", "text": "Kontrol"}
+        dates = {f"2026-10-{day:02d}": first["id"] if day % 2 else second["id"]
+                 for day in range(1, 32)}
+        payload = {"request_id": "per-date-limit-test-2026", "task": task,
+                   "repeat": "daily", "until": "2026-10-31", "assignees_by_date": dates}
+        status, result = self.json_request("/api/handover/recurring", "POST", payload)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(len(result["ids"]), 31)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            notes = store.handover_notes()
+            self.assertEqual({note["date"]: note["assignee_id"] for note in notes}, dates)
+        oversized = {**payload, "request_id": "per-date-excess-test-2026", "until": "2026-11-01",
+                     "assignees_by_date": {**dates, "2026-11-01": first["id"]}}
+        self.assertEqual(self.json_request("/api/handover/recurring", "POST", oversized)[0], 400)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            self.assertEqual(len(store.handover_notes()), 31)
+
+    def test_recurring_handover_tasks_require_admin(self):
+        person = self.add_person("Yetki denemesi")
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "admin", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        task = {"date": "2026-10-10", "kind": "task", "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Kontrol"}
+        payload = {"request_id": "recurring-auth-test-2026", "task": task,
+                   "repeat": "daily", "until": "2026-10-11"}
+        for role in ("viewer", "operator"):
+            self.assertEqual(self.cookie_request("/api/users", "PUT",
+                {"username": role, "password": "parola1", "role": role}, cookie=admin)[0], 200)
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST",
+                {"username": role, "password": "parola1"})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.cookie_request("/api/handover/recurring", "POST", payload, cookie=cookie)[0], 403)
+            template = {"name": "Kasa haftalık", "section": "MARKET", "shift": "Sabah",
+                        "text": "Kontrol", "repeat": "weekly", "checklist": ["Sayım"]}
+            self.assertEqual(self.cookie_request(
+                "/api/handover/recurring-templates", "POST", template, cookie=cookie,
+            )[0], 403)
+        status, result, _ = self.cookie_request("/api/handover/recurring", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(result["ids"]), 2)
+        status, saved, _ = self.cookie_request(
+            "/api/handover/recurring-templates", "POST", template, cookie=admin,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["template"]["name"], "Kasa haftalık")
+        self.assertEqual(self.cookie_request("/api/duty-board?date=2026-10-10", cookie=cookie)[0], 403)
+
+    def test_recurring_handover_templates_persist_without_creating_tasks(self):
+        template = {"name": "Haftalık kasa", "section": "MARKET", "shift": "Sabah",
+                    "text": "Kasa kontrolü", "repeat": "weekly", "checklist": ["Sayım"]}
+        status, result = self.json_request("/api/handover/recurring-templates", "POST", template)
+        self.assertEqual(status, 200, result)
+        saved = result["template"]
+        self.assertEqual(saved["section"], template["section"])
+        self.assertEqual(saved["checklist"], template["checklist"])
+        self.assertEqual(self.json_request("/api/handover?from=2026-10-25&to=2026-10-25")[1]["notes"], [])
+        board = self.json_request("/api/duty-board?date=2026-10-25")[1]
+        self.assertEqual(board["recurring_task_templates"], [saved])
+        self.assertTrue(board["can_manage_recurring_templates"])
+
+        self.assertEqual(self.json_request("/api/handover/recurring-templates", "POST", template)[0], 400)
+        for invalid in (
+            dict(template, repeat="monthly"),
+            dict(template, name=""),
+            dict(template, checklist=[""]),
+            dict(template, checklist=["x" * 101]),
+        ):
+            self.assertEqual(self.json_request("/api/handover/recurring-templates", "POST", invalid)[0], 400)
+
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_recurring_handover_template(dict(template, name="Geri alınan"))
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.delete_recurring_handover_template(saved["id"])
+            self.assertEqual(store.recurring_handover_templates(), [saved])
+
+        self.assertEqual(self.json_request("/api/handover/recurring-templates", "POST",
+                                           {"delete": saved["id"]})[0], 200)
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            for action in ("handover.recurring_template.add", "handover.recurring_template.delete"):
+                details = store.change_history(action=action)[0]["details"]
+                self.assertEqual(details, {"id": saved["id"], "name": template["name"],
+                                           "section": template["section"], "shift": template["shift"],
+                                           "repeat": template["repeat"]})
+        self.assertEqual(self.json_request("/api/duty-board?date=2026-10-25")[1]["recurring_task_templates"], [])
+        self.assertEqual(self.json_request("/api/handover?from=2026-10-25&to=2026-10-25")[1]["notes"], [])
+
+    def test_handover_checklist_mutations_roll_back_with_history_failure(self):
+        with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            person = store.add_person("Kontrol sorumlusu")
+            note = store.add_handover_note({"date": "2026-10-10", "kind": "task", "section": "MARKET",
+                "shift": "Sabah", "assignee_id": person["id"], "due_date": "2026-10-10",
+                "text": "Kontrol", "checklist": ["Kontrol et"]})
+            store.update_handover_note(note["id"], status="claimed")
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.update_handover_note(note["id"], checklist_index=0, checked=True, expected_checked=False)
+            self.assertFalse(store.handover_notes()[0]["checklist"][0]["checked"])
+            store.update_handover_note(note["id"], checklist_index=0, checked=True, expected_checked=False)
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.update_handover_note(note["id"], receive=True)
+            self.assertNotIn("received_at", store.handover_notes()[0])
+            store.update_handover_note(note["id"], receive=True)
+            self.assertEqual(store.change_history(action="handover.checklist")[0]["details"],
+                             {"date": "2026-10-10", "note_id": note["id"], "checklist_index": 0, "checked": True,
+                              "previous_status": "claimed", "status": "claimed"})
+            self.assertEqual(store.change_history(action="handover.receive")[0]["details"],
+                             {"date": "2026-10-10", "note_id": note["id"],
+                              "previous_status": "claimed", "status": "claimed"})
+
+    def test_exit_close_groups_people_and_rolls_back_with_history_failure(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as store:
+            people = [store.add_person(name) for name in ("Birinci", "İkinci", "Gelecek")]
+            for person, exit_date in zip(people, ("2026-10-01", "2026-10-31", "2026-11-02")):
+                store.save_employee_profile(person["id"], {"exit_date": exit_date})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.close_exited_people(date(2026, 11, 1))
+            self.assertTrue(all(person["active"] for person in store.people()))
+            self.assertEqual(store.change_history(action="people.exit_close"), [])
+            self.assertEqual(store.close_exited_people(date(2026, 11, 1)),
+                             [people[0]["id"], people[1]["id"]])
+            details = store.change_history(action="people.exit_close")[0]["details"]
+            self.assertEqual(details["people"], [people[0]["id"], people[1]["id"]])
+            self.assertEqual(details["employees"], [
+                {"employee_id": people[0]["id"], "name": "Birinci", "exit_date": "2026-10-01"},
+                {"employee_id": people[1]["id"], "name": "İkinci", "exit_date": "2026-10-31"},
+            ])
+            self.assertTrue(next(person for person in store.people() if person["id"] == people[2]["id"])["active"])
+
+    def test_exit_close_reads_profile_after_competing_writer_commits(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as writer:
+            person = writer.add_person("Eşzamanlı Çıkış")
+            writer.save_employee_profile(person["id"], {"exit_date": "2026-10-01"})
+            ready, proceed, attempted = threading.Event(), threading.Event(), threading.Event()
+            results, failures = [], []
+
+            def close_in_other_connection():
+                try:
+                    with Store(path) as store:
+                        store.connection.set_trace_callback(
+                            lambda sql: attempted.set() if sql.startswith("BEGIN IMMEDIATE") else None)
+                        ready.set()
+                        if not proceed.wait(5):
+                            raise AssertionError("İkinci işlem başlatılmadı")
+                        results.append(store.close_exited_people(date(2026, 11, 1)))
+                except Exception as exc:
+                    failures.append(exc)
+                    ready.set()
+
+            thread = threading.Thread(target=close_in_other_connection, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(ready.wait(5))
+                writer.connection.execute("BEGIN IMMEDIATE")
+                profiles = writer.employee_profiles()
+                profiles[str(person["id"])]["exit_date"] = "2026-12-01"
+                writer._write_setting("employee_profiles", profiles)
+                proceed.set()
+                self.assertTrue(attempted.wait(5))
+                writer.connection.commit()
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+                self.assertEqual(results, [[]])
+                self.assertTrue(writer.people()[0]["active"])
+            finally:
+                writer.connection.rollback()
+                proceed.set()
+                thread.join(10)
+
+    def test_balance_opening_history_records_both_values_and_rolls_back(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as store:
+            person = store.add_person("Bakiye Testi")
+            store.save_balance_opening(person["id"], 2026, 5, 2)
+            store.save_balance_opening(person["id"], 2026, 6, 3.5)
+            records = store.change_history(action="balance.opening")
+            self.assertEqual(
+                [(entry["details"]["previous_overtime_hours"], entry["details"]["overtime_hours"])
+                 for entry in records], [(2.0, 3.5), (None, 2.0)],
+            )
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_balance_opening(person["id"], 2026, 7, 4)
+            self.assertEqual(store.balance_openings(2026)[person["id"]],
+                             {"annual_leave_days": 6.0, "overtime_hours": 3.5})
+            self.assertEqual(len(store.change_history(action="balance.opening")), 2)
+
+    def test_balance_history_reads_previous_value_after_competing_writer_commits(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as writer:
+            person = writer.add_person("Eşzamanlı Bakiye Testi")
+            writer.save_balance_opening(person["id"], 2026, 5, 2)
+            ready, proceed, attempted = threading.Event(), threading.Event(), threading.Event()
+            failures = []
+
+            def save_in_other_connection():
+                try:
+                    with Store(path) as store:
+                        def trace(sql):
+                            if sql.startswith("BEGIN IMMEDIATE") or sql.startswith("INSERT INTO employee_balance_openings"):
+                                attempted.set()
+                        store.connection.set_trace_callback(trace)
+                        ready.set()
+                        if not proceed.wait(5):
+                            raise AssertionError("İkinci kayıt başlatılmadı")
+                        store.save_balance_opening(person["id"], 2026, 7, 9)
+                except Exception as exc:
+                    failures.append(exc)
+                    ready.set()
+
+            with patch.object(Store, "_backup_before_change"):
+                thread = threading.Thread(target=save_in_other_connection, daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(ready.wait(5))
+                    self.assertFalse(failures)
+                    writer.connection.execute("BEGIN IMMEDIATE")
+                    writer.connection.execute(
+                        "UPDATE employee_balance_openings SET annual_leave_days=10, overtime_hours=8 "
+                        "WHERE employee_id=? AND year=2026", (person["id"],),
+                    )
+                    proceed.set()
+                    self.assertTrue(attempted.wait(5))
+                    writer.connection.commit()
+                finally:
+                    writer.connection.rollback()
+                    proceed.set()
+                    thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(failures)
+            detail = writer.change_history(action="balance.opening")[0]["details"]
+            self.assertEqual((detail["previous_annual_leave_days"], detail["previous_overtime_hours"]), (10, 8))
+            self.assertEqual((detail["annual_leave_days"], detail["overtime_hours"]), (7, 9))
+
     def test_schedule_and_attendance_empty_states_offer_accessible_recovery(self):
         status, _, html = self.request("/")
         self.assertEqual(status, 200)
@@ -74,6 +2011,143 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(b'data-empty-action="clear-filters"', script)
         self.assertIn(b"function captureViewContext", script)
         self.assertIn(b"function restoreViewContext", script)
+
+    def test_startup_profile_is_bounded_private_and_recorded_once(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as store, store.connection:
+            store._write_setting("startup_performance", [{"old": index} for index in range(20)])
+        ticks = iter([1.0, 1.1, 1.3, 1.4, 1.7, 2.2])
+        profiler = main.StartupProfiler(clock=lambda: next(ticks))
+        for stage in ("server", "interface_import", "mobile", "window"):
+            profiler.mark(stage)
+        profiler.record(path)
+        profiler.record(path)
+        status, result = self.json_request("/api/diagnostics/errors")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(result["startup"]), 20)
+        sample = result["startup"][-1]
+        self.assertEqual(sample["total_ms"], 1200)
+        self.assertEqual(sample["stages_ms"], {
+            "server": 100, "interface_import": 200, "mobile": 100, "window": 300, "page_loaded": 500,
+        })
+        self.assertEqual(set(sample), {"id", "at", "version", "stages_ms", "total_ms"})
+        self.assertNotIn(str(path), json.dumps(sample))
+
+    def test_startup_profile_includes_module_loading_in_total(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        ticks = iter([1.0, 2.0])
+        profiler = main.StartupProfiler(clock=lambda: next(ticks), module_import_seconds=0.125)
+        self.assertTrue(profiler.record(path))
+        with Store(path) as store:
+            sample = store._setting("startup_performance", [])[-1]
+        self.assertEqual(sample["stages_ms"], {"modules": 125, "page_loaded": 1000})
+        self.assertEqual(sample["total_ms"], 1125)
+        self.assertGreaterEqual(main._MODULE_IMPORT_SECONDS, 0)
+
+    def test_startup_initialization_is_recorded_before_or_after_page_load(self):
+        for first in ("initialization", "page"):
+            with self.subTest(first=first):
+                path = Path(self.temp.name) / f"startup-{first}.sqlite3"
+                ticks = iter([1.0, 2.0, 3.0])
+                profiler = main.StartupProfiler(clock=lambda: next(ticks), module_import_seconds=0.125)
+                if first == "initialization":
+                    self.assertTrue(profiler.record_initialization(path, "complete"))
+                    self.assertTrue(profiler.record(path))
+                    expected = 1125
+                else:
+                    self.assertTrue(profiler.record(path))
+                    self.assertTrue(profiler.record_initialization(path, "partial"))
+                    expected = 2125
+                self.assertIsNone(profiler.record_initialization(path, "complete"))
+                with Store(path) as store:
+                    history = store._setting("startup_performance", [])
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["initialization"], {
+                    "total_ms": expected, "outcome": "complete" if first == "initialization" else "partial",
+                })
+                self.assertNotIn(str(path), json.dumps(history))
+
+    def test_startup_initialization_preserves_changed_or_invalid_history(self):
+        path = Path(self.temp.name) / "startup-history.sqlite3"
+        profiler = main.StartupProfiler(clock=lambda: 1)
+        self.assertTrue(profiler.record(path))
+        with Store(path) as store, store.connection:
+            store._write_setting("startup_performance", [{"other": "preserve"}])
+        with patch.object(main.sys, "stderr", StringIO()):
+            self.assertFalse(profiler.record_initialization(path, "partial"))
+        with Store(path) as store:
+            self.assertEqual(store._setting("startup_performance", []), [{"other": "preserve"}])
+        invalid = main.StartupProfiler(clock=lambda: 1)
+        with Store(path) as store, store.connection:
+            store._write_setting("startup_performance", {"invalid": True})
+        with patch.object(main.sys, "stderr", StringIO()):
+            self.assertFalse(invalid.record(path))
+        with Store(path) as store:
+            self.assertEqual(store._setting("startup_performance", None), {"invalid": True})
+        with self.assertRaises(ValueError):
+            main.StartupProfiler(clock=lambda: 1).record_initialization(path, "ready")
+
+    def test_startup_initialization_reports_storage_failure(self):
+        path = Path(self.temp.name) / "startup-failure.sqlite3"
+        for early in (True, False):
+            with self.subTest(early=early):
+                profiler = main.StartupProfiler(clock=lambda: 1)
+                output = StringIO()
+                if early:
+                    self.assertTrue(profiler.record_initialization(path, "partial"))
+                with patch("storage.Store", side_effect=sqlite3.OperationalError("sensitive path")), \
+                        patch.object(main.sys, "stderr", output):
+                    self.assertFalse(profiler.record(path))
+                if not early:
+                    self.assertFalse(profiler.record_initialization(path, "partial"))
+                self.assertIn("OperationalError", output.getvalue())
+                self.assertNotIn("sensitive path", output.getvalue())
+        profiler = main.StartupProfiler(clock=lambda: 1)
+        self.assertTrue(profiler.record(path))
+        with patch("storage.Store", side_effect=sqlite3.OperationalError("sensitive path")), \
+                patch.object(main.sys, "stderr", StringIO()) as output:
+            self.assertFalse(profiler.record_initialization(path, "partial"))
+        self.assertIn("OperationalError", output.getvalue())
+        self.assertNotIn("sensitive path", output.getvalue())
+
+    def test_startup_initialization_targets_its_own_sample(self):
+        path = Path(self.temp.name) / "startup-multiple.sqlite3"
+        first = main.StartupProfiler(clock=lambda: 1)
+        second = main.StartupProfiler(clock=lambda: 1)
+        self.assertTrue(first.record(path))
+        self.assertTrue(second.record(path))
+        self.assertTrue(first.record_initialization(path, "partial"))
+        self.assertTrue(second.record_initialization(path, "complete"))
+        with Store(path) as store:
+            history = store._setting("startup_performance", [])
+        self.assertEqual([sample["id"] for sample in history], [first.sample_id, second.sample_id])
+        self.assertEqual([sample["initialization"]["outcome"] for sample in history], ["partial", "complete"])
+
+    def test_startup_profile_failure_is_not_overwritten_by_later_success(self):
+        self.server.startup_profile_status_lock = threading.Lock()
+        self.server.startup_profile_status = "pending"
+        main._update_startup_profile_status(self.server, False)
+        main._update_startup_profile_status(self.server, True)
+        main._update_startup_profile_status(self.server, None)
+        self.assertEqual(self.server.startup_profile_status, "failed")
+
+    def test_startup_profile_reports_storage_failure_without_details(self):
+        profiler = main.StartupProfiler(clock=lambda: 1)
+        output = StringIO()
+        with patch("storage.Store", side_effect=sqlite3.OperationalError("sensitive path")), \
+                patch.object(main.sys, "stderr", output):
+            self.assertFalse(profiler.record(Path(self.temp.name) / "data.sqlite3"))
+        self.assertIn("OperationalError", output.getvalue())
+        self.assertNotIn("sensitive path", output.getvalue())
+
+    def test_startup_profile_preserves_invalid_existing_history(self):
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as store, store.connection:
+            store._write_setting("startup_performance", {"unexpected": "preserve"})
+        with patch.object(main.sys, "stderr", StringIO()):
+            self.assertFalse(main.StartupProfiler(clock=lambda: 1).record(path))
+        with Store(path) as store:
+            self.assertEqual(store._setting("startup_performance", None), {"unexpected": "preserve"})
 
     def test_default_data_file_migrates_legacy_state_into_application_folder(self):
         root = Path(self.temp.name)
@@ -151,6 +2225,548 @@ class ApplicationTests(unittest.TestCase):
         status, payload = self.json_request("/api/people", "POST", {"name": name})
         self.assertEqual(status, 201)
         return payload["person"]
+
+    def test_cost_scenarios_preserve_records_and_page_during_concurrent_saves(self):
+        import operations
+
+        scenario = {"name": "Yeni", "rates": {}, "hours_per_month": 225,
+                    "overtime_multiplier": 1.5, "holiday_multiplier": 2}
+        with Store(self.server.data_path) as store:
+            operations.initialize(store.connection)
+            with store.connection:
+                store.connection.executemany(
+                    "INSERT INTO operations_cost_scenarios(id,month,name,payload,created_at) VALUES (?,?,?,?,?)",
+                    [(f"existing-{i}", "2026-11", f"Senaryo {i}",
+                      json.dumps({key: value for key, value in scenario.items() if key != "name"}),
+                      f"2026-01-01T00:00:{i % 60:02d}+00:00") for i in range(99)],
+                )
+        barrier = threading.Barrier(2)
+
+        def save():
+            barrier.wait(timeout=10)
+            return self.json_request("/api/operations/cost", "POST", {"month": "2026-11", "scenario": scenario})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: save(), range(2)))
+        self.assertEqual(sorted(status for status, _ in results), [200, 200])
+        seen = []
+        cursor = ""
+        while True:
+            path = "/api/operations/cost?" + urlencode({"month": "2026-11", "before": cursor})
+            status, listing = self.json_request(path)
+            self.assertEqual(status, 200)
+            self.assertLessEqual(len(listing["scenarios"]), 20)
+            seen.extend(item["id"] for item in listing["scenarios"])
+            cursor = listing["next_before"]
+            if not cursor:
+                break
+        with Store(self.server.data_path) as store:
+            ids = {row[0] for row in store.connection.execute("SELECT id FROM operations_cost_scenarios")}
+        self.assertEqual(len(ids), 101)
+        self.assertTrue({f"existing-{i}" for i in range(99)} <= ids)
+        self.assertEqual(len(seen), len(ids))
+        self.assertEqual(set(seen), ids)
+        status, filtered = self.json_request(
+            "/api/operations/cost?" + urlencode({"month": "2026-11", "scenario_month": "2026-11"}),
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(filtered["scenarios"])
+        self.assertTrue(all(item["month"] == "2026-11" for item in filtered["scenarios"]))
+        status, error = self.json_request("/api/operations/cost?month=2026-11&before=missing")
+        self.assertEqual(status, 400)
+        self.assertIn("bulunamadı", error["error"])
+        with patch("storage.SCHEMA_VERSION", 9), self.assertRaisesRegex(ValueError, "daha yenidir"):
+            Store(self.server.data_path)
+        with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual({row[0] for row in connection.execute("SELECT id FROM operations_cost_scenarios")}, ids)
+            connection.execute("PRAGMA user_version=9")
+        with Store(self.server.data_path) as upgraded:
+            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual({row[0] for row in upgraded.connection.execute("SELECT id FROM operations_cost_scenarios")}, ids)
+        status, preview = self.json_request("/api/operations/cost", "POST", {
+            "month": "2026-11", **{key: value for key, value in scenario.items() if key != "name"},
+        })
+        self.assertEqual(status, 200, preview)
+        self.assertTrue(preview["estimate_only"])
+
+    def test_schedule_scenarios_persist_separately_and_preserve_live_plan(self):
+        person = self.add_person("Senaryo Personeli")
+        entry = {"row_id": "scenario-person", "employee_id": person["id"], "section": "MARKET",
+                 "slot": 1, "days": {"2026-11-02": {"kind": "work", "start": "09:00", "end": "17:00"}}}
+        with Store(self.server.data_path) as store:
+            live = store.schedule_month("2026-11")
+        saved = []
+        for name in ("İlk seçenek", "İkinci seçenek"):
+            status, result = self.json_request("/api/schedule/scenarios", "POST", {
+                "month": "2026-11", "name": name, "entries": [entry],
+            })
+            self.assertEqual(status, 201, result)
+            saved.append(result["scenario"])
+        self.assertNotEqual(saved[0]["id"], saved[1]["id"])
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-11")[1]["scenarios"], saved)
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-12")[1]["scenarios"], [])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-11"), live)
+        status, _ = self.json_request("/api/schedule/scenarios/delete", "POST", {
+            "month": "2026-11", "id": saved[0]["id"],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-11")[1]["scenarios"], saved[1:])
+        self.assertEqual(self.json_request("/api/schedule/scenarios/delete", "POST", {
+            "month": "2026-11", "id": saved[0]["id"],
+        })[0], 400)
+
+    def test_user_management_rechecks_manager_session_under_write_lock(self):
+        import operations
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT", {
+            "username": "Operator", "password": "abcdef", "role": "operator",
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        original_authorizer = operations._manager_authorizer
+        def revoke_inside_transaction(handler, store):
+            check = original_authorizer(handler, store)
+            def authorize():
+                if store.connection.in_transaction:
+                    handler.server.sessions.clear()
+                check()
+            return authorize
+        for path, method, payload in (
+            ("/api/users", "PUT", {"username": "Operator", "password": "", "role": "viewer"}),
+            ("/api/users/delete", "POST", {"username": "Operator"}),
+        ):
+            status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+                "username": "Admin", "password": "abcdef",
+            })
+            self.assertEqual(status, 200)
+            with Store(self.server.data_path) as store:
+                before, history = store._user_records(), store.change_history(action="settings.users")
+            with patch("operations._manager_authorizer", side_effect=revoke_inside_transaction):
+                status, result, _ = self.cookie_request(path, method, payload, cookie=admin)
+            self.assertEqual(status, 400, result)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store._user_records(), before)
+                self.assertEqual(store.change_history(action="settings.users"), history)
+
+    def test_user_admin_confirmation_uses_current_role_under_lock(self):
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT", {
+            "username": "Diğer", "password": "abcdef", "role": "admin", "confirm_admin": True,
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        original_save_user = Store.save_user
+        def concurrent_demotion(store, *args, **kwargs):
+            with Store(self.server.data_path) as other:
+                original_save_user(other, "Diğer", "", "viewer")
+            return original_save_user(store, *args, **kwargs)
+        with patch.object(Store, "save_user", concurrent_demotion):
+            status, result, _ = self.cookie_request("/api/users", "PUT", {
+                "username": "Diğer", "password": "", "role": "admin",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("ayrıca onaylayın", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(next(user["role"] for user in store.users() if user["username"] == "Diğer"), "viewer")
+
+    def test_initial_user_creation_rejects_concurrent_existing_account(self):
+        original_save_user = Store.save_user
+        def concurrent_initial_user(store, *args, **kwargs):
+            with Store(self.server.data_path) as other:
+                original_save_user(other, "İlk Yönetici", "abcdef", "admin")
+            return original_save_user(store, *args, **kwargs)
+        with patch.object(Store, "save_user", concurrent_initial_user):
+            status, result, _ = self.cookie_request("/api/users", "PUT", {
+                "username": "İkinci Yönetici", "password": "abcdef", "role": "admin",
+            })
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual([user["username"] for user in store.users()], ["İlk Yönetici"])
+
+    def test_permission_change_rechecks_manager_session_under_write_lock(self):
+        import operations
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT", {
+            "username": "Operator", "password": "abcdef", "role": "operator",
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        original_authorizer = operations._manager_authorizer
+        def revoke_inside_transaction(handler, store):
+            check = original_authorizer(handler, store)
+            def authorize():
+                if store.connection.in_transaction:
+                    handler.server.sessions.clear()
+                check()
+            return authorize
+        payload = {"username": "Operator", "permissions": ["schedule.write"], "confirm_sensitive": False}
+        with patch("operations._manager_authorizer", side_effect=revoke_inside_transaction):
+            status, result, _ = self.cookie_request("/api/access/permissions", "PUT", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            operator = next(user for user in store._user_records() if user["username"] == "Operator")
+            self.assertEqual(operator.get("permissions", []), [])
+            self.assertEqual(store.change_history(action="access.permissions"), [])
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request("/api/access/permissions", "PUT", payload, cookie=admin)[0], 200)
+
+    def test_portal_link_rechecks_live_session_under_write_lock(self):
+        import operations
+        employee = self.add_person("Bağlantı testi")["id"]
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_authorizer = operations._session_authorizer
+        def revoke_inside_transaction(handler, store, permission=None):
+            check = original_authorizer(handler, store, permission)
+            def authorize():
+                if store.connection.in_transaction:
+                    handler.server.sessions.clear()
+                check()
+            return authorize
+        with patch("operations._session_authorizer", side_effect=revoke_inside_transaction):
+            status, result, _ = self.cookie_request("/api/access/portal-links", "POST", {
+                "employee_id": employee, "days": 1,
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM portal_tokens").fetchone()[0], 0)
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/access/portal-links", "POST", {
+            "employee_id": employee, "days": 1,
+        }, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_announcement_revoked_session_after_backup_preserves_records(self):
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        payload = {"employee_id": None, "title": "Bilgi", "message": "Test", "days": 1}
+        original_backup = Store._backup_before_change
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        with patch.object(Store, "_backup_before_change", backup_then_revoke):
+            status, result, _ = self.cookie_request("/api/access/announcements", "POST", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM portal_announcements").fetchone()[0], 0)
+            self.assertEqual(store.change_history(action="access.portal.announcement"), [])
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/access/announcements", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        status, result, _ = self.cookie_request("/api/access/announcements/revoke", "POST", {
+            "id": result["id"],
+        }, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_schedule_scenario_writes_require_backup_and_live_permission(self):
+        create = {"month": "2026-11", "name": "Yedek testi", "entries": []}
+        root = "/api/schedule/scenarios"
+        status, created = self.json_request(root, "POST", create)
+        self.assertEqual(status, 201, created)
+        delete = {"month": create["month"], "id": created["scenario"]["id"]}
+        for route, payload in ((root, create), (root + "/delete", delete)):
+            before = self.json_request(root + "?month=2026-11")[1]["scenarios"]
+            with Store(self.server.data_path) as store:
+                history_before = len(store.change_history(action="schedule.scenario"))
+            with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                self.assertEqual(self.json_request(route, "POST", payload)[0], 500)
+            authorization = Mock(side_effect=[None, ValueError("işlem yetkisi değişti")])
+            with patch("operations._session_authorizer", return_value=authorization):
+                with patch.object(Store, "_backup_before_change"):
+                    self.assertEqual(self.json_request(route, "POST", payload)[0], 400)
+            self.assertEqual(authorization.call_count, 2)
+            self.assertEqual(self.json_request(root + "?month=2026-11")[1]["scenarios"], before)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(len(store.change_history(action="schedule.scenario")), history_before)
+        self.assertEqual(self.json_request(root + "/delete", "POST", delete)[0], 200)
+
+    def test_schedule_scenario_rejects_revoked_session_after_backup(self):
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT", {
+            "username": "Operator", "password": "abcdef", "role": "operator",
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/access/permissions", "PUT", {
+            "username": "Operator", "permissions": ["schedule.write"], "confirm_sensitive": True,
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        status, _, operator = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Operator", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        payload = {"month": "2026-11", "name": "Oturum testi", "entries": []}
+        with patch.object(Store, "_backup_before_change", backup_then_revoke):
+            status, result, _ = self.cookie_request("/api/schedule/scenarios", "POST", payload, cookie=operator)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturum", result["error"].lower())
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("schedule_scenarios:2026-11", []), [])
+            self.assertEqual(store.change_history(action="schedule.scenario"), [])
+        status, _, operator = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Operator", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/schedule/scenarios", "POST", payload, cookie=operator)
+        self.assertEqual(status, 201, result)
+        status, result, _ = self.cookie_request("/api/schedule/scenarios/delete", "POST", {
+            "month": "2026-11", "id": result["scenario"]["id"],
+        }, cookie=operator)
+        self.assertEqual(status, 200, result)
+
+    def test_schedule_scenario_objectives_compare_explicit_metrics_without_writes(self):
+        first = self.add_person("Düşük Ücret")
+        second = self.add_person("Yüksek Ücret")
+        month = "2026-11"
+        def shift(row_id, person, slot, days):
+            return {"row_id": row_id, "employee_id": person["id"], "section": "MARKET", "slot": slot,
+                    "days": days}
+
+        candidates = [
+            ("Düşük maliyet, yüksek gece yükü", [
+                shift("a-first", first, 1, {
+                    "2026-11-02": {"kind": "work", "start": "22:00", "end": "06:00"},
+                    "2026-11-03": {"kind": "work", "start": "22:00", "end": "06:00"},
+                }),
+                shift("a-second", second, 2, {
+                    "2026-11-02": {"kind": "work", "start": "09:00", "end": "17:00"},
+                }),
+            ]),
+            ("Yüksek maliyet, dengeli gece yükü", [
+                shift("b-first", first, 1, {
+                    "2026-11-02": {"kind": "work", "start": "22:00", "end": "06:00"},
+                    "2026-11-03": {"kind": "work", "start": "09:00", "end": "17:00"},
+                }),
+                shift("b-second", second, 2, {
+                    "2026-11-02": {"kind": "work", "start": "22:00", "end": "06:00"},
+                    "2026-11-03": {"kind": "work", "start": "09:00", "end": "17:00"},
+                }),
+            ]),
+        ]
+        for name, entries in candidates:
+            status, result = self.json_request("/api/schedule/scenarios", "POST", {
+                "month": month, "name": name, "entries": entries,
+            })
+            self.assertEqual(status, 201, result)
+        status, _ = self.json_request("/api/compliance-settings", "PUT", {
+            "min_staffing": {"MARKET": 1},
+        })
+        self.assertEqual(status, 200)
+        cost_input = {
+            "month": month,
+            "scenario": {
+                "name": "Kullanıcı varsayımları",
+                "rates": {
+                    str(first["id"]): {"basis": "hourly", "amount": 100},
+                    str(second["id"]): {"basis": "hourly", "amount": 200},
+                },
+                "hours_per_month": 225, "overtime_multiplier": 1.5, "holiday_multiplier": 2,
+            },
+        }
+        status, _ = self.json_request("/api/operations/cost", "POST", cost_input)
+        self.assertEqual(status, 200)
+        with Store(self.server.data_path) as store:
+            import schedule_scenarios
+            live_plan = store.schedule_month(month)
+            history_count = store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0]
+            scenario_count = len(schedule_scenarios.list_scenarios(store, month))
+            cost_count = store.connection.execute("SELECT COUNT(*) FROM operations_cost_scenarios").fetchone()[0]
+            cost_id = store.connection.execute(
+                "SELECT id FROM operations_cost_scenarios WHERE month=?", (month,),
+            ).fetchone()["id"]
+        path = "/api/schedule/scenarios/evaluate?" + urlencode({
+            "month": month, "cost_scenario_id": cost_id,
+        })
+        status, result = self.json_request(path)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["pareto_available"])
+        self.assertIn("gerçek bordro", result["notice"])
+        self.assertIn("yalnız o senaryoda vardiyası olan kişileri", result["notice"])
+        self.assertIn("kişiler senaryolar arasında değişebilir", result["notice"])
+        scenarios = {item["name"]: item for item in result["candidates"]}
+        low = scenarios["Düşük maliyet, yüksek gece yükü"]
+        balanced = scenarios["Yüksek maliyet, dengeli gece yükü"]
+        self.assertTrue(low["rankable"] and balanced["rankable"])
+        self.assertTrue(low["pareto"] and balanced["pareto"])
+        self.assertLess(low["cost_estimate"], balanced["cost_estimate"])
+        self.assertGreater(low["fairness_spread"], balanced["fairness_spread"])
+        self.assertTrue(all(item["coverage_configured"] for item in result["candidates"]))
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month(month), live_plan)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0],
+                             history_count)
+            import schedule_scenarios
+            self.assertEqual(len(schedule_scenarios.list_scenarios(store, month)), scenario_count)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM operations_cost_scenarios").fetchone()[0],
+                             cost_count)
+        incomplete = {
+            "month": month,
+            "scenario": {
+                "name": "Eksik ücret girdisi",
+                "rates": {str(first["id"]): {"basis": "hourly", "amount": 100}},
+                "hours_per_month": 225, "overtime_multiplier": 1.5, "holiday_multiplier": 2,
+            },
+        }
+        status, _ = self.json_request("/api/operations/cost", "POST", incomplete)
+        self.assertEqual(status, 200)
+        with Store(self.server.data_path) as store:
+            incomplete_id = store.connection.execute(
+                "SELECT id FROM operations_cost_scenarios WHERE name='Eksik ücret girdisi'",
+            ).fetchone()["id"]
+        missing_path = "/api/schedule/scenarios/evaluate?" + urlencode({
+            "month": month, "cost_scenario_id": incomplete_id,
+        })
+        status, missing_result = self.json_request(missing_path)
+        self.assertEqual(status, 200, missing_result)
+        self.assertFalse(missing_result["pareto_available"])
+        self.assertTrue(any(item["missing_rates"] for item in missing_result["candidates"]))
+        self.assertTrue(any("kapsamıyor" in reason for reason in missing_result["reasons"]))
+
+    def test_scenario_objective_evaluation_is_admin_only(self):
+        _, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Yönetici", "password": "gizli123", "role": "admin",
+        })
+        self.assertEqual(self.cookie_request("/api/users", "PUT", {
+            "username": "İzleyici", "password": "gizli123", "role": "viewer",
+        }, cookie=admin)[0], 200)
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST", {
+            "username": "İzleyici", "password": "gizli123",
+        })
+        status, result, _ = self.cookie_request(
+            "/api/schedule/scenarios/evaluate?month=2026-11&cost_scenario_id=" + ("a" * 24),
+            cookie=viewer,
+        )
+        self.assertEqual(status, 403, result)
+
+    def test_schedule_scenario_history_links_creation_and_deletion_without_plan_content(self):
+        import schedule_scenarios
+
+        person = self.add_person("Senaryo Kişisi")
+        payload = {"month": "2026-11", "name": "Özel senaryo adı", "entries": [{
+            "row_id": "row-a", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+            "days": {"2026-11-02": {"kind": "work", "start": "09:00", "end": "17:00"}},
+        }]}
+        with Store(self.server.data_path) as store:
+            item = schedule_scenarios.create_scenario(store, payload)
+            schedule_scenarios.delete_scenario(store, {"month": "2026-11", "id": item["id"]})
+            events = store.change_history(action="schedule.scenario.")
+            by_action = {event["action"]: event["details"] for event in events}
+            self.assertEqual(by_action["schedule.scenario.create"], {
+                "month": "2026-11", "scenario_id": item["id"], "previous_rows": None, "rows": 1,
+            })
+            self.assertEqual(by_action["schedule.scenario.delete"], {
+                "month": "2026-11", "scenario_id": item["id"], "previous_rows": 1, "rows": None,
+            })
+            self.assertNotIn("Özel senaryo adı", json.dumps(by_action, ensure_ascii=False))
+
+    def test_schedule_scenarios_concurrent_limit_and_transaction_rollback(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import schedule_scenarios
+
+        payload = {"month": "2026-11", "name": "Eşzamanlı", "entries": []}
+
+        def create(_):
+            with Store(self.server.data_path) as store:
+                return schedule_scenarios.create_scenario(store, payload)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            created = list(executor.map(create, range(20)))
+        self.assertEqual(len({item["id"] for item in created}), 20)
+        with Store(self.server.data_path) as store:
+            saved = schedule_scenarios.list_scenarios(store, "2026-11")
+            self.assertEqual(len(saved), 20)
+            with self.assertRaisesRegex(ValueError, "en fazla 20"):
+                schedule_scenarios.create_scenario(store, payload)
+            self.assertEqual(schedule_scenarios.list_scenarios(store, "2026-11"), saved)
+            with patch.object(store, "record_change", side_effect=sqlite3.OperationalError("audit failure")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    schedule_scenarios.delete_scenario(store, {"month": "2026-11", "id": saved[0]["id"]})
+            self.assertEqual(schedule_scenarios.list_scenarios(store, "2026-11"), saved)
+
+    def test_schedule_scenarios_rollback_after_process_termination(self):
+        import sys
+        import schedule_scenarios
+
+        payload = {"month": "2026-11", "name": "Kalan", "entries": []}
+        with Store(self.server.data_path) as store:
+            original = schedule_scenarios.create_scenario(store, payload)
+            history_count = store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0]
+        code = """
+import os, sys
+from storage import Store
+import schedule_scenarios
+with Store(sys.argv[1]) as store:
+    store.record_change = lambda *args, **kwargs: os._exit(23)
+    schedule_scenarios.create_scenario(store, {"month": "2026-11", "name": "Yarım", "entries": []})
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", code, str(self.server.data_path)],
+                               cwd=Path(__file__).resolve().parents[1], timeout=30)
+        self.assertEqual(child.returncode, 23)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(schedule_scenarios.list_scenarios(store, "2026-11"), [original])
+            self.assertEqual(store.connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0], history_count)
+
+    def test_schedule_scenarios_reject_invalid_entries_and_preserve_corrupt_history(self):
+        person = self.add_person("Senaryo Doğrulama")
+        invalid = {"row_id": "invalid", "employee_id": person["id"], "section": "MARKET",
+                   "days": {"2026-11-02": {"kind": "work", "start": "25:00", "end": "17:00"}}}
+        status, _ = self.json_request("/api/schedule/scenarios", "POST", {
+            "month": "2026-11", "name": "Geçersiz", "entries": [invalid],
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-11")[1]["scenarios"], [])
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("schedule_scenarios:2026-11", {"invalid": "preserve"})
+        self.assertEqual(self.json_request("/api/schedule/scenarios", "POST", {
+            "month": "2026-11", "name": "Koruma", "entries": [],
+        })[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("schedule_scenarios:2026-11", None), {"invalid": "preserve"})
+        for raw in ('{bad json', json.dumps([{
+            "id": "a" * 32, "name": "Bozuk", "created_at": "2026-01-01",
+            "entries": [{"row_id": "r", "days": {"2026-11-02": None}}],
+        }])):
+            with Store(self.server.data_path) as store, store.connection:
+                store.connection.execute(
+                    "UPDATE app_settings SET payload=? WHERE name=?", (raw, "schedule_scenarios:2026-11"))
+            for path, method, payload in (
+                ("/api/schedule/scenarios?month=2026-11", "GET", None),
+                ("/api/schedule/scenarios", "POST", {"month": "2026-11", "name": "Yeni", "entries": []}),
+                ("/api/schedule/scenarios/delete", "POST", {"month": "2026-11", "id": "a" * 32}),
+            ):
+                self.assertEqual(self.json_request(path, method, payload)[0], 400)
+            with Store(self.server.data_path) as store:
+                row = store.connection.execute(
+                    "SELECT payload FROM app_settings WHERE name=?", ("schedule_scenarios:2026-11",)).fetchone()
+                self.assertEqual(row["payload"], raw)
 
     def test_hourly_day_read_endpoints_preserve_saved_schedule_revision_and_cells(self):
         person = self.add_person("Saatlik Görünüm Personeli")
@@ -682,6 +3298,55 @@ class ApplicationTests(unittest.TestCase):
         body.update(end="2026-11-02", category="G")
         self.assertEqual(self.json_request("/api/forms/preview", "POST", body)[0], 400)
 
+    def test_form_template_history_and_atomic_failure(self):
+        doc = Document()
+        doc.add_paragraph("Sentetik içerik")
+        stream = BytesIO()
+        doc.save(stream)
+        payload = {"id": "", "name": "Özel sentetik ad", "category": "G", "filename": "test.docx",
+                   "content": base64.b64encode(stream.getvalue()).decode()}
+        status, saved = self.json_request("/api/forms", "POST", payload)
+        self.assertEqual(status, 200, saved)
+        form_id = saved["id"]
+        updated = {**payload, "id": form_id, "name": "Başka özel ad", "category": "S"}
+        self.assertEqual(self.json_request("/api/forms", "POST", updated)[0], 200)
+        self.assertEqual(self.json_request("/api/forms/status", "POST", {
+            "id": form_id, "status": "active"})[0], 200)
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="form_template")
+        saved_changes = [entry["details"] for entry in history if entry["action"] == "form_template.save"]
+        self.assertEqual(saved_changes[1]["before"], None)
+        self.assertEqual(saved_changes[1]["after"]["status"], "draft")
+        self.assertEqual(saved_changes[0]["before"]["category"], "G")
+        self.assertEqual(saved_changes[0]["after"]["category"], "S")
+        self.assertTrue(saved_changes[0]["name_changed"])
+        self.assertFalse(saved_changes[0]["content_changed"])
+        status_change = next(entry["details"] for entry in history if entry["action"] == "form_template.status")
+        self.assertEqual((status_change["before"]["status"], status_change["after"]["status"]),
+                         ("draft", "active"))
+        serialized = json.dumps(history, ensure_ascii=False)
+        self.assertNotIn("Özel sentetik ad", serialized)
+        self.assertNotIn("Sentetik içerik", serialized)
+
+        with patch.object(Store, "record_change", side_effect=RuntimeError("sentetik geçmiş hatası")):
+            self.assertEqual(self.json_request("/api/forms", "POST", payload)[0], 500)
+            self.assertEqual(self.json_request("/api/forms", "POST", {**updated, "category": "G"})[0], 500)
+            self.assertEqual(self.json_request("/api/forms/status", "POST", {
+                "id": form_id, "status": "retired"})[0], 500)
+            self.assertEqual(self.json_request("/api/forms/delete", "POST", {"id": form_id})[0], 500)
+        with Store(self.server.data_path) as store:
+            row = store.connection.execute(
+                "SELECT name, category, status FROM form_templates WHERE id=?", (form_id,)).fetchone()
+            self.assertEqual(tuple(row), ("Başka özel ad", "S", "active"))
+            self.assertEqual(len(store.change_history(action="form_template")), len(history))
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM form_templates WHERE name=?", (payload["name"],)).fetchone()[0], 0)
+        self.assertEqual(self.json_request("/api/forms/delete", "POST", {"id": form_id})[0], 200)
+        with Store(self.server.data_path) as store:
+            deletion = store.change_history(action="form_template.delete")[0]["details"]
+        self.assertEqual(deletion["before"]["status"], "active")
+        self.assertIsNone(deletion["after"])
+
     def test_form_settings_add_replace_delete_and_split_run(self):
         person = self.add_person()
         doc = Document()
@@ -928,6 +3593,101 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         restore["expected_revision"] = restored["revision"]
         self.assertEqual(self.json_request("/api/archive/restore", "POST", restore)[0], 400)
+
+    def test_period_lock_rechecks_authorization_and_archive_under_write_lock(self):
+        person = self.add_person()
+        month = "2026-10"
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": month, "revision": "", "entries": [{
+                "row_id": "period-lock-race", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        calls = []
+        def authorizer(handler, store):
+            def authorize():
+                calls.append(store.connection.in_transaction)
+                if len(calls) == 2:
+                    raise ValueError("Oturum iptal edildi.")
+            return authorize
+        with patch("operations._manager_authorizer", side_effect=authorizer):
+            status, result = self.json_request("/api/archive/period-lock", "POST", {
+                "month": month, "locked": True,
+            })
+        self.assertEqual(status, 400, result)
+        self.assertEqual(calls, [False, True])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.locked_periods(), [])
+            self.assertEqual(store.change_history(action="archive.period_lock"), [])
+
+        original_backup = Store._backup_before_change
+        def delete_after_backup(store):
+            original_backup(store)
+            with Store(self.server.data_path) as other, other.connection:
+                other.connection.execute("DELETE FROM schedule_months WHERE period=?", (month,))
+        with patch.object(Store, "_backup_before_change", delete_after_backup):
+            status, result = self.json_request("/api/archive/period-lock", "POST", {
+                "month": month, "locked": True,
+            })
+        self.assertEqual(status, 400, result)
+        self.assertIn("arşiv kaydı bulunamadı", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.locked_periods(), [])
+            self.assertEqual(store.change_history(action="archive.period_lock"), [])
+
+    def test_invalid_locked_period_list_blocks_edits_and_preserves_original(self):
+        with Store(self.server.data_path) as store:
+            for payload in ('{}', '"2026-10"', '["2026-10",123]',
+                            '["2026-10","2026-10"]', '["2026-13"]', '['):
+                with self.subTest(payload=payload):
+                    with store.connection:
+                        store.connection.execute(
+                            "INSERT INTO app_settings(name,payload) VALUES('locked_periods',?) "
+                            "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", (payload,))
+                    with self.assertRaisesRegex(ValueError, "Kilitli dönem listesi"):
+                        store.assert_periods_unlocked(["2026-10"])
+                    with patch.object(store, "_backup_before_change"):
+                        with self.assertRaisesRegex(ValueError, "Kilitli dönem listesi"):
+                            store.set_period_locked("2026-10", True)
+                    stored = store.connection.execute(
+                        "SELECT payload FROM app_settings WHERE name='locked_periods'").fetchone()[0]
+                    self.assertEqual(stored, payload)
+
+    def test_period_lock_rejects_revoked_manager_and_accepts_live_session(self):
+        person = self.add_person()
+        month = "2026-10"
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": month, "revision": "", "entries": [{
+                "row_id": "period-lock-manager", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        payload = {"month": month, "locked": True}
+        with patch.object(Store, "_backup_before_change", backup_then_revoke):
+            status, result, _ = self.cookie_request("/api/archive/period-lock", "POST", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu artık geçerli değil", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.locked_periods(), [])
+            self.assertEqual(store.change_history(action="archive.period_lock"), [])
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/archive/period-lock", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.locked_periods(), [month])
 
     def test_locked_period_rejects_edits_and_reopens_with_confirmation(self):
         person = self.add_person()
@@ -1434,6 +4194,769 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("birlikte", result["error"])
 
+    def test_holiday_save_rejects_stale_revision_without_overwriting(self):
+        import scheduling
+        first = [{"date": "2026-10-12", "kind": "public", "name": "Birinci"}]
+        second = [{"date": "2026-10-13", "kind": "public", "name": "İkinci"}]
+        try:
+            status, initial = self.json_request("/api/holidays?year=2026")
+            self.assertEqual(status, 200)
+            self.assertRegex(initial["revision"], r"^[a-f0-9]{64}$")
+            def save(items):
+                return self.json_request("/api/holidays", "PUT", {
+                    "holidays": items, "expected_revision": initial["revision"],
+                })
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(save, (first, second)))
+            self.assertEqual(sorted(status for status, _ in results), [200, 409])
+            success = next(body for status, body in results if status == 200)
+            conflict = next(body for status, body in results if status == 409)
+            self.assertIn("değişti", conflict["error"])
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store.custom_holidays(), success["custom"])
+            status, current = self.json_request("/api/holidays?year=2027")
+            self.assertEqual(current["revision"], success["revision"])
+            self.assertEqual(status, 200)
+            imported = [{"date": "2026-10-14", "kind": "eve", "name": "Aktarılan"}]
+            status, _ = self.json_request("/api/workspace/settings-import", "POST", {
+                "data": {"format": "vardiya-puantaj-ayarlar", "settings": {"custom_holidays": imported}},
+                "keys": ["custom_holidays"],
+            })
+            self.assertEqual(status, 200)
+            status, _ = self.json_request("/api/holidays", "PUT", {
+                "holidays": first, "expected_revision": success["revision"],
+            })
+            self.assertEqual(status, 409)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store.custom_holidays(), imported)
+            status, _ = self.json_request("/api/holidays", "PUT", {"holidays": [], "expected_revision": None})
+            self.assertEqual(status, 400)
+            status, _ = self.json_request("/api/holidays", "PUT", {"holidays": []})
+            self.assertEqual(status, 200)
+        finally:
+            scheduling.set_custom_holidays([])
+
+    def test_holiday_import_and_direct_save_keep_active_calendar_ordered(self):
+        import scheduling
+        first = [{"date": "2026-10-12", "kind": "public", "name": "Birinci"}]
+        second = [{"date": "2026-10-13", "kind": "public", "name": "İkinci"}]
+        original_set = scheduling.set_custom_holidays
+        first_saved, release_first, second_started, second_done = (threading.Event() for _ in range(4))
+
+        def delayed_set(items):
+            if items == first and not first_saved.is_set():
+                first_saved.set()
+                if not release_first.wait(5):
+                    raise TimeoutError("Sentetik tatil testi zaman aşımı")
+            original_set(items)
+
+        def import_second():
+            second_started.set()
+            try:
+                return self.json_request("/api/workspace/settings-import", "POST", {
+                    "data": {"format": "vardiya-puantaj-ayarlar", "settings": {"custom_holidays": second}},
+                    "keys": ["custom_holidays"],
+                })
+            finally:
+                second_done.set()
+
+        try:
+            with patch("scheduling.set_custom_holidays", side_effect=delayed_set), ThreadPoolExecutor(max_workers=2) as pool:
+                direct = pool.submit(self.json_request, "/api/holidays", "PUT", {"holidays": first})
+                try:
+                    self.assertTrue(first_saved.wait(5))
+                    imported = pool.submit(import_second)
+                    self.assertTrue(second_started.wait(5))
+                    self.assertFalse(second_done.wait(0.2))
+                finally:
+                    release_first.set()
+                self.assertEqual(direct.result(timeout=5)[0], 200)
+                self.assertEqual(imported.result(timeout=5)[0], 200)
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store.custom_holidays(), second)
+                self.assertEqual(scheduling.attendance_day_category(date(2026, 10, 12)), "weekday")
+                self.assertEqual(scheduling.attendance_day_category(date(2026, 10, 13)), "official")
+        finally:
+            original_set([])
+
+    def test_holiday_changes_record_previous_and_new_values_atomically(self):
+        first = [{"date": "2026-10-01", "kind": "public", "name": "İlk"}]
+        second = [{"date": "2026-10-01", "kind": "workday", "name": "Düzeltme"},
+                  {"date": "2026-10-02", "kind": "eve", "name": "Arife"}]
+        with Store(self.server.data_path) as store:
+            store.save_custom_holidays(first)
+            store.save_custom_holidays(second)
+            history = store.change_history(action="settings.holidays")
+            self.assertEqual(history[0]["details"], {"before": first, "after": second})
+            self.assertEqual(history[1]["details"], {"before": [], "after": first})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_custom_holidays([])
+            self.assertEqual(store.custom_holidays(), second)
+            self.assertEqual(store.change_history(action="settings.holidays"), history)
+
+    def test_holiday_changes_require_a_daily_backup_of_the_previous_calendar(self):
+        first = [{"date": "2026-10-01", "kind": "public", "name": "İlk"}]
+        second = [{"date": "2026-10-02", "kind": "eve", "name": "Arife"}]
+        with Store(self.server.data_path) as store:
+            with store.connection:
+                store._write_setting("custom_holidays", first)
+            backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+            with self.assertRaises(ValueError):
+                store.save_custom_holidays([{"date": "geçersiz"}])
+            self.assertFalse(backup.exists())
+            with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                with self.assertRaisesRegex(OSError, "yedek hatası"):
+                    store.save_custom_holidays(second)
+            self.assertEqual(store.custom_holidays(), first)
+            self.assertEqual(store.change_history(action="settings.holidays"), [])
+            store.save_custom_holidays(second)
+            with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as saved:
+                self.assertEqual(saved.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                payload = saved.execute("SELECT payload FROM app_settings WHERE name='custom_holidays'").fetchone()[0]
+                self.assertEqual(json.loads(payload), first)
+            self.assertEqual(store.custom_holidays(), second)
+
+    def test_handover_and_planning_writes_require_a_daily_backup(self):
+        existing = [{"id": "existing", "date": "2026-10-01", "text": "Eski not", "status": "open"}]
+        for case in ("add", "update", "planning"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                with Store(Path(directory) / "data.sqlite3") as store:
+                    with store.connection:
+                        store._write_setting("handover_notes", existing)
+                        store._write_setting("leave_request_settings", {"daily_limit": 5})
+                    if case == "add":
+                        operation = lambda: store.add_handover_note({"date": "2026-10-02", "text": "Yeni not"})
+                        key, before = "handover_notes", existing
+                    elif case == "update":
+                        operation = lambda: store.update_handover_note("existing", status="read")
+                        key, before = "handover_notes", existing
+                    else:
+                        operation = lambda: store.save_planning_settings({"daily_limit": 3, "skill_requirements": []})
+                        key, before = "leave_request_settings", {"daily_limit": 5}
+                    with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                        with self.assertRaisesRegex(OSError, "yedek hatası"):
+                            operation()
+                    self.assertEqual(store._setting(key, None), before)
+                    operation()
+                    backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+                    with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as saved:
+                        self.assertEqual(saved.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                        payload = saved.execute("SELECT payload FROM app_settings WHERE name=?", (key,)).fetchone()[0]
+                        self.assertEqual(json.loads(payload), before)
+                    self.assertNotEqual(store._setting(key, None), before)
+
+    def test_handover_rejects_unsafe_numeric_person_ids(self):
+        person = self.add_person("Güvenli personel")
+        base = {"date": "2026-10-10", "kind": "task", "section": "MARKET",
+                "shift": "Sabah", "assignee_id": person["id"], "due_date": "2026-10-10", "text": "Sayım"}
+        for unsafe in (2**53, 2**53 + 1):
+            with self.subTest(unsafe=unsafe):
+                status, result = self.json_request("/api/handover", "POST", {**base, "assignee_id": unsafe})
+                self.assertEqual(status, 400, result)
+                self.assertIn("Sorumlu personel seçimi geçersiz", result["error"])
+                status, result = self.json_request("/api/handover", "POST", {
+                    **base, "shift_link": {"row_id": "row", "employee_id": unsafe, "start": "08:00", "end": "16:00"},
+                })
+                self.assertEqual(status, 400, result)
+                self.assertIn("Vardiya bağlantısı geçersiz", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.handover_notes(), [])
+            self.assertEqual(store.change_history(action="handover.add"), [])
+            with store.connection:
+                store.connection.execute("INSERT INTO employees(id, name, active) VALUES (?, ?, 1)",
+                                         (2**53 - 1, "Güvenli sınır"))
+        status, result = self.json_request("/api/handover", "POST", {**base, "assignee_id": 2**53 - 1})
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.handover_notes()[0]["assignee_id"], 2**53 - 1)
+
+    def test_backup_verifies_copied_templates_before_removing_incomplete_marker(self):
+        for scenario in ("ok", "corrupt", "missing", "source_changed", "during_read"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "data.sqlite3"
+                with Store(path) as store:
+                    store.template_directory.mkdir()
+                    template = store.template_directory / "test.xlsx"
+                    template.write_bytes(b"synthetic-template")
+                    copy_templates = store._copy_templates
+                    def copy_then_change(source, destination, **kwargs):
+                        result = copy_templates(source, destination, **kwargs)
+                        if scenario == "corrupt":
+                            (destination / template.name).write_bytes(b"changed-template!!")
+                        elif scenario == "missing":
+                            (destination / template.name).unlink()
+                        elif scenario == "source_changed":
+                            template.write_bytes(b"new-template-content")
+                        return result
+                    digest = hashlib.file_digest
+                    def digest_then_change(stream, algorithm):
+                        result = digest(stream, algorithm)
+                        if scenario == "during_read" and Path(stream.name) == template:
+                            template.write_bytes(b"changed-during-verification")
+                        return result
+                    with patch.object(store, "_copy_templates", side_effect=copy_then_change), \
+                            patch("storage.hashlib.file_digest", side_effect=digest_then_change):
+                        if scenario == "ok":
+                            store._backup_before_change()
+                        else:
+                            with self.assertRaisesRegex(ValueError, "şablon|Şablon"):
+                                store._backup_before_change()
+                    backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+                    marker = backup.with_name(backup.name + ".incomplete")
+                    self.assertEqual(marker.exists(), scenario != "ok")
+                    self.assertEqual(store.connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                    if scenario != "ok":
+                        with self.assertRaisesRegex(ValueError, "tamamlanmamış"):
+                            store._backup_before_change()
+                    else:
+                        self.assertEqual((store._template_backup_path(backup) / template.name).read_bytes(),
+                                         template.read_bytes())
+
+    def test_backup_rejects_open_write_transaction_even_if_daily_backup_exists(self):
+        for existing in (False, True):
+            with self.subTest(existing_backup=existing), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "data.sqlite3"
+                with Store(path) as store:
+                    if existing:
+                        store._backup_before_change()
+                    store.connection.execute("INSERT INTO employees(name,active) VALUES('Kaydedilmemiş',1)")
+                    with patch.object(store, "_automatic_backup_lock", side_effect=AssertionError("kilide girildi")):
+                        for backup in (store._backup_before_change, lambda: store.create_backup("manual"),
+                                       lambda: store.create_backup("automatic")):
+                            with self.assertRaisesRegex(ValueError, "Açık işlem sırasında"):
+                                backup()
+                            self.assertTrue(store.connection.in_transaction)
+                            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM employees").fetchone()[0], 1)
+                    store.connection.rollback()
+                    self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM employees").fetchone()[0], 0)
+
+    def test_incomplete_automatic_backup_blocks_writes_and_restore(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Store(Path(directory) / "data.sqlite3") as store:
+                holidays = [{"date": "2026-10-01", "kind": "public", "name": "Sentetik"}]
+                with patch.object(store, "_copy_templates", side_effect=OSError("şablon kopyalanamadı")):
+                    with self.assertRaisesRegex(OSError, "şablon kopyalanamadı"):
+                        store.save_custom_holidays(holidays)
+                backup_id = f"automatic-{date.today().isoformat()}.sqlite3"
+                backup = store.backup_directory / backup_id
+                marker = backup.with_name(backup.name + ".incomplete")
+                self.assertTrue(marker.exists())
+                original = backup.read_bytes()
+                with self.assertRaisesRegex(ValueError, "tamamlanmamış"):
+                    store.save_custom_holidays(holidays)
+                with self.assertRaisesRegex(ValueError, "tamamlanmamış"):
+                    store.verify_backup(backup_id)
+                with self.assertRaisesRegex(ValueError, "tamamlanmamış"):
+                    store.restore_backup(backup_id)
+                self.assertEqual(backup.read_bytes(), original)
+                self.assertEqual(store.custom_holidays(), [])
+
+    def test_existing_template_backup_directory_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Store(Path(directory) / "data.sqlite3") as store:
+                backup_id = f"automatic-{date.today().isoformat()}.sqlite3"
+                templates = store.backup_directory / f"{backup_id}.templates"
+                templates.mkdir(parents=True)
+                existing = templates / "korunacak.xlsx"
+                existing.write_bytes(b"synthetic-template")
+                with self.assertRaises(FileExistsError):
+                    store.save_custom_holidays([{"date": "2026-10-01", "kind": "public", "name": "Sentetik"}])
+                self.assertEqual(existing.read_bytes(), b"synthetic-template")
+                self.assertTrue((store.backup_directory / f"{backup_id}.incomplete").exists())
+                self.assertEqual(store.custom_holidays(), [])
+
+    def test_changed_automatic_backup_is_rechecked_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with Store(Path(directory) / "data.sqlite3") as store:
+                first = [{"date": "2026-10-01", "kind": "public", "name": "İlk"}]
+                second = [{"date": "2026-10-02", "kind": "public", "name": "İkinci"}]
+                with patch.object(store, "_verify_backup_file", wraps=store._verify_backup_file) as verify:
+                    store.save_custom_holidays(first)
+                    store.save_custom_holidays(second)
+                    self.assertEqual(verify.call_count, 1)
+                    backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+                    original = backup.read_bytes()
+                    backup.write_bytes(b"bozuk" + original[5:])
+                    with self.assertRaisesRegex(ValueError, "Günlük yedek doğrulanamadı"):
+                        store.save_custom_holidays(first)
+                    self.assertEqual(verify.call_count, 2)
+                    self.assertEqual(store.custom_holidays(), second)
+                    self.assertEqual(backup.read_bytes(), b"bozuk" + original[5:])
+                backup.write_bytes(original)
+                verify_file = store._verify_backup_file
+                def change_during_verification(path):
+                    verify_file(path)
+                    path.write_bytes(original)
+                with patch.object(store, "_verify_backup_file", side_effect=change_during_verification):
+                    with self.assertRaisesRegex(ValueError, "doğrulama sırasında değişti"):
+                        store.save_custom_holidays(first)
+                self.assertEqual(store.custom_holidays(), second)
+
+    def test_recurring_tasks_backup_preserves_idempotent_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "data.sqlite3"
+            with Store(path) as store:
+                with store.connection:
+                    person_id = store.connection.execute(
+                        "INSERT INTO employees(name, active) VALUES (?, 1)", ("Sentetik sorumlu",)
+                    ).lastrowid
+                payload = {"request_id": "backup-recurring-test-2026", "repeat": "daily",
+                           "until": "2026-10-11", "task": {
+                               "date": "2026-10-10", "kind": "task", "section": "MARKET",
+                               "shift": "Sabah", "assignee_id": person_id,
+                               "due_date": "2026-10-10", "text": "Sayım"}}
+                backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+                with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    with self.assertRaisesRegex(OSError, "yedek hatası"):
+                        store.add_recurring_handover_tasks(payload)
+                self.assertEqual(store.handover_notes(), [])
+                self.assertEqual(store._handover_recurring_requests(), {})
+                result = store.add_recurring_handover_tasks(payload)
+                with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as saved:
+                    self.assertEqual(saved.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                    self.assertIsNone(saved.execute(
+                        "SELECT payload FROM app_settings WHERE name='handover_recurring_requests'").fetchone())
+                with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    replay = store.add_recurring_handover_tasks(payload)
+                self.assertEqual(replay, {"ids": result["ids"], "replayed": True})
+                before_notes = store.handover_notes()
+                calls = []
+                def revoked():
+                    calls.append(True)
+                    if len(calls) == 2:
+                        raise ValueError("Oturum iptal edildi")
+                with self.assertRaisesRegex(ValueError, "Oturum iptal edildi"):
+                    store.add_recurring_handover_tasks(payload, authorize=revoked)
+                self.assertEqual(len(calls), 2)
+                self.assertFalse(store.connection.in_transaction)
+                self.assertEqual(store.handover_notes(), before_notes)
+                registry = store._handover_recurring_requests()
+                with patch.object(store, "_handover_recurring_requests", side_effect=[registry, {}]):
+                    with self.assertRaisesRegex(ValueError, "işlem kaydı değişti"):
+                        store.add_recurring_handover_tasks(payload)
+                self.assertEqual(len(store.handover_notes()), 2)
+
+                concurrent_payload = {**payload, "request_id": "concurrent-backup-test-2026"}
+                def concurrent_completion():
+                    with Store(path) as other:
+                        other.add_recurring_handover_tasks(concurrent_payload)
+                    raise OSError("yedek hatası")
+                with patch.object(store, "_backup_before_change", side_effect=concurrent_completion):
+                    concurrent_replay = store.add_recurring_handover_tasks(concurrent_payload)
+                self.assertTrue(concurrent_replay["replayed"])
+                self.assertEqual(len(store.handover_notes()), 4)
+
+    def test_handover_template_changes_require_a_daily_backup(self):
+        checklist = {"id": "0123456789abcdef", "name": "Eski kontrol", "steps": ["Kontrol"]}
+        recurring = {
+            "id": "fedcba9876543210", "name": "Eski seri", "section": "MARKET",
+            "shift": "sabah", "text": "Kontrol et", "repeat": "daily", "checklist": [],
+        }
+        for case in ("checklist_add", "checklist_delete", "recurring_add", "recurring_delete"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                with Store(Path(directory) / "data.sqlite3") as store:
+                    key = "handover_checklist_templates" if case.startswith("checklist") else "handover_recurring_templates"
+                    before = [checklist] if case == "checklist_delete" else [recurring] if case == "recurring_delete" else []
+                    with store.connection:
+                        store._write_setting(key, before)
+                    if case == "checklist_add":
+                        operation = lambda: store.add_handover_checklist_template("Yeni kontrol", ["Kontrol"])
+                    elif case == "checklist_delete":
+                        operation = lambda: store.delete_handover_checklist_template(checklist["id"])
+                    elif case == "recurring_add":
+                        payload = {key: value for key, value in recurring.items() if key != "id"}
+                        payload["name"] = "Yeni seri"
+                        operation = lambda: store.save_recurring_handover_template(payload)
+                    else:
+                        operation = lambda: store.delete_recurring_handover_template(recurring["id"])
+                    with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                        with self.assertRaisesRegex(OSError, "yedek hatası"):
+                            operation()
+                    self.assertEqual(store._setting(key, None), before)
+                    operation()
+                    backup = store.backup_directory / f"automatic-{date.today().isoformat()}.sqlite3"
+                    with closing(sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)) as saved:
+                        self.assertEqual(saved.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                        saved_payload = saved.execute("SELECT payload FROM app_settings WHERE name=?", (key,)).fetchone()[0]
+                        self.assertEqual(json.loads(saved_payload), before)
+                    self.assertNotEqual(store._setting(key, None), before)
+
+    def test_settings_import_reports_partial_application_after_holiday_backup_failure(self):
+        _, _, body = self.request("/api/reports/settings-export")
+        data = json.loads(body)
+        data["settings"]["overtime_settings"]["daily_limit_hours"] = 9
+        data["settings"]["custom_holidays"] = [{"date": "2026-10-01", "kind": "public", "name": "Sentetik"}]
+        with patch.object(Store, "save_custom_holidays", side_effect=OSError("hassas dosya yolu")):
+            status, result = self.json_request("/api/workspace/settings-import", "POST", {
+                "data": data, "keys": ["overtime_settings", "custom_holidays"],
+            })
+        self.assertEqual(status, 500)
+        self.assertIn("önceki gruplar uygulanmış olabilir", result["error"])
+        self.assertIn("before-settings-import-", result["error"])
+        self.assertNotIn("hassas dosya yolu", result["error"])
+        self.assertRegex(result["error_code"], r"^VP-[A-F0-9]{10}$")
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.overtime_settings()["daily_limit_hours"], 9)
+            self.assertEqual(store.custom_holidays(), [])
+            backup_id = result["error"].split(": ")[-1]
+            self.assertTrue(store.verify_backup(backup_id)["valid"])
+
+    def test_manager_chart_note_history_is_atomic(self):
+        version = "manager-v1-" + "a" * 24
+        with Store(self.server.data_path) as store:
+            store.save_manager_chart_note("2026-10", version, "worked_hours", "İlk")
+            store.save_manager_chart_note("2026-10", version, "worked_hours", "Yeni")
+            history = store.change_history(action="analytics.chart_note")
+            self.assertEqual(history[0]["details"], {
+                "month": "2026-10", "report_version": version, "chart_key": "worked_hours",
+                "before": "İlk", "after": "Yeni",
+            })
+            self.assertIsNone(history[1]["details"]["before"])
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_manager_chart_note("2026-10", version, "worked_hours", "Hata")
+            self.assertEqual(store.manager_chart_notes("2026-10", version)["worked_hours"]["text"], "Yeni")
+            self.assertEqual(store.change_history(action="analytics.chart_note"), history)
+
+    def test_manager_chart_note_history_tracks_concurrent_writes(self):
+        version = "manager-v1-" + "a" * 24
+        barrier = threading.Barrier(2)
+        def save(value):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                store.save_manager_chart_note("2026-10", version, "worked_hours", value)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, ["Bir", "İki"]))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="analytics.chart_note")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[0]["details"]["after"], store.manager_chart_notes("2026-10", version)["worked_hours"]["text"])
+            self.assertIsNone(history[1]["details"]["before"])
+
+    def test_manager_chart_note_timestamp_is_taken_after_write_lock(self):
+        from datetime import datetime, timezone
+        version = "manager-v1-" + "a" * 24
+        started = threading.Event()
+        def save():
+            with Store(self.server.data_path) as store:
+                started.set()
+                return store.save_manager_chart_note("2026-10", version, "worked_hours", "Yeni")
+        with Store(self.server.data_path) as guard, ThreadPoolExecutor(max_workers=1) as pool:
+            guard.connection.execute("BEGIN IMMEDIATE")
+            with patch("storage.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 10, 1, 10, 0, tzinfo=timezone.utc)
+                future = pool.submit(save)
+                self.assertTrue(started.wait(timeout=5))
+                with self.assertRaises(TimeoutError):
+                    future.result(timeout=0.25)
+                clock.now.return_value = datetime(2026, 10, 1, 10, 1, tzinfo=timezone.utc)
+                guard.connection.rollback()
+                self.assertEqual(future.result(timeout=10)["updated_at"], "2026-10-01T10:01:00+00:00")
+
+    def test_import_profile_history_is_atomic_and_preserves_invalid_old_setting(self):
+        first = [{"id": "p1", "name": "İlk", "mapping": {"person_col": 1}}]
+        second = [{"id": "p1", "name": "Yeni", "mapping": {"person_col": 2}}]
+        with Store(self.server.data_path) as store:
+            store.save_import_profiles(first)
+            store.save_import_profiles(second)
+            history = store.change_history(action="settings.import_profiles")
+            self.assertEqual(history[0]["details"], {"before": first, "after": second})
+            self.assertEqual(history[1]["details"], {"before": [], "after": first})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_import_profiles([])
+            self.assertEqual(store.import_profiles(), second)
+            self.assertEqual(store.change_history(action="settings.import_profiles"), history)
+            with store.connection:
+                store._write_setting("import_profiles", {"bozuk": True})
+            with self.assertRaisesRegex(ValueError, "Önceki içe aktarma profilleri"):
+                store.save_import_profiles([])
+            self.assertEqual(store.import_profiles(), {"bozuk": True})
+            with store.connection:
+                store._write_setting("import_profiles", [{"id": "p1", "name": "Eksik"}])
+            with self.assertRaisesRegex(ValueError, "Önceki içe aktarma profilleri"):
+                store.save_import_profiles([])
+            self.assertEqual(store.import_profiles(), [{"id": "p1", "name": "Eksik"}])
+
+    def test_import_profile_history_tracks_concurrent_writes(self):
+        barrier = threading.Barrier(2)
+        profiles = [[{"id": "a", "name": "Bir", "mapping": {"person_col": 1}}],
+                    [{"id": "b", "name": "İki", "mapping": {"person_col": 2}}]]
+        def save(value):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                store.save_import_profiles(value)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, profiles))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.import_profiles")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[0]["details"]["after"], store.import_profiles())
+            self.assertEqual(history[1]["details"]["before"], [])
+
+    def test_backup_mirror_history_is_atomic_and_preserves_invalid_old_setting(self):
+        first = str(Path(self.temp.name) / "mirror-first")
+        second = str(Path(self.temp.name) / "mirror-second")
+        with Store(self.server.data_path) as store:
+            store.save_backup_mirror_folder(first)
+            store.save_backup_mirror_folder(second)
+            history = store.change_history(action="settings.backup_mirror")
+            self.assertEqual(history[0]["details"], {"before": first, "after": second})
+            self.assertEqual(history[1]["details"], {"before": "", "after": first})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_backup_mirror_folder("")
+            self.assertEqual(store.backup_mirror_folder(), second)
+            self.assertEqual(store.change_history(action="settings.backup_mirror"), history)
+            with store.connection:
+                store._write_setting("backup_mirror", {"folder": 42})
+            with self.assertRaisesRegex(ValueError, "Önceki yedek klasörü"):
+                store.save_backup_mirror_folder("")
+            self.assertEqual(store._setting("backup_mirror", {}), {"folder": 42})
+
+    def test_backup_mirror_history_tracks_concurrent_writes(self):
+        barrier = threading.Barrier(2)
+        paths = [str(Path(self.temp.name) / "mirror-a"), str(Path(self.temp.name) / "mirror-b")]
+        def save(value):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                store.save_backup_mirror_folder(value)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, paths))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.backup_mirror")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[0]["details"]["after"], store.backup_mirror_folder())
+            self.assertEqual(history[1]["details"]["before"], "")
+
+    def test_backup_retention_history_is_atomic(self):
+        with Store(self.server.data_path) as store:
+            store.save_backup_settings(7)
+            store.save_backup_settings(0)
+            history = store.change_history(action="settings.backup")
+            self.assertEqual(history[0]["details"], {"previous_keep_automatic": 7, "keep_automatic": 0})
+            self.assertEqual(history[1]["details"], {"previous_keep_automatic": 0, "keep_automatic": 7})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_backup_settings(9)
+            self.assertEqual(store.backup_settings()["keep_automatic"], 0)
+            self.assertEqual(store.change_history(action="settings.backup"), history)
+
+    def test_backup_retention_history_tracks_concurrent_writes(self):
+        barrier = threading.Barrier(2)
+        def save(value):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                store.save_backup_settings(value)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, [7, 8]))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.backup")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["previous_keep_automatic"], history[1]["details"]["keep_automatic"])
+            self.assertEqual(history[0]["details"]["keep_automatic"], store.backup_settings()["keep_automatic"])
+            self.assertEqual(history[1]["details"]["previous_keep_automatic"], 0)
+
+    def test_backup_retention_waits_for_automatic_backup_lock(self):
+        started = threading.Event()
+        def save():
+            with Store(self.server.data_path) as store:
+                started.set()
+                store.save_backup_settings(7)
+        with Store(self.server.data_path) as guard, ThreadPoolExecutor(max_workers=1) as pool:
+            with guard._automatic_backup_lock():
+                future = pool.submit(save)
+                self.assertTrue(started.wait(timeout=5))
+                with self.assertRaises(TimeoutError):
+                    future.result(timeout=0.25)
+                self.assertEqual(guard.backup_settings()["keep_automatic"], 0)
+            future.result(timeout=10)
+            self.assertEqual(guard.backup_settings()["keep_automatic"], 7)
+
+    def test_backup_retention_reports_partial_cleanup_failure(self):
+        with patch.object(Store, "prune_automatic_backups", side_effect=OSError("erişim engellendi")):
+            status, response = self.json_request("/api/backup-settings", "PUT", {"keep_automatic": 7})
+        self.assertEqual(status, 500)
+        self.assertIn("Ayar kaydedilmiş", response["error"])
+        self.assertIn("bazı yedekler temizlenmiş olabilir", response["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.backup_settings()["keep_automatic"], 7)
+            self.assertEqual(store.change_history(action="settings.backup")[0]["details"]["keep_automatic"], 7)
+
+    def test_quick_entry_history_is_atomic_and_preserves_invalid_old_data(self):
+        first = [{"id": "early", "label": "Erken", "code": "X", "start": "06:00", "end": "14:00"}]
+        second = [{"id": "early", "label": "Sabah", "code": "X", "start": "07:00", "end": "15:00"}]
+        with Store(self.server.data_path) as store:
+            store.save_quick_entries(first)
+            store.save_quick_entries(second)
+            history = store.change_history(action="settings.quick_entries")
+            self.assertEqual(history[0]["details"], {"before": first, "after": second})
+            self.assertEqual(history[1]["details"], {"before": [], "after": first})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_quick_entries([])
+            self.assertEqual(store.quick_entries(), second)
+            self.assertEqual(store.change_history(action="settings.quick_entries"), history)
+            with store.connection:
+                store._write_setting("quick_entries", {"bozuk": True})
+            with self.assertRaisesRegex(ValueError, "Önceki hızlı girişler okunamıyor"):
+                store.save_quick_entries([])
+            self.assertEqual(store.quick_entries(), {"bozuk": True})
+            self.assertEqual(store.change_history(action="settings.quick_entries"), history)
+
+    def test_quick_entry_history_tracks_concurrent_writes_in_order(self):
+        barrier = threading.Barrier(2)
+        settings = [
+            [{"id": "one", "label": "Bir", "code": "X", "start": "08:00", "end": "16:00"}],
+            [{"id": "two", "label": "İki", "code": "H", "start": "", "end": ""}],
+        ]
+        def save(value):
+            barrier.wait(timeout=10)
+            return self.json_request("/api/quick-entries", "PUT", {"entries": value})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(save, settings))
+        self.assertEqual([status for status, _ in results], [200, 200], results)
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.quick_entries")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[0]["details"]["after"], store.quick_entries())
+            self.assertEqual(history[1]["details"]["before"], [])
+            backup = next(item for item in store.backups() if item["id"].startswith("automatic-"))
+            self.assertTrue(store.verify_backup(backup["id"])["valid"])
+            with closing(sqlite3.connect(store._backup_path(backup["id"]))) as saved:
+                self.assertIsNone(saved.execute(
+                    "SELECT payload FROM app_settings WHERE name='quick_entries'"
+                ).fetchone())
+
+    @unittest.skipUnless(os.name == "nt", "Windows named mutex is required")
+    def test_automatic_backup_lock_is_shared_between_processes(self):
+        script = (
+            "import sys; from storage import Store; "
+            "s=Store(sys.argv[1]); "
+            "exec('with s._automatic_backup_lock():\\n print(\"locked\", flush=True)\\n sys.stdin.readline()'); "
+            "s.close()"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, str(self.server.data_path)], cwd=str(ROOT),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.assertEqual(child.stdout.readline().strip(), "locked")
+        entered = threading.Event()
+
+        def lock_in_parent():
+            with Store(self.server.data_path) as store:
+                with store._automatic_backup_lock():
+                    entered.set()
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(lock_in_parent)
+                self.assertFalse(entered.wait(0.3))
+                child.stdin.write("\n")
+                child.stdin.flush()
+                future.result(timeout=15)
+        finally:
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=15)
+            child.stdout.close()
+            child.stderr.close()
+        self.assertTrue(entered.is_set())
+        self.assertEqual(child.returncode, 0)
+
+    def test_compliance_and_time_settings_require_backup_and_live_authorization(self):
+        cases = [
+            ("/api/compliance-settings", {"legal_rest_hours": 10}, "compliance_settings"),
+            ("/api/schedule-validation-settings", {"minimum_rest_hours": 12}, "schedule_validation_settings"),
+            ("/api/overtime-settings", {"weekly_limit_hours": 36, "week_start": 0,
+                                        "daily_limit_hours": 8, "break_rules": []}, "overtime_settings"),
+        ]
+        with Store(self.server.data_path) as store:
+            before = {key: store._setting(key, None) for _, _, key in cases}
+        for path, payload, _ in cases:
+            with self.subTest(path=path):
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    self.assertEqual(self.json_request(path, "PUT", payload)[0], 500)
+                authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+                with patch("operations._manager_authorizer", return_value=authorization):
+                    with patch.object(Store, "_backup_before_change") as backup:
+                        status, result = self.json_request(path, "PUT", payload)
+                        self.assertEqual(status, 400, result)
+                        backup.assert_called_once()
+                self.assertEqual(authorization.call_count, 2)
+        with Store(self.server.data_path) as store:
+            self.assertEqual({key: store._setting(key, None) for _, _, key in cases}, before)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        for path, payload, _ in cases:
+            status, result, _ = self.cookie_request(path, "PUT", payload, cookie=admin)
+            self.assertEqual(status, 200, result)
+
+    def test_planning_settings_recheck_live_authorization(self):
+        value = {"daily_limit": 3, "skill_requirements": [{"section": "MARKET", "skill": "Kasa"}]}
+        with Store(self.server.data_path) as store:
+            before = store.planning_settings()
+            authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+            with patch.object(store, "_backup_before_change") as backup:
+                with self.assertRaisesRegex(ValueError, "yetki değişti"):
+                    store.save_planning_settings(value, authorize=authorization)
+                backup.assert_called_once()
+            self.assertEqual(authorization.call_count, 2)
+            self.assertEqual(store.planning_settings(), before)
+            self.assertEqual(store.change_history(action="settings.planning"), [])
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/planning-settings", "PUT", value, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_planning_settings_history_is_atomic_and_preserves_old_values(self):
+        first = {"daily_limit": 2, "skill_requirements": [{"section": "MARKET", "skill": "Kasa"}]}
+        second = {"daily_limit": 3, "skill_requirements": [{"section": "", "skill": "İlk yardım"}]}
+        self.assertEqual(self.json_request("/api/planning-settings", "PUT", first)[0], 200)
+        self.assertEqual(self.json_request("/api/planning-settings", "PUT", second)[0], 200)
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.planning")
+            self.assertEqual(history[0]["details"]["before"], first)
+            self.assertEqual(history[0]["details"]["after"], second)
+            self.assertEqual(history[1]["details"]["before"], {"daily_limit": 2, "skill_requirements": []})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_planning_settings(first)
+            self.assertEqual(store.planning_settings(), second)
+            self.assertEqual(store.change_history(action="settings.planning"), history)
+            with store.connection:
+                store._write_setting("skill_requirements", {"bozuk": True})
+            with self.assertRaisesRegex(ValueError, "Önceki planlama ayarları okunamıyor"):
+                store.save_planning_settings(first)
+            self.assertEqual(store._setting("skill_requirements", None), {"bozuk": True})
+            self.assertEqual(store.change_history(action="settings.planning"), history)
+
+    def test_planning_settings_concurrent_history_has_consistent_before_values(self):
+        barrier = threading.Barrier(2)
+        settings = [
+            {"daily_limit": 3, "skill_requirements": [{"section": "MARKET", "skill": "Kasa"}]},
+            {"daily_limit": 4, "skill_requirements": [{"section": "MARKET", "skill": "İlk yardım"}]},
+        ]
+        def save(value):
+            barrier.wait(timeout=10)
+            return self.json_request("/api/planning-settings", "PUT", value)[0]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(list(pool.map(save, settings)), [200, 200])
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.planning")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[0]["details"]["after"], store.planning_settings())
+            self.assertEqual(history[1]["details"]["before"], {"daily_limit": 2, "skill_requirements": []})
+
     def test_schedule_validation_settings_persist_and_reject_invalid_limits(self):
         status, initial = self.json_request("/api/schedule-validation-settings")
         self.assertEqual(status, 200)
@@ -1447,6 +4970,15 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(saved, settings)
         self.assertEqual(self.json_request("/api/schedule-validation-settings")[1], settings)
 
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.schedule_validation")
+            self.assertEqual(history[0]["details"], {"previous_rest_hours": 0.0, "rest_hours": 11.5})
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş hatası"):
+                    store.save_schedule_validation_settings({"minimum_rest_hours": 12.0})
+            self.assertEqual(store.schedule_validation_settings(), settings)
+            self.assertEqual(store.change_history(action="settings.schedule_validation"), history)
+
         for invalid_hours in (-0.5, 24.5, True, "11", float("nan")):
             status, result = self.json_request(
                 "/api/schedule-validation-settings",
@@ -1456,6 +4988,16 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(status, 400)
             self.assertIn("Asgari dinlenme süresi", result["error"])
         self.assertEqual(self.json_request("/api/schedule-validation-settings")[1], settings)
+        status, _, body = self.request("/api/reports/settings-export")
+        self.assertEqual(status, 200)
+        exported = json.loads(body)
+        exported["settings"]["schedule_validation_settings"] = {"minimum_rest_hours": 9}
+        status, result = self.json_request("/api/workspace/settings-import", "POST", {
+            "data": exported, "keys": ["schedule_validation_settings"]})
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.schedule_validation")
+            self.assertEqual(history[0]["details"], {"previous_rest_hours": 11.5, "rest_hours": 9.0})
 
     def test_overtime_settings_persist_validate_and_apply_weekly_rule(self):
         status, initial = self.json_request("/api/overtime-settings")
@@ -1605,6 +5147,89 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(self.json_request("/api/user-settings", "PUT", {"user_name": "x" * 61})[0], 400)
         self.assertEqual(self.json_request("/api/user-settings", "PUT", {"user_name": ""})[1]["user_name"], "Yerel kullanıcı")
 
+    def test_user_name_history_uses_previous_committed_value(self):
+        ready = threading.Event()
+        start = threading.Event()
+        reading = threading.Event()
+        committed = threading.Event()
+
+        def change_name():
+            with Store(self.server.data_path) as store:
+                original = store.user_name
+
+                def observed_name():
+                    value = original()
+                    reading.set()
+                    if not committed.wait(5):
+                        raise TimeoutError("İlk ad değişikliği tamamlanamadı")
+                    return value
+
+                store.user_name = observed_name
+                ready.set()
+                if not start.wait(5):
+                    raise TimeoutError("Eşzamanlı ad değişikliği başlatılamadı")
+                return store.save_user_name("İkinci")
+
+        with Store(self.server.data_path) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(change_name)
+            self.assertTrue(ready.wait(5))
+            writer.connection.execute("BEGIN IMMEDIATE")
+            writer._write_setting("user_settings", {"user_name": "Birinci"})
+            start.set()
+            reading.wait(0.5)
+            writer.connection.commit()
+            committed.set()
+            self.assertEqual(future.result(timeout=5), "İkinci")
+            history = writer.change_history(action="settings.user")
+            self.assertEqual(history[0]["details"], {"previous": "Birinci", "current": "İkinci"})
+
+    def test_user_name_change_rolls_back_if_history_fails(self):
+        with Store(self.server.data_path) as store:
+            with patch.object(store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                    store.save_user_name("Yeni ad")
+            self.assertEqual(store.user_name(), "Yerel kullanıcı")
+            self.assertEqual(store.change_history(action="settings.user"), [])
+
+    def test_change_history_filters_by_actor_date_range_action_and_period(self):
+        rows = [
+            ("2026-03-12T10:00:00+00:00", "Test Admin", "attendance.correct", "matching"),
+            ("2026-03-12T10:00:00+00:00", "Other Admin", "attendance.correct", "other-actor"),
+            ("2026-03-16T10:00:00+00:00", "Test Admin", "attendance.correct", "after-range"),
+            ("2026-02-12T10:00:00+00:00", "Test Admin", "attendance.correct", "other-period"),
+            ("2026-03-12T10:00:00+00:00", "Test Admin", "schedule.save", "other-action"),
+        ]
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.executemany(
+                "INSERT INTO change_history(occurred_at,actor,action,summary,details) VALUES(?,?,?,?,?)",
+                [(*row, "{}") for row in rows],
+            )
+        filters = urlencode({
+            "actor": "Test Admin",
+            "date_from": "2026-03-10",
+            "date_to": "2026-03-15",
+            "period": "2026-03",
+            "action": "attendance",
+        })
+        status, result = self.json_request(f"/api/history?{filters}")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["summary"] for item in result["history"]], ["matching"])
+        self.assertEqual(self.json_request("/api/history?period=2026-13")[0], 400)
+        self.assertEqual(self.json_request(
+            "/api/history?date_from=2026-03-20&date_to=2026-03-10",
+        )[0], 400)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute(
+                "INSERT INTO change_history(occurred_at,actor,action,summary,details) VALUES(?,?,?,?,?)",
+                ("2026-03-12T10:00:00+00:00", "Test Admin", "pdks.import", "PDKS test", '{"month":"2026-02"}'),
+            )
+        self.assertEqual([item["summary"] for item in self.json_request(
+            "/api/history?period=2026-03&action=pdks.")[1]["history"]], ["PDKS test"])
+        self.assertEqual(self.json_request("/api/history?period=2026-02&action=pdks.")[1]["history"], [])
+        extras = (ROOT / "web" / "extras.js").read_text(encoding="utf-8")
+        for field in ("history-actor", "history-date-from", "history-date-to", "history-period"):
+            self.assertIn(f'id="{field}"', extras)
+
     def test_reports_check_payroll_and_person_pdf(self):
         from pypdf import PdfReader
 
@@ -1644,6 +5269,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("BORDRO_2026-10.xlsx", headers["Content-Disposition"])
         sheet = load_workbook(BytesIO(body)).active
+        self.assertEqual(sheet.print_title_rows, "$1:$3")
+        self.assertEqual(sheet.print_title_cols, "$A:$B")
         header = [cell.value for cell in sheet[3]]
         row = next(r for r in sheet.iter_rows(min_row=4, values_only=True) if r[1] == "Rapor Bir")
         self.assertEqual(row[header.index("Çalışılan gün (X)")], 26)
@@ -1686,12 +5313,16 @@ class ApplicationTests(unittest.TestCase):
         workbook = load_workbook(BytesIO(body))
         self.assertEqual(workbook.sheetnames[0], "Yıllık toplam")
         sheet = workbook["Yıllık toplam"]
+        self.assertEqual(sheet.print_title_rows, "$1:$3")
+        self.assertEqual(sheet.print_title_cols, "$A:$B")
         header = [cell.value for cell in sheet[3]]
         row = next(r for r in sheet.iter_rows(min_row=4, values_only=True) if r[1] == "Yıllık Kişi")
         self.assertEqual(row[header.index("Çalışılan gün (X)")], 26)
         self.assertEqual(row[header.index("Hafta tatili (H)")], 4)
         self.assertEqual(row[header.index("Raporlu (R)")], 1)
         monthly = workbook["Aylık çalışılan gün (X)"]
+        self.assertEqual(monthly.print_title_rows, "$1:$3")
+        self.assertEqual(monthly.print_title_cols, "$A:$B")
         month_header = [cell.value for cell in monthly[3]]
         person_row = next(r for r in monthly.iter_rows(min_row=4, values_only=True) if r[1] == "Yıllık Kişi")
         self.assertEqual(person_row[month_header.index("EKİM")], 26)
@@ -1706,6 +5337,7 @@ class ApplicationTests(unittest.TestCase):
         (directory / "automatic-2020-01-01.sqlite3.templates").mkdir()
         status, manual = self.json_request("/api/backups", "POST", {})
         self.assertEqual(status, 201)
+        self.assertEqual(manual["backup"]["mirror_status"], "disabled")
         self.assertEqual(self.json_request("/api/backups")[1]["settings"], {"keep_automatic": 0})
         self.assertEqual(self.json_request("/api/backup-settings", "PUT", {"keep_automatic": 3})[0], 400)
         status, result = self.json_request("/api/backup-settings", "PUT", {"keep_automatic": 7})
@@ -1715,6 +5347,76 @@ class ApplicationTests(unittest.TestCase):
         names = {item["id"] for item in self.json_request("/api/backups")[1]["backups"]}
         self.assertIn(manual["backup"]["id"], names)
         self.assertEqual(sum(name.startswith("automatic-") for name in names), 7)
+
+    def test_backup_tier_preview_never_changes_backups_or_settings(self):
+        directory = Path(self.temp.name) / "backups"
+        directory.mkdir(exist_ok=True)
+        dates = ("2026-03-16", "2026-03-15", "2026-03-12", "2026-03-10", "2026-03-05",
+                 "2026-03-02", "2026-02-28", "2026-02-14", "2026-01-31", "2026-01-01", "2025-12-30",
+                 "2026-99-99", "2027-01-01")
+        for day in dates:
+            (directory / f"automatic-{day}.sqlite3").write_bytes(day.encode())
+        (directory / "manual-20260316T120000Z-12345678.sqlite3").write_bytes(b"manual")
+        before = {path.name: path.read_bytes() for path in directory.iterdir()}
+        policy = {"days": 2, "weeks": 3, "months": 3}
+        with Store(self.server.data_path) as store:
+            settings = store.backup_settings()
+            result = store.preview_backup_tiers(policy, date(2026, 3, 16))
+            self.assertEqual(result["keep"], [f"automatic-{day}.sqlite3" for day in
+                                              ("2026-03-16", "2026-03-15", "2026-03-05", "2026-02-28", "2026-01-31")])
+            self.assertEqual(result["protected"], ["automatic-2026-99-99.sqlite3", "automatic-2027-01-01.sqlite3"])
+            self.assertEqual(len(result["candidates"]), 6)
+            self.assertNotIn("manual-20260316T120000Z-12345678.sqlite3", str(result))
+            self.assertEqual(store.backup_settings(), settings)
+            zero = store.preview_backup_tiers({"days": 0, "weeks": 0, "months": 0}, date(2026, 3, 16))
+            self.assertEqual(zero["keep"], ["automatic-2026-03-16.sqlite3"])
+        self.assertEqual(self.json_request("/api/backup-retention-preview", "POST", policy)[0], 200)
+        for invalid in ({"days": True, "weeks": 1, "months": 1},
+                        {"days": -1, "weeks": 1, "months": 1},
+                        {"days": 1, "weeks": 1, "months": 121},
+                        {"days": 1, "weeks": 1}):
+            self.assertEqual(self.json_request("/api/backup-retention-preview", "POST", invalid)[0], 400)
+        self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
+
+    def test_backup_copy_verification_api(self):
+        mirror = Path(self.temp.name) / "copy-verification"
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("backup_mirror", {"folder": str(mirror)})
+        status, created = self.json_request("/api/backups", "POST", {})
+        self.assertEqual(status, 201)
+        backup_id = created["backup"]["id"]
+        self.assertTrue(self.json_request("/api/backups")[1]["mirror_configured"])
+        status, result = self.json_request("/api/backups/verify-copy", "POST", {"id": backup_id})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["cloud_sync"], "unknown")
+        self.assertTrue(result["local_copy_matches"])
+        self.assertEqual(self.json_request("/api/backups/verify-copy", "POST", {"id": "../unsafe"})[0], 400)
+        (mirror / backup_id).write_bytes(b"corrupt")
+        status, result = self.json_request("/api/backups/verify-copy", "POST", {"id": backup_id})
+        self.assertEqual(status, 400)
+        self.assertIn("eşleşmiyor", result["error"])
+
+    def test_manual_backup_api_reports_mirror_space_shortfall(self):
+        from types import SimpleNamespace
+
+        mirror = Path(self.temp.name) / "mirror"
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("backup_mirror", {"folder": str(mirror)})
+            backup_directory = store.backup_directory
+
+        def disk_usage(directory):
+            free = 10_000_000 if Path(directory) == backup_directory else 0
+            return SimpleNamespace(total=10_000_000, used=10_000_000 - free, free=free)
+
+        with patch("storage.shutil.disk_usage", side_effect=disk_usage):
+            status, result = self.json_request("/api/backups", "POST", {})
+
+        self.assertEqual(status, 201)
+        backup = result["backup"]
+        self.assertEqual(backup["mirror_status"], "insufficient_space")
+        with Store(self.server.data_path) as store:
+            self.assertTrue(store._backup_path(backup["id"]).is_file())
+        self.assertFalse((mirror / backup["id"]).exists())
 
     def test_workbook_formatting_and_notes_persist_and_export(self):
         settings = {"sheets": {
@@ -1765,7 +5467,11 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(health["version"], APP_VERSION)
         self.assertIn("no-backup", {item["code"] for item in health["issues"]})
+        self.assertIsNone(health["last_backup"])
         self.assertFalse(any(item["level"] == "error" for item in health["issues"]))
+        status, _, script = self.request("/features.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Son listelenen yerel yedek:", script)
 
         data_path = Path(self.temp.name) / "data.sqlite3"
         with Store(data_path) as store:
@@ -1777,6 +5483,8 @@ class ApplicationTests(unittest.TestCase):
         result = json.loads(body)
         self.assertEqual(status, 200)
         self.assertTrue(result["backup"].startswith("before-repair") or "before-repair" in result["backup"])
+        self.assertEqual(result["health"]["last_backup"]["id"], result["backup"])
+        self.assertIn("created_at", result["health"]["last_backup"])
         codes = {item["code"] for item in result["health"]["issues"]}
         self.assertNotIn("orphan:profiles", codes)
         self.assertNotIn("no-backup", codes)
@@ -1798,6 +5506,155 @@ class ApplicationTests(unittest.TestCase):
             self.assertIn("before-update", info["backup"])
             self.assertTrue(any("before-update" in item["id"] for item in store.backups()))
         self.assertEqual(record_version_start(data_path), {"changed": False})
+
+    def test_health_summarizes_saved_integrations_without_exposing_errors_or_writing(self):
+        import health
+        from storage import Store
+
+        data_path = Path(self.server.data_path)
+        with Store(data_path) as store:
+            import attendance_corrections
+            import mail_automation
+            attendance_corrections.initialize(store.connection)
+            mail_automation.initialize(store.connection)
+            with store.connection:
+                store.connection.execute(
+                    "INSERT INTO mail_delivery_settings "
+                    "(id,host,port,username,from_address,use_ssl,enabled,password_cipher,updated_at) "
+                    "VALUES (1,'smtp.example.test',587,'user','sender@example.test',1,1,?,?)",
+                    (b"synthetic-ciphertext", "2026-10-01T08:00:00+00:00"),
+                )
+                store.connection.executemany(
+                    "INSERT INTO mail_delivery_history "
+                    "(attempted_at,job_id,source,occurrence,recipients,kinds,month,attempt,status,error) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        ("2026-10-02T09:00:00+00:00", "synthetic", "manual", "", 1, "report",
+                         "2026-10", 1, "sent", ""),
+                        ("2026-10-03T09:00:00+00:00", "synthetic", "manual", "", 1, "report",
+                         "2026-10", 2, "failed", "PRIVATE SMTP DIAGNOSTIC"),
+                    ],
+                )
+                store._write_setting("pdks_records", {"2026-10": {
+                    "imported_at": "2026-10-03T10:00:00+00:00",
+                    "records": [{"name": "Private Person Name"}],
+                    "source_health": {"counts": {"missing": 1, "duplicate": 0, "midnight": 0}},
+                }})
+                store.connection.execute(
+                    "INSERT INTO late_pdks_imports "
+                    "(id,month,file,imported_at,imported_by,records,record_count,source_health,status) "
+                    "VALUES ('synthetic','2026-10','private.csv','2026-10-04T10:00:00+00:00',"
+                    "'admin','[]',1,'{}','pending')"
+                )
+            changes_before = store.connection.total_changes
+            result = health.check(store)
+            self.assertEqual(store.connection.total_changes, changes_before)
+
+        integrations = {item["id"]: item for item in result["integrations"]}
+        self.assertEqual(integrations["email-delivery"]["status"], "error")
+        self.assertEqual(integrations["email-delivery"]["last_success_at"], "2026-10-02T09:00:00+00:00")
+        self.assertEqual(integrations["email-delivery"]["non_successful_attempts_in_last_200"], 1)
+        self.assertFalse(integrations["email-delivery"]["latency_measured"])
+        self.assertEqual(integrations["pdks-file-import"]["findings"]["missing"], 1)
+        self.assertEqual(integrations["pdks-late-review"]["pending_count"], 1)
+        self.assertNotIn("PRIVATE SMTP DIAGNOSTIC", json.dumps(result))
+        self.assertNotIn("Private Person Name", json.dumps(result))
+        self.server.mobile_diagnostics = {"service": {"status": "ok", "message": "PRIVATE MOBILE DETAIL"}}
+        status, response = self.json_request("/api/health")
+        self.assertEqual(status, 200)
+        mobile = next(item for item in response["integrations"] if item["id"] == "mobile-https")
+        self.assertEqual(mobile["status"], "ok")
+        self.assertIn("mevcut hizmet veya dış ağ erişimi doğrulanmaz", mobile["message"])
+        self.assertNotIn("PRIVATE MOBILE DETAIL", json.dumps(response))
+        self.server.mobile_diagnostics = {"service": {"status": []}}
+        status, response = self.json_request("/api/health")
+        self.assertEqual(status, 200)
+        mobile = next(item for item in response["integrations"] if item["id"] == "mobile-https")
+        self.assertEqual(mobile["status"], "unknown")
+        status, _, script = self.request("/features.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Aktar\xc4\xb1m ve entegrasyon kay\xc4\xb1tlar\xc4\xb1", script)
+
+    def test_health_does_not_claim_pdks_success_without_complete_source_review(self):
+        import health
+        with Store(self.server.data_path) as store:
+            for source in [
+                {"records": [], "imported_at": "2026-10-01"},
+                {"records": [], "imported_at": "2026-10-01",
+                 "source_health": {"counts": {"duplicate": 0, "missing": 0}}},
+                {"records": [], "imported_at": "2026-10-01",
+                 "source_health": {"counts": {"duplicate": 0, "missing": -1, "midnight": 0}}},
+                {"records": [], "imported_at": "2026-10-01",
+                 "source_health": {"counts": {"duplicate": False, "missing": 0, "midnight": 0}}},
+                {"records": "bozuk", "imported_at": "2026-10-01",
+                 "source_health": {"counts": {"duplicate": 0, "missing": 0, "midnight": 0}}},
+            ]:
+                with store.connection:
+                    store._write_setting("pdks_records", {"2026-10": source})
+                result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+                self.assertEqual(result["status"], "unknown")
+                self.assertIsNone(result["last_success_at"])
+                self.assertIn("eksik", result["message"])
+                if not isinstance(source["records"], list):
+                    self.assertIsNone(result["record_count"])
+            with store.connection:
+                store._write_setting("pdks_records", {"2026-10": {
+                    "records": [], "imported_at": "2026-10-01",
+                    "source_health": {"counts": {"duplicate": 0, "missing": 0, "midnight": 0}},
+                }})
+            result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["last_success_at"], "2026-10-01")
+
+    def test_pdks_health_orders_timezones_and_reports_unknown_time(self):
+        import health
+        clean = {"records": [], "source_health": {"counts": {"duplicate": 0, "missing": 0, "midnight": 0}}}
+        with Store(self.server.data_path) as store:
+            with store.connection:
+                store._write_setting("pdks_records", {
+                    "2026-10": {**clean, "imported_at": "2026-10-01T10:00:00+03:00"},
+                    "2026-11": {**clean, "imported_at": "2026-10-01T08:00:00+00:00"},
+                })
+            result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+            self.assertEqual(result["month"], "2026-11")
+            self.assertEqual(result["last_success_at"], "2026-10-01T08:00:00+00:00")
+            with store.connection:
+                store._write_setting("pdks_records", {
+                    "2026-10": {**clean, "imported_at": "okunamıyor"},
+                    "2026-11": {**clean, "imported_at": "2026-10-01T08:00:00+00:00"},
+                })
+            result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+            self.assertEqual(result["status"], "unknown")
+            self.assertIsNone(result["last_success_at"])
+            self.assertIn("zamanları okunamadı", result["message"])
+            with store.connection:
+                store._write_setting("pdks_records", {
+                    "2026-10": {**clean, "imported_at": "okunamıyor",
+                                "source_health": {"counts": {"duplicate": 1, "missing": 0, "midnight": 0}}},
+                    "2026-11": {**clean, "imported_at": "2026-10-01T08:00:00+00:00"},
+                })
+            result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+            self.assertEqual(result["status"], "warning")
+            self.assertIsNone(result["last_success_at"])
+            self.assertIn("Zamanı okunamayan bir aktarımda kaynak uyarıları var", result["message"])
+            for corrupted in ("bozuk", {"2026-10": "bozuk"}, {
+                "2026-10": "bozuk",
+                "2026-11": {**clean, "imported_at": "2026-10-01T08:00:00+00:00"},
+            }):
+                with store.connection:
+                    store._write_setting("pdks_records", corrupted)
+                result = next(item for item in health._integration_health(store) if item["id"] == "pdks-file-import")
+                self.assertEqual(result["status"], "unknown")
+                self.assertIsNone(result["last_success_at"])
+                self.assertIn("okunam", result["message"])
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE app_settings SET payload=? WHERE name='pdks_records'", ("{bozuk",)
+                )
+            health_result = health.check(store)
+            result = next(item for item in health_result["integrations"] if item["id"] == "pdks-file-import")
+            self.assertEqual(result["status"], "unknown")
+            self.assertTrue(any(item["code"] == "json:app_settings" for item in health_result["issues"]))
 
     def test_app_info_reports_active_source_and_executable_paths(self):
         from version import APP_VERSION
@@ -1875,6 +5732,135 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(candidate.read_bytes(), before_candidate)
         self.assertFalse(Path(f"{current}.onceki").exists())
 
+    def test_rollback_rejects_older_schema_without_changing_new_preference(self):
+        import access_services
+        from storage import SCHEMA_VERSION
+        root = Path(self.temp.name)
+        current = root / "VardiyaPuantaj.exe"
+        previous = Path(f"{current}.onceki")
+        for path, content, maximum in ((current, b"current", SCHEMA_VERSION), (previous, b"old", 3)):
+            path.write_bytes(content)
+            manifest = {"format": "vardiya-schema-compatibility", "version": 1,
+                        "executable_sha256": hashlib.sha256(content).hexdigest(),
+                        "minimum_schema": 2, "maximum_schema": maximum}
+            Path(f"{path}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.server.app_executable = current
+        person = self.add_person("Tercih sahibi")
+        with Store(self.server.data_path) as store, store.connection:
+            access_services.initialize(store.connection)
+            store.connection.execute(
+                "INSERT INTO portal_requests(employee_id,kind,start_date,end_date,details,created_at) VALUES(?,?,?,?,?,?)",
+                (person["id"], "preference", "2026-10-10", "2026-10-10", "Sabah tercihi", 1))
+            before = tuple(store.connection.execute("SELECT * FROM portal_requests").fetchone())
+        with patch("subprocess.Popen") as launch:
+            status, result = self.json_request("/api/update/rollback", "POST", {})
+        self.assertEqual(status, 400, result)
+        self.assertIn("şeması", result["error"])
+        launch.assert_not_called()
+        self.assertEqual(current.read_bytes(), b"current")
+        self.assertEqual(previous.read_bytes(), b"old")
+        with Store(self.server.data_path) as store:
+            self.assertEqual(tuple(store.connection.execute("SELECT * FROM portal_requests").fetchone()), before)
+            self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+
+    def test_schema_five_rollback_preserves_personal_view(self):
+        from storage import SCHEMA_VERSION
+        self.assertGreater(SCHEMA_VERSION, 5)
+        root = Path(self.temp.name)
+        current = root / "VardiyaPuantaj.exe"
+        previous = Path(f"{current}.onceki")
+        for path, content, maximum in ((current, b"current", SCHEMA_VERSION), (previous, b"old", 5)):
+            path.write_bytes(content)
+            manifest = {"format": "vardiya-schema-compatibility", "version": 1,
+                        "executable_sha256": hashlib.sha256(content).hexdigest(),
+                        "minimum_schema": 2, "maximum_schema": maximum}
+            Path(f"{path}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.server.app_executable = current
+        status, _, cookie = self.cookie_request("/api/users", "PUT", {
+            "username": "ViewAdmin", "password": "TestPass123!", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, before, _ = self.cookie_request("/api/personnel-views", cookie=cookie)
+        self.assertEqual(status, 200)
+        view = {"name": "Kişisel", "filters": {}, "columns": ["name"], "widths": {}}
+        self.assertEqual(self.cookie_request("/api/personnel-views", "PUT", {
+            "views": [view], "revision": before["revision"]}, cookie=cookie)[0], 200)
+        with patch("subprocess.Popen") as launch:
+            status, result, _ = self.cookie_request("/api/update/rollback", "POST", {}, cookie=cookie)
+        self.assertEqual(status, 400, result)
+        launch.assert_not_called()
+        self.assertEqual(current.read_bytes(), b"current")
+        self.assertEqual(self.cookie_request("/api/personnel-views", cookie=cookie)[1]["views"], [view])
+
+    def test_schema_two_migrates_without_changing_existing_requests(self):
+        import access_services
+        from contextlib import closing
+        from storage import SCHEMA_VERSION
+        person = self.add_person("Mevcut personel")
+        with Store(self.server.data_path) as store, store.connection:
+            access_services.initialize(store.connection)
+            store.connection.execute(
+                "INSERT INTO portal_requests(employee_id,kind,start_date,end_date,details,created_at) VALUES(?,?,?,?,?,?)",
+                (person["id"], "availability", "2026-10-10", "2026-10-10", "Mevcut talep", 1))
+            before = tuple(store.connection.execute("SELECT * FROM portal_requests").fetchone())
+            store.connection.execute("PRAGMA user_version=2")
+        legacy_path = Path(self.temp.name) / "legacy.sqlite3"
+        with closing(sqlite3.connect(self.server.data_path)) as source, closing(sqlite3.connect(legacy_path)) as target:
+            source.backup(target)
+        with Store(legacy_path) as store:
+            self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(tuple(store.connection.execute("SELECT * FROM portal_requests").fetchone()), before)
+            self.assertEqual(store.connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        with closing(sqlite3.connect(legacy_path)) as connection, connection:
+            connection.execute("PRAGMA user_version=3")
+        with Store(legacy_path) as store:
+            self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(tuple(store.connection.execute("SELECT * FROM portal_requests").fetchone()), before)
+        with closing(sqlite3.connect(legacy_path)) as connection, connection:
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+        with self.assertRaisesRegex(ValueError, "daha yenidir"):
+            Store(legacy_path)
+        with closing(sqlite3.connect(legacy_path)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION + 1)
+            self.assertEqual(connection.execute("SELECT * FROM portal_requests").fetchone(), before)
+
+    def test_rollback_uses_named_previous_exe_when_managed_backup_is_missing(self):
+        import server as server_module
+        from storage import SCHEMA_VERSION
+
+        root = Path(self.temp.name)
+        current = root / "VardiyaPuantaj.exe"
+        previous = root / "VardiyaPuantaj.onceki.exe"
+        current.write_bytes(b"synthetic-current-executable")
+        previous.write_bytes(b"synthetic-named-previous-executable")
+
+        for executable in (current, previous):
+            manifest = {
+                "format": "vardiya-schema-compatibility",
+                "version": 1,
+                "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                "minimum_schema": 2,
+                "maximum_schema": SCHEMA_VERSION,
+            }
+            Path(f"{executable}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        self.server.app_executable = current
+        status, health = self.json_request("/api/health")
+        self.assertEqual(status, 200, health)
+        self.assertTrue(health["rollback_available"])
+        self.assertTrue(health["rollback_compatibility"]["compatible"])
+
+        with patch.object(
+            server_module, "_update_powershell_script",
+            wraps=server_module._update_powershell_script,
+        ) as build_script, patch("subprocess.Popen") as launch:
+            status, result = self.json_request("/api/update/rollback", "POST", {})
+
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["started"])
+        launch.assert_called_once()
+        self.assertEqual(build_script.call_args.args[2], previous)
+        self.assertEqual(build_script.call_args.args[3], Path(f"{previous}.schema.json"))
+
     def test_update_restart_waits_for_loaded_window_and_does_not_bypass_execution_policy(self):
         import main
         import os
@@ -1917,6 +5903,272 @@ class ApplicationTests(unittest.TestCase):
                 patch.object(sys, "frozen", True, create=True):
             self.assertEqual(main.main(data_path=fake_server.data_path), 0)
         self.assertEqual(json.loads(status_path.read_text(encoding="utf-8"))["status"], "ready")
+
+    def test_update_schema_preview_reports_changes_without_writing_database(self):
+        import schema_manifest
+        from storage import SCHEMA_VERSION, Store
+
+        root = Path(self.temp.name)
+        current = root / "VardiyaPuantaj.exe"
+        update_folder = root / "update"
+        update_folder.mkdir()
+        candidate = update_folder / current.name
+        current.write_bytes(b"synthetic-current")
+        candidate.write_bytes(b"synthetic-schema-candidate")
+        self.server.app_executable = current
+
+        def write_manifest(executable):
+            manifest = {
+                "format": "vardiya-schema-compatibility",
+                "version": 1,
+                "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                "minimum_schema": 0,
+                "maximum_schema": SCHEMA_VERSION,
+            }
+            Path(f"{executable}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        write_manifest(current)
+        with Store(self.server.data_path) as store:
+            target = schema_manifest.inventory_from_connection(store.connection)
+            target["tables"]["future_feature"] = [
+                {"name": "id", "type": "INTEGER", "notnull": 0, "default": None, "pk": 1},
+                {"name": "label", "type": "TEXT", "notnull": 1, "default": None, "pk": 0},
+            ]
+            target["objects"].append({
+                "type": "index",
+                "name": "future_feature_label",
+                "table": "future_feature",
+                "sql": "CREATE INDEX future_feature_label ON future_feature(label)",
+            })
+            person = store.add_person("Sentetik önizleme")
+            with store.connection:
+                store._write_setting("update_settings", {"folder": str(update_folder)})
+                store.connection.execute(
+                    "INSERT INTO operations_lifecycle_events(id, employee_id, action, effective_date, source_revision, created_at) "
+                    "VALUES (?, ?, 'exit', '2000-01-01', 'sentetik', '2000-01-01')", ("preview-event", person["id"]),
+                )
+                store.connection.execute("INSERT INTO portal_tokens VALUES (?, ?, ?, NULL, ?)",
+                                         ("preview-token", person["id"], 4102444800, 1))
+                store.connection.execute(
+                    "INSERT INTO workflow_shares(id, token_hash, employee_id, person_name, month, snapshot, expires_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("preview-share", "share-hash", person["id"], "Sentetik önizleme", "2026-01",
+                     "{}", "2099-01-01", "2000-01-01"),
+                )
+                store.connection.execute(
+                    "INSERT INTO portal_requests(employee_id, kind, start_date, end_date, details, status, created_at) "
+                    "VALUES (?, 'leave', '2026-01-01', '2026-01-01', '{}', 'pending', 1)", (person["id"],),
+                )
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            connection.execute("PRAGMA user_version=2")
+            def snapshot():
+                return {
+                    "schema": connection.execute("PRAGMA user_version").fetchone()[0],
+                    **{table: list(connection.execute(f"SELECT * FROM {table} ORDER BY rowid"))
+                       for table in ("employees", "operations_lifecycle_events", "portal_tokens",
+                                     "workflow_shares", "portal_requests", "change_history", "technical_error_events")},
+                }
+            before = snapshot()
+        Store._initialized_paths.discard(str(Path(self.server.data_path).resolve()))
+        write_manifest(candidate)
+        inventory_manifest = {
+            "format": "vardiya-schema-inventory",
+            "version": 1,
+            "executable_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
+            "schema_inventory": target,
+        }
+        Path(f"{candidate}.schema-inventory.json").write_text(
+            json.dumps(inventory_manifest), encoding="utf-8",
+        )
+
+        status, info = self.json_request("/api/update")
+        self.assertEqual(status, 200, info)
+        self.assertEqual(info["schema_compatibility"]["database_schema"], 2)
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            self.assertEqual(snapshot(), before)
+
+        with patch.object(app_server.ScheduleRequestHandler, "_update_info",
+                          side_effect=sqlite3.DatabaseError("test")):
+            status, failed = self.json_request("/api/update")
+        self.assertEqual(status, 500, failed)
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            self.assertEqual(snapshot(), before)
+
+        status, preview = self.json_request("/api/update/preview", "POST", {})
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview["database_schema"], 2)
+        self.assertEqual(preview["target_schema"], SCHEMA_VERSION)
+        self.assertEqual(preview["added_tables"], ["future_feature"])
+        self.assertEqual(
+            [(item["type"], item["name"]) for item in preview["added_objects"]],
+            [("index", "future_feature_label")],
+        )
+        self.assertTrue(preview["read_only"])
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            self.assertEqual(snapshot(), before)
+
+        with patch("schema_manifest.inventory_from_connection", side_effect=sqlite3.DatabaseError("test")):
+            status, failed = self.json_request("/api/update/preview", "POST", {})
+        self.assertEqual(status, 500, failed)
+        self.assertIn("error_code", failed)
+
+        target["tables"]["future_feature"].append(
+            {"name": "ID", "type": "TEXT", "notnull": 0, "default": None, "pk": 0}
+        )
+        Path(f"{candidate}.schema-inventory.json").write_text(
+            json.dumps(inventory_manifest), encoding="utf-8",
+        )
+        status, rejected = self.json_request("/api/update/preview", "POST", {})
+        self.assertEqual(status, 400, rejected)
+        self.assertIn("envanter", rejected["error"].lower())
+
+        inventory_file = Path(f"{candidate}.schema-inventory.json")
+        target["tables"]["future_feature"].pop()
+        serialized = json.dumps(inventory_manifest)
+        inventory_file.write_text(serialized.replace('"schema_version":', '"schema_version": 1, "schema_version":', 1),
+                                  encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "yinelenen JSON anahtarı"):
+            app_server.ScheduleRequestHandler._read_update_schema_inventory(candidate)
+        status, rejected = self.json_request("/api/update/preview", "POST", {})
+        self.assertEqual(status, 400, rejected)
+        self.assertIn("yinelenen json anahtarı", rejected["error"].lower())
+
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            self.assertEqual(snapshot(), before)
+
+    def test_update_schema_preview_keeps_live_auth_checks_without_migration(self):
+        import access
+
+        with Store(self.server.data_path) as store:
+            store.save_user("Admin", "abcdef", "admin")
+            store.save_user("Viewer", "abcdef", "viewer")
+            records = {record["username"]: record for record in store._user_records()}
+        for username, role in (("Admin", "admin"), ("Viewer", "viewer")):
+            self.server.sessions[username] = {
+                "username": username, "role": role, "_account_guard": access.account_guard(records[username]),
+            }
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            connection.execute("PRAGMA user_version=2")
+        Store._initialized_paths.discard(str(Path(self.server.data_path).resolve()))
+        for path, method, body, admin_status in (
+            ("/api/update", "GET", None, 200), ("/api/update/preview", "POST", {}, 400),
+        ):
+            self.assertEqual(self.cookie_request(path, method, body)[0], 401)
+            self.assertEqual(self.cookie_request(path, method, body, cookie="vp_session=Viewer")[0], 403)
+            self.assertEqual(self.cookie_request(path, method, body, cookie="vp_session=Admin")[0], admin_status)
+        with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+            row = connection.execute("SELECT payload FROM app_settings WHERE name='users'").fetchone()
+            users = json.loads(row[0])
+            next(user for user in users if user["username"] == "Admin")["role"] = "viewer"
+            connection.execute("UPDATE app_settings SET payload=? WHERE name='users'", (json.dumps(users),))
+        self.assertEqual(self.cookie_request("/api/update", "GET", cookie="vp_session=Admin")[0], 403)
+        self.assertEqual(self.cookie_request("/api/update/preview", "POST", {}, cookie="vp_session=Admin")[0], 403)
+        with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+            connection.execute("UPDATE app_settings SET payload=? WHERE name='users'",
+                               (json.dumps([user for user in users if user["username"] != "Admin"]),))
+        self.assertEqual(self.cookie_request("/api/update", "GET", cookie="vp_session=Admin")[0], 401)
+        self.assertEqual(self.cookie_request("/api/update/preview", "POST", {}, cookie="vp_session=Admin")[0], 401)
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+
+    def test_update_preflight_rejects_low_disk_before_backup_or_process_launch(self):
+            from types import SimpleNamespace
+            from storage import SCHEMA_VERSION
+
+            root = Path(self.temp.name)
+            current = root / "VardiyaPuantaj.exe"
+            update_folder = root / "update"
+            update_folder.mkdir()
+            candidate = update_folder / current.name
+            current.write_bytes(b"synthetic-current-executable")
+            candidate.write_bytes(b"synthetic-compatible-candidate")
+
+            def write_manifest(executable):
+                manifest = {
+                    "format": "vardiya-schema-compatibility", "version": 1,
+                    "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                    "minimum_schema": 0, "maximum_schema": SCHEMA_VERSION,
+                }
+                Path(f"{executable}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            for executable in (current, candidate):
+                write_manifest(executable)
+            self.server.app_executable = current
+            with Store(self.server.data_path) as store, store.connection:
+                store._write_setting("update_settings", {"folder": str(update_folder)})
+                backup_ids_before = {item["id"] for item in store.backups()}
+            executable_bytes = current.read_bytes()
+            candidate_bytes = candidate.read_bytes()
+
+            with patch(
+                "storage.shutil.disk_usage",
+                return_value=SimpleNamespace(total=1, used=1, free=0),
+            ), patch("subprocess.Popen") as process_launch:
+                status, result = self.json_request("/api/update/apply", "POST", {})
+
+            self.assertEqual(status, 507)
+            self.assertIn("yeterli disk alanı yok", result["error"])
+            process_launch.assert_not_called()
+            self.assertEqual(current.read_bytes(), executable_bytes)
+            self.assertEqual(candidate.read_bytes(), candidate_bytes)
+            self.assertFalse(Path(f"{current}.onceki").exists())
+            with Store(self.server.data_path) as store:
+                self.assertEqual({item["id"] for item in store.backups()}, backup_ids_before)
+
+    def test_update_blocks_existing_inventories_before_backup_or_launch(self):
+        from storage import SCHEMA_VERSION
+
+        root = Path(self.temp.name) / "inventory-guard"
+        root.mkdir()
+        folder = root / "update"
+        folder.mkdir()
+        current = root / "VardiyaPuantaj.exe"
+        candidate = folder / current.name
+        previous = Path(f"{current}.onceki")
+        for index, executable in enumerate((current, candidate, previous)):
+            executable.write_bytes(("synthetic-" + "x" * (index + 1)).encode())
+            manifest = {
+                "format": "vardiya-schema-compatibility", "version": 1,
+                "executable_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+                "minimum_schema": 0, "maximum_schema": SCHEMA_VERSION,
+            }
+            Path(f"{executable}.schema.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.server.app_executable = current
+        self.server.request_exit = lambda: None
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("update_settings", {"folder": str(folder)})
+            before_backups = {item["id"] for item in store.backups()}
+        for endpoint, executable in (
+            ("/api/update/apply", current), ("/api/update/apply", candidate),
+            ("/api/update/apply", previous), ("/api/update/rollback", current),
+            ("/api/update/rollback", previous),
+        ):
+            with self.subTest(endpoint=endpoint, executable=executable):
+                inventory = Path(f"{executable}.schema-inventory.json")
+                inventory.write_bytes(b"synthetic inventory")
+                try:
+                    with patch("subprocess.Popen") as launch:
+                        status, result = self.json_request(endpoint, "POST", {})
+                    self.assertEqual(status, 400, result)
+                    self.assertIn("elle kurun", result["error"])
+                    launch.assert_not_called()
+                    self.assertEqual(inventory.read_bytes(), b"synthetic inventory")
+                    with Store(self.server.data_path) as store:
+                        self.assertEqual({item["id"] for item in store.backups()}, before_backups)
+                finally:
+                    inventory.unlink()
+        for endpoint in ("/api/update/apply", "/api/update/rollback"):
+            with self.subTest(endpoint=endpoint, inventory="absent"):
+                with patch("subprocess.Popen") as launch:
+                    status, result = self.json_request(endpoint, "POST", {})
+                self.assertEqual(status, 200, result)
+                launch.assert_called_once()
+                script = base64.b64decode(launch.call_args.args[0][-1]).decode("utf-16le")
+                self.assertIn('Test-Path -LiteralPath "$image.schema-inventory.json"', script)
+                self.assertLess(script.index('Test-Path -LiteralPath "$image.schema-inventory.json"'),
+                                script.index("$commitStarted = $true"))
+                with Store(self.server.data_path) as store:
+                    self.assertTrue(store.verify_backup(result["backup"])["valid"])
 
     def test_compatible_update_and_rollback_start_with_verified_backup(self):
         from storage import SCHEMA_VERSION, Store
@@ -2134,6 +6386,368 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(exits, [True, True])
         self.assertEqual(candidate.read_bytes(), before_candidate)
 
+    def test_direct_settings_writes_recheck_real_session_under_write_lock(self):
+        import operations
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)["settings"]
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        original_authorizer = operations._manager_authorizer
+
+        def revoke_inside_lock(handler, store):
+            check = original_authorizer(handler, store)
+            calls = 0
+
+            def authorize():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    self.assertTrue(store.connection.in_transaction)
+                    self.server.sessions.clear()
+                check()
+            return authorize
+
+        cases = (
+            ("/api/ui-settings", data["ui_settings"], "ui_settings"),
+            ("/api/template-library", {"items": data["template_library"]}, "template_library"),
+            ("/api/warning-rules", data["ignored_warnings"], "ignored_warnings"),
+            ("/api/workbook-settings", data["workbook_settings"], "workbook_settings"),
+            ("/api/holidays", {"holidays": data["custom_holidays"]}, "custom_holidays"),
+            ("/api/backup-settings", data["backup_settings"], "backup_settings"),
+        )
+        for path, body, key in cases:
+            with self.subTest(path=path):
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                        {"username": "Admin", "password": "abcdef"})
+                self.assertEqual(status, 200)
+                with Store(self.server.data_path) as store:
+                    before = store._setting(key, None)
+                with patch("operations._manager_authorizer", side_effect=revoke_inside_lock):
+                    status, result, _ = self.cookie_request(path, "PUT", body, cookie=admin)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturumu artık geçerli değil", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting(key, None), before)
+
+    def test_concurrent_warning_ignores_preserve_both_rules(self):
+        import warning_rules
+        original_load = warning_rules.load
+        first_loaded, release_first, second_started, second_done = (threading.Event() for _ in range(4))
+
+        def delayed_load(store):
+            rules = original_load(store)
+            if not first_loaded.is_set():
+                first_loaded.set()
+                if not release_first.wait(5):
+                    raise TimeoutError("Sentetik uyarı testi zaman aşımı")
+            return rules
+
+        def ignore_second():
+            second_started.set()
+            try:
+                return self.json_request("/api/warning-rules/ignore", "POST", {
+                    "scope": "type", "item": {"type": "ikinci"},
+                })
+            finally:
+                second_done.set()
+
+        with patch("warning_rules.load", side_effect=delayed_load), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.json_request, "/api/warning-rules/ignore", "POST", {
+                "scope": "type", "item": {"type": "birinci"},
+            })
+            try:
+                self.assertTrue(first_loaded.wait(5))
+                second = pool.submit(ignore_second)
+                self.assertTrue(second_started.wait(5))
+                self.assertFalse(second_done.wait(0.2))
+            finally:
+                release_first.set()
+            self.assertEqual(first.result(timeout=5)[0], 200)
+            self.assertEqual(second.result(timeout=5)[0], 200)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(set(warning_rules.load(store)["type"]), {"birinci", "ikinci"})
+
+    def test_warning_rule_corruption_and_capacity_do_not_erase_records(self):
+        cases = ('{', json.dumps({"once": ["keep"], "person": "broken"}),
+                 json.dumps({"once": [None]}), json.dumps({"type": ["x"] * 2001}))
+        for payload in cases:
+            with self.subTest(payload=payload[:80]):
+                with Store(self.server.data_path) as store, store.connection:
+                    store.connection.execute(
+                        "INSERT OR REPLACE INTO app_settings(name, payload) VALUES ('ignored_warnings', ?)",
+                        (payload,))
+                status, _ = self.json_request("/api/warning-rules", "PUT", {"type": []})
+                self.assertEqual(status, 400)
+                status, _ = self.json_request("/api/warning-rules/ignore", "POST", {
+                    "scope": "type", "item": {"type": "sentetik"},
+                })
+                self.assertEqual(status, 400)
+                status, result = self.json_request("/api/reports/settings-export")
+                self.assertEqual(status, 400)
+                self.assertIn("eksik ayar dosyası oluşturulmadı", result["error"])
+                with Store(self.server.data_path) as store:
+                    saved = store.connection.execute(
+                        "SELECT payload FROM app_settings WHERE name='ignored_warnings'").fetchone()[0]
+                    self.assertEqual(saved, payload)
+
+        full = {"type": [f"rule-{index}" for index in range(2000)]}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("ignored_warnings", full)
+        status, result = self.json_request("/api/warning-rules/ignore", "POST", {
+            "scope": "type", "item": {"type": "additional"},
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("önce eski bir kuralı kaldırın", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("ignored_warnings", None), full)
+
+    def test_warning_rules_history_is_atomic_without_personal_details(self):
+        import warning_rules
+        with Store(self.server.data_path) as store:
+            warning_rules.ignore(store, "person", {"type": "sentetik", "name": "Özel Ad"})
+            history = store.change_history(action="settings.warning_rules")[0]["details"]
+            self.assertEqual(history, {"before": {"once": 0, "person": 0, "type": 0},
+                                       "after": {"once": 0, "person": 1, "type": 0}})
+            self.assertNotIn("Özel Ad", json.dumps(history, ensure_ascii=False))
+            before = warning_rules.load(store)
+            for operation in (
+                lambda: warning_rules.save(store, {}),
+                lambda: warning_rules.ignore(store, "type", {"type": "diğer"}),
+            ):
+                with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                    with self.assertRaises(RuntimeError):
+                        operation()
+                self.assertEqual(warning_rules.load(store), before)
+            self.assertEqual(len(store.change_history(action="settings.warning_rules")), 1)
+
+    def test_warning_ignore_rechecks_session_under_write_lock(self):
+        import operations
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                {"username": "Admin", "password": "abcdef"})
+        self.assertEqual(status, 200)
+        original_authorizer = operations._manager_authorizer
+
+        def revoke_inside_lock(handler, store):
+            check = original_authorizer(handler, store)
+            calls = 0
+
+            def authorize():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    self.assertTrue(store.connection.in_transaction)
+                    self.server.sessions.clear()
+                check()
+            return authorize
+
+        body = {"scope": "type", "item": {"type": "sentetik"}}
+        with patch("operations._manager_authorizer", side_effect=revoke_inside_lock):
+            status, result, _ = self.cookie_request("/api/warning-rules/ignore", "POST", body, cookie=admin)
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertIsNone(store._setting("ignored_warnings", None))
+        status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                {"username": "Admin", "password": "abcdef"})
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/warning-rules/ignore", "POST", body, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertIn("sentetik", result["rules"]["type"])
+
+    def test_direct_settings_writes_accept_live_manager_session(self):
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)["settings"]
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                {"username": "Admin", "password": "abcdef"})
+        self.assertEqual(status, 200)
+        for path, body in (
+            ("/api/ui-settings", data["ui_settings"]),
+            ("/api/template-library", {"items": data["template_library"]}),
+            ("/api/warning-rules", data["ignored_warnings"]),
+            ("/api/workbook-settings", data["workbook_settings"]),
+            ("/api/holidays", {"holidays": data["custom_holidays"]}),
+            ("/api/backup-settings", data["backup_settings"]),
+        ):
+            with self.subTest(path=path):
+                status, result, _ = self.cookie_request(path, "PUT", body, cookie=admin)
+                self.assertEqual(status, 200, result)
+
+    def test_settings_import_rechecks_real_session_during_supported_group_writes(self):
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+
+        for key in ("quick_entries", "schedule_sections", "overtime_settings",
+                    "schedule_validation_settings", "planning_settings", "compliance_settings"):
+            with self.subTest(key=key):
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                        {"username": "Admin", "password": "abcdef"})
+                self.assertEqual(status, 200)
+                with Store(self.server.data_path) as store:
+                    before = store._setting(key, None)
+                with patch.object(Store, "_backup_before_change", backup_then_revoke):
+                    status, result, _ = self.cookie_request("/api/workspace/settings-import", "POST", {
+                        "data": data, "keys": [key],
+                    }, cookie=admin)
+                self.assertEqual(status, 403, result)
+                self.assertIn("oturumu artık geçerli değil", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting(key, None), before)
+                    self.assertEqual(store.change_history(action="settings.import"), [])
+
+    def test_settings_import_rechecks_remaining_groups_under_write_lock(self):
+        import operations
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        original_authorizer = operations._manager_authorizer
+
+        def revoke_inside_lock(handler, store):
+            check = original_authorizer(handler, store)
+            calls = 0
+
+            def authorize():
+                nonlocal calls
+                calls += 1
+                if calls == 4:
+                    self.assertTrue(store.connection.in_transaction)
+                    self.server.sessions.clear()
+                check()
+            return authorize
+
+        for key in ("ui_settings", "template_library", "ignored_warnings", "workbook_settings",
+                    "custom_holidays", "backup_settings"):
+            with self.subTest(key=key):
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                        {"username": "Admin", "password": "abcdef"})
+                self.assertEqual(status, 200)
+                with Store(self.server.data_path) as store:
+                    before = store._setting(key, None)
+                with patch("operations._manager_authorizer", side_effect=revoke_inside_lock):
+                    status, result, _ = self.cookie_request("/api/workspace/settings-import", "POST", {
+                        "data": data, "keys": [key],
+                    }, cookie=admin)
+                self.assertEqual(status, 403, result)
+                self.assertIn("oturumu artık geçerli değil", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting(key, None), before)
+                    self.assertEqual(store.change_history(action="settings.import"), [])
+
+    def test_settings_import_reports_session_revocation_after_prior_group(self):
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)
+        data["settings"]["quick_entries"] = []
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                {"username": "Admin", "password": "abcdef"})
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        calls = 0
+
+        def revoke_on_second_backup(store):
+            nonlocal calls
+            calls += 1
+            original_backup(store)
+            if calls == 2:
+                self.server.sessions.clear()
+
+        with patch.object(Store, "_backup_before_change", revoke_on_second_backup):
+            status, result, _ = self.cookie_request("/api/workspace/settings-import", "POST", {
+                "data": {"format": data["format"], "settings": {
+                    "quick_entries": data["settings"]["quick_entries"],
+                    "schedule_validation_settings": data["settings"]["schedule_validation_settings"],
+                }},
+            }, cookie=admin)
+        self.assertEqual(status, 403, result)
+        self.assertIn("önceki gruplar uygulanmış olabilir", result["error"])
+        self.assertIn("İşlem öncesi yedek:", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("quick_entries", None), [])
+            self.assertIsNone(store._setting("schedule_validation_settings", None))
+
+    def test_settings_import_rejects_changed_group_after_preview_and_backup(self):
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)
+        status, preview = self.json_request("/api/workspace/settings-import/preview", "POST", {
+            "data": data, "keys": ["quick_entries"],
+        })
+        self.assertEqual(status, 200)
+        revision = preview["groups"][0]["revision"]
+        self.assertRegex(revision, r"^[a-f0-9]{64}$")
+        status, backup = self.json_request("/api/workspace/settings-import/backup", "POST", {})
+        self.assertEqual(status, 200)
+        replacement = [{"id": "other", "label": "Diğer", "code": "G", "start": "08:00", "end": "16:00"}]
+
+        def concurrent_write(store):
+            with closing(sqlite3.connect(self.server.data_path)) as other, other:
+                other.execute("INSERT OR REPLACE INTO app_settings(name, payload) VALUES ('quick_entries', ?)",
+                              (json.dumps(replacement),))
+
+        with patch.object(Store, "_backup_before_change", concurrent_write):
+            status, result = self.json_request("/api/workspace/settings-import", "POST", {
+                "data": data, "keys": ["quick_entries"], "backup": backup["backup"],
+                "expected_revision": revision,
+            })
+        self.assertEqual(status, 409, result)
+        self.assertIn("önizlemeden sonra değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.quick_entries(), replacement)
+            self.assertEqual(store.change_history(action="settings.quick_entries"), [])
+
+        status, preview = self.json_request("/api/workspace/settings-import/preview", "POST", {
+            "data": data, "keys": ["quick_entries"],
+        })
+        self.assertEqual(status, 200)
+        status, result = self.json_request("/api/workspace/settings-import", "POST", {
+            "data": data, "keys": ["quick_entries"], "backup": backup["backup"],
+            "expected_revision": preview["groups"][0]["revision"],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["applied"], ["Hızlı girişler"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.quick_entries(), data["settings"]["quick_entries"])
+
+    def test_settings_import_accepts_preview_revision_for_each_staged_group(self):
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            data = workspace_tools.export_settings(store)
+        status, preview = self.json_request("/api/workspace/settings-import/preview", "POST", {"data": data})
+        self.assertEqual(status, 200)
+        status, backup = self.json_request("/api/workspace/settings-import/backup", "POST", {})
+        self.assertEqual(status, 200)
+        for group in preview["groups"]:
+            with self.subTest(key=group["key"]):
+                self.assertRegex(group["revision"], r"^[a-f0-9]{64}$")
+                status, result = self.json_request("/api/workspace/settings-import", "POST", {
+                    "data": data, "keys": [group["key"]], "backup": backup["backup"],
+                    "expected_revision": group["revision"],
+                })
+                self.assertEqual(status, 200, result)
+                self.assertEqual(len(result["applied"]), 1, result)
+
     def test_settings_import_stages_groups_with_verified_backup_and_partial_completion(self):
         import workspace_tools
         with app_server.Store(self.server.data_path) as store:
@@ -2228,6 +6842,11 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual(result["settings"]["shortcuts"], {"zoom-in": "Ctrl+Shift+Z", "jump": ""})
         self.assertTrue(result["settings"]["hide_empty_rows"])
+        status, history = self.json_request("/api/history?action=settings.table_display")
+        self.assertEqual(status, 200)
+        self.assertEqual(history["history"][0]["details"]["changes"], {
+            "density": {"before": "comfortable", "after": "compact"},
+        })
         status, result = self.json_request("/api/ui-settings", "PUT", {
             "shortcuts": {"zoom-in": "Ctrl+M", "zoom-out": "Ctrl+M"},
         })
@@ -2268,6 +6887,342 @@ class ApplicationTests(unittest.TestCase):
         })
         self.assertEqual((result["done"], result["blocked"]), ([second["id"]], [first["id"]]))
         self.assertEqual(self.json_request("/api/personnel/bulk", "POST", {"ids": [], "action": "delete"})[0], 400)
+
+    def test_bulk_personnel_reports_per_person_failures_for_status_and_profile(self):
+        first, second = self.add_person("Toplu Bir"), self.add_person("Toplu İki")
+        missing = max(first["id"], second["id"]) + 1000
+        ids = [first["id"], missing, second["id"]]
+        batch_ids = []
+        for action, value in (("deactivate", None), ("section", "MARKET")):
+            status, result = self.json_request("/api/personnel/bulk", "POST",
+                                               {"ids": ids, "action": action, "value": value})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["done"], [first["id"], second["id"]])
+            self.assertEqual(result["blocked"], [missing])
+            self.assertIn("bulunamadı", result["errors"][str(missing)])
+            history_action = "employee.status" if action == "deactivate" else "employee.profile"
+            with Store(self.server.data_path) as store:
+                events = store.change_history(action=history_action)[:2]
+            self.assertEqual({event["details"]["employee_id"] for event in events}, {first["id"], second["id"]})
+            self.assertEqual(len({event["details"]["batch_id"] for event in events}), 1)
+            batch_ids.append(events[0]["details"]["batch_id"])
+        self.assertNotEqual(batch_ids[0], batch_ids[1])
+        people = {item["id"]: item for item in self.json_request("/api/personnel-overview")[1]["people"]}
+        for person in (first, second):
+            self.assertFalse(people[person["id"]]["active"])
+            self.assertEqual(people[person["id"]]["home_section"], "MARKET")
+
+    def test_bulk_history_group_survives_partial_failure(self):
+        first, second = self.add_person("Toplu İlk"), self.add_person("Toplu Hata")
+        original = Store.record_change
+
+        def fail_second(store, action, summary, details=None):
+            if action == "employee.status" and details["employee_id"] == second["id"]:
+                raise sqlite3.OperationalError("history failed")
+            return original(store, action, summary, details)
+
+        with patch.object(Store, "record_change", fail_second):
+            status, _ = self.json_request("/api/personnel/bulk", "POST", {
+                "ids": [first["id"], second["id"]], "action": "deactivate",
+            })
+        self.assertEqual(status, 500)
+        with Store(self.server.data_path) as store:
+            people = {person["id"]: person for person in store.people()}
+            self.assertFalse(people[first["id"]]["active"])
+            self.assertTrue(people[second["id"]]["active"])
+            events = store.change_history(action="employee.status")
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["details"]["employee_id"], first["id"])
+            self.assertRegex(events[0]["details"]["batch_id"], r"^[a-f0-9]{32}$")
+
+    def test_bulk_delete_continues_if_blocked_person_disappears_before_preview(self):
+        first, second = self.add_person("Önizleme Bir"), self.add_person("Önizleme İki")
+        delete = Store.delete_person
+
+        def delete_with_race(store, employee_id, *args, **kwargs):
+            if employee_id == first["id"]:
+                raise PermissionError("Kayıtlı veri var.")
+            return delete(store, employee_id, *args, **kwargs)
+
+        with patch.object(Store, "delete_person", delete_with_race), \
+                patch.object(Store, "person_deletion_preview", side_effect=ValueError("Personel bulunamadı.")):
+            status, result = self.json_request("/api/personnel/bulk", "POST",
+                                               {"ids": [first["id"], second["id"]], "action": "delete"})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["done"], [second["id"]])
+        self.assertEqual(result["blocked"], [first["id"]])
+        self.assertEqual(result["errors"][str(first["id"])], "Personel bulunamadı.")
+        self.assertNotIn(str(first["id"]), result["previews"])
+        people = {item["id"] for item in self.json_request("/api/personnel-overview")[1]["people"]}
+        self.assertIn(first["id"], people)
+        self.assertNotIn(second["id"], people)
+
+    def test_task_points_manager_api_rejects_viewer_and_preserves_schedule(self):
+        person = self.add_person("Görev Noktası Personeli")
+        day, month = "2026-10-12", "2026-10"
+        status, _ = self.json_request("/api/schedule", "PUT", {"month": month, "revision": "", "entries": [{
+            "row_id": "point-person", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+            "days": {day: {"kind": "work", "start": "08:00", "end": "17:00"}},
+        }]})
+        self.assertEqual(status, 200)
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        self.assertEqual(self.cookie_request("/api/users", "PUT", {
+            "username": "İzleyici", "password": "gizli123", "role": "viewer",
+        }, cookie=admin)[0], 200)
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST",
+                                           {"username": "İzleyici", "password": "gizli123"})
+        route = "/api/operations/task-points"
+        query = f"{route}?month={month}&date={day}"
+        create = {"month": month, "action": "create", "name": "Kasa", "section": "MARKET"}
+        self.assertEqual(self.cookie_request(query, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(route, "POST", create, cookie=viewer)[0], 403)
+        status, point, _ = self.cookie_request(route, "POST", create, cookie=admin)
+        self.assertEqual(status, 201, point)
+        status, before, _ = self.cookie_request(query, cookie=admin)
+        self.assertEqual(status, 200, before)
+        assignment = {"month": month, "action": "assign", "date": day, "point_id": point["point"]["id"],
+                      "employee_id": person["id"], "start": "09:00", "end": "10:00",
+                      "revisions": before["revisions"]}
+        self.assertEqual(self.cookie_request(route, "POST", assignment, cookie=viewer)[0], 403)
+        status, result, _ = self.cookie_request(route, "POST", assignment, cookie=admin)
+        self.assertEqual(status, 201, result)
+        status, after, _ = self.cookie_request(query, cookie=admin)
+        self.assertEqual(status, 200, after)
+        self.assertEqual(after["items"][0]["id"], result["item"]["id"])
+        self.assertEqual(after["revisions"], before["revisions"])
+        coverage = {"month": month, "action": "coverage", "date": day, "point_id": point["point"]["id"],
+                    "start": "08:00", "end": "10:00"}
+        self.assertEqual(self.cookie_request(route, "POST", coverage, cookie=viewer)[0], 403)
+        status, preview, _ = self.cookie_request(route, "POST", coverage, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        self.assertEqual([row["status"] for row in preview["rows"]], ["existing_gap", "covered"])
+        outage = {**coverage, "action": "equipment-outage", "start": "09:30"}
+        self.assertEqual(self.cookie_request(route, "POST", outage, cookie=viewer)[0], 403)
+        status, preview, _ = self.cookie_request(route, "POST", outage, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        self.assertEqual([(item["start"], item["end"]) for item in preview["affected"]], [("09:30", "10:00")])
+        self.assertEqual(self.cookie_request(query, cookie=admin)[1]["items"], after["items"])
+        status, second_point, _ = self.cookie_request(route, "POST", {**create, "name": "Reyon"}, cookie=admin)
+        self.assertEqual(status, 201, second_point)
+        rotation = {"month": month, "action": "rotation-preview", "date": day,
+                    "first_id": point["point"]["id"], "second_id": second_point["point"]["id"],
+                    "start": "08:00", "switch": "09:00", "end": "10:00",
+                    "first_skill": "", "second_skill": "Kasa"}
+        self.assertEqual(self.cookie_request(route, "POST", rotation, cookie=viewer)[0], 403)
+        status, preview, _ = self.cookie_request(route, "POST", rotation, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        self.assertFalse(preview["candidates"][0]["eligible"])
+        self.assertTrue(any("kayıtlı görev var" in reason for reason in preview["candidates"][0]["reasons"]))
+        self.assertTrue(any("yetkinliği kayıtlı değil" in reason for reason in preview["candidates"][0]["reasons"]))
+        self.assertEqual(self.cookie_request(query, cookie=admin)[1]["items"], after["items"])
+        activity = {"month": month, "date": day, "section": "MARKET", "kind": "break",
+                    "start": "09:15", "end": "09:30", "employee_id": person["id"],
+                    "recipient_id": None, "protect_task_coverage": True}
+        self.assertEqual(self.cookie_request("/api/operations/shift-activities", "POST", activity, cookie=viewer)[0], 403)
+        status, result, _ = self.cookie_request("/api/operations/shift-activities", "POST", activity, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("yeni personel boşluğu", result["error"])
+        status, activities, _ = self.cookie_request(
+            f"/api/operations/shift-activities?month={month}&date={day}", cookie=admin)
+        self.assertEqual(status, 200, activities)
+        self.assertEqual(activities["items"], [])
+        training = {"month": month, "date": day, "section": "MARKET", "action": "training-preview",
+                    "start": "09:15", "end": "09:30", "employee_id": person["id"]}
+        self.assertEqual(self.cookie_request("/api/operations/shift-activities", "POST", training, cookie=viewer)[0], 403)
+        status, preview, _ = self.cookie_request("/api/operations/shift-activities", "POST", training, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview["task_conflicts"][0]["point"], "Kasa")
+        self.assertEqual([(row["before"], row["during"]) for row in preview["point_coverage"]],
+                         [("covered", "break_gap")])
+        training_save = {**training, "action": "training-plan-save", "title": "Kasa eğitimi",
+                         "preview_fingerprint": preview["preview_fingerprint"]}
+        self.assertEqual(self.cookie_request(
+            "/api/operations/shift-activities", "POST", training_save, cookie=viewer)[0], 403)
+        status, saved_training, _ = self.cookie_request(
+            "/api/operations/shift-activities", "POST", training_save, cookie=admin)
+        self.assertEqual(status, 201, saved_training)
+        training_cancel = {"action": "training-plan-cancel", "id": saved_training["plan"]["id"]}
+        self.assertEqual(self.cookie_request(
+            "/api/operations/shift-activities", "POST", training_cancel, cookie=viewer)[0], 403)
+        status, cancelled_training, _ = self.cookie_request(
+            "/api/operations/shift-activities", "POST", training_cancel, cookie=admin)
+        self.assertEqual(status, 200, cancelled_training)
+        self.assertEqual(cancelled_training["training_plans"][0]["status"], "cancelled")
+        self.assertEqual(self.cookie_request(
+            f"/api/operations/shift-activities?month={month}&date={day}", cookie=admin)[1]["items"], [])
+        distribution = {"month": month, "date": day, "section": "MARKET",
+                        "action": "break-distribution-preview", "employee_ids": [person["id"]],
+                        "start": "09:15", "end": "09:30", "duration": 15}
+        self.assertEqual(self.cookie_request("/api/operations/shift-activities", "POST", distribution, cookie=viewer)[0], 403)
+        status, preview, _ = self.cookie_request("/api/operations/shift-activities", "POST", distribution, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        self.assertEqual(preview["proposals"], [])
+        self.assertEqual(self.cookie_request(
+            f"/api/operations/shift-activities?month={month}&date={day}", cookie=admin)[1]["items"], [])
+        wage = {"month": month, "action": "wage-comparison",
+                "rates": {str(person["id"]): {"basis": "hourly", "amount": 100}},
+                "hours_per_month": 225, "overtime_multiplier": 1.5, "holiday_multiplier": 2,
+                "change_percent": 10}
+        with Store(self.server.data_path) as store:
+            history = store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0]
+            profile = store.employee_profile(person["id"])
+        self.assertEqual(self.cookie_request("/api/operations/cost", "POST", wage, cookie=viewer)[0], 403)
+        status, comparison, _ = self.cookie_request("/api/operations/cost", "POST", wage, cookie=admin)
+        self.assertEqual(status, 200, comparison)
+        self.assertGreater(comparison["difference"], 0)
+        budget = {key: value for key, value in wage.items() if key != "change_percent"}
+        budget.update(action="budget-comparison", budget=0)
+        self.assertEqual(self.cookie_request("/api/operations/cost", "POST", budget, cookie=viewer)[0], 403)
+        status, comparison, _ = self.cookie_request("/api/operations/cost", "POST", budget, cookie=admin)
+        self.assertEqual(status, 200, comparison)
+        self.assertTrue(comparison["comparable"])
+        self.assertGreater(comparison["difference"], 0)
+        self.assertEqual(self.cookie_request("/api/operations/cost", "POST", {**budget, "extra": 1}, cookie=admin)[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM change_history").fetchone()[0], history)
+            self.assertEqual(store.employee_profile(person["id"]), profile)
+
+    def test_task_points_account_change_rejected_inside_write(self):
+        import task_points
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        original = task_points.create_point
+
+        def changed_before_create(store, name, section, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, name, section, authorize=authorize)
+
+        with patch.object(task_points, "create_point", changed_before_create):
+            status, result, _ = self.cookie_request("/api/operations/task-points", "POST", {
+                "month": "2026-10", "action": "create", "name": "Kasa", "section": "MARKET",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(task_points.list_day(store, "2026-10-12")["points"], [])
+
+    def test_shift_activity_account_change_rejected_inside_write(self):
+        import operations
+        person = self.add_person("Mola Personeli")
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        original = operations.save_shift_activity
+
+        def changed_before_save(store, payload, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, payload, authorize=authorize)
+
+        with patch.object(operations, "save_shift_activity", changed_before_save):
+            status, result, _ = self.cookie_request("/api/operations/shift-activities", "POST", {
+                "month": "2026-10", "date": "2026-10-12", "section": "MARKET", "kind": "break",
+                "start": "09:00", "end": "09:15", "employee_id": person["id"],
+                "recipient_id": None, "protect_task_coverage": True,
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("shift_activities", {}), {})
+
+    def test_open_shift_manager_api_rejects_viewer_and_applies_only_volunteer(self):
+        import open_shifts
+        import operations
+        person = self.add_person("Açık Vardiya Personeli")
+        day = (date.today() + timedelta(days=10)).isoformat()
+        month = day[:7]
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        self.assertEqual(self.cookie_request("/api/users", "PUT", {
+            "username": "İzleyici", "password": "gizli123", "role": "viewer",
+        }, cookie=admin)[0], 200)
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST",
+                                           {"username": "İzleyici", "password": "gizli123"})
+        route = "/api/operations/open-shifts"
+        create = {"month": month, "action": "create", "date": day,
+                  "section": "MARKET", "start": "09:00", "end": "17:00"}
+        self.assertEqual(self.cookie_request(route, "POST", create, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request(route + "?month=" + month, cookie=viewer)[0], 403)
+        candidate_query = {**create, "action": "candidates"}
+        self.assertEqual(self.cookie_request(route, "POST", candidate_query, cookie=viewer)[0], 403)
+        with Store(self.server.data_path) as store:
+            store.save_planning_settings({
+                "daily_limit": 0, "skill_requirements": [{"section": "MARKET", "skill": "Forklift"}],
+            })
+            store.save_employee_profile(person["id"], {"skills": ["Forklift"]})
+            unqualified = store.add_person("Açık Vardiya Yetkinliksiz")
+            preference_only = store.add_person("Açık Vardiya Tercihli")
+            store.save_employee_profile(preference_only["id"], {"skills": ["Forklift"]})
+            hard_unavailable = store.add_person("Açık Vardiya Kesin Kısıtlı")
+            conflicted = store.add_person("Açık Vardiya Çakışmalı")
+            for employee_id, preference in ((preference_only["id"], True), (hard_unavailable["id"], False)):
+                with store.connection:
+                    operations.save_availability(store.connection, {
+                        "employee_id": employee_id, "start_date": day, "end_date": day,
+                        "unavailable_weekdays": [date.fromisoformat(day).weekday()],
+                        "preference": preference,
+                    }, store.people())
+            store.save_schedule_month(month, [{
+                "row_id": "candidate-conflict", "employee_id": conflicted["id"], "section": "MARKET",
+                "slot": 1, "days": {day: {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }], "")
+        status, pool, _ = self.cookie_request(route, "POST", candidate_query, cookie=admin)
+        self.assertEqual(status, 200, pool)
+        suggestions = {item["employee_id"]: item for item in pool["candidates"]}
+        self.assertTrue(suggestions[person["id"]]["eligible"])
+        self.assertFalse(suggestions[unqualified["id"]]["eligible"])
+        self.assertTrue(any("yetkinlik" in reason.lower() for reason in suggestions[unqualified["id"]]["reasons"]))
+        self.assertTrue(suggestions[preference_only["id"]]["eligible"])
+        self.assertTrue(any(day in warning for warning in suggestions[preference_only["id"]]["advisories"]))
+        self.assertFalse(suggestions[hard_unavailable["id"]]["eligible"])
+        self.assertTrue(any(day in reason for reason in suggestions[hard_unavailable["id"]]["reasons"]))
+        self.assertFalse(suggestions[conflicted["id"]]["eligible"])
+        self.assertTrue(any("çakış" in reason.lower() for reason in suggestions[conflicted["id"]]["reasons"]))
+        self.assertIn("Bölüm için gereken yetkinlikler", pool["checked_rules"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(open_shifts.manager_offers(store, month), [])
+        status, result, _ = self.cookie_request(route, "POST", create, cookie=admin)
+        self.assertEqual(status, 201, result)
+        identifier = result["item"]["id"]
+        with Store(self.server.data_path) as store:
+            store.connection.execute("BEGIN IMMEDIATE")
+            with store.connection:
+                open_shifts.respond(store, person["id"], identifier, "volunteer")
+        status, listing, _ = self.cookie_request(route + "?month=" + month, cookie=admin)
+        self.assertEqual(status, 200, listing)
+        applicant = listing["items"][0]["applicants"][0]
+        payload = {"month": month, "action": "approve", "id": identifier,
+                   "employee_id": person["id"], "revision": listing["revision"],
+                   "advisories": applicant["advisories"]}
+        self.assertEqual(self.cookie_request(route, "POST", payload, cookie=viewer)[0], 403)
+        status, result, _ = self.cookie_request(route, "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.cookie_request(route, "POST", payload, cookie=admin)[0], 400)
+        with Store(self.server.data_path) as store:
+            assigned = next(row for row in store.schedule_month(month)["entries"]
+                            if row["employee_id"] == person["id"])
+            self.assertEqual(assigned["days"][day]["start"], "09:00")
+            self.assertFalse(store._setting("published_plans", {}).get(month))
+
+    def test_open_shift_manager_account_change_rejected_inside_write(self):
+        import open_shifts
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        day = (date.today() + timedelta(days=10)).isoformat()
+        original = open_shifts.create
+
+        def changed_before_create(store, fields, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, fields, authorize=authorize)
+
+        with patch.object(open_shifts, "create", changed_before_create):
+            status, result, _ = self.cookie_request("/api/operations/open-shifts", "POST", {
+                "month": day[:7], "action": "create", "date": day,
+                "section": "MARKET", "start": "09:00", "end": "17:00",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(open_shifts.manager_offers(store, day[:7]), [])
 
     def test_midnight_end_accepts_24_00_and_exports_as_24_hours(self):
         person = self.add_person("Gece Yarısı")
@@ -2378,6 +7333,55 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(len(gap), 1)
         self.assertIn("en düşük sayı 1", gap[0]["message"])
 
+    def test_correction_decisions_recheck_authorization_and_backup(self):
+        import attendance_corrections
+        employee = self.add_person("Puantaj Personeli")["id"]
+        with Store(self.server.data_path) as store:
+            with store.connection:
+                store.connection.execute(
+                    "INSERT INTO attendance_corrections VALUES (?,?,?,?,?,?,?,?,?,'pending',NULL,NULL)",
+                    ("pending", "2026-10", "2026-10-12", employee, "R", "Eski talep", "x", "Test", "2026-10-01"))
+            before = store.attendance_month("2026-10")
+            for approve in (True, False):
+                payload = {"month": "2026-10", "id": "pending", "approve": approve}
+                with self.subTest(approve=approve):
+                    with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                        with self.assertRaisesRegex(OSError, "yedek hatası"):
+                            attendance_corrections.decide(None, store, payload)
+                    authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+                    with patch.object(store, "_backup_before_change") as backup:
+                        with self.assertRaisesRegex(ValueError, "yetki değişti"):
+                            attendance_corrections.decide(None, store, payload, authorize=authorization)
+                        backup.assert_called_once()
+                    self.assertEqual(authorization.call_count, 2)
+                    self.assertEqual(store.attendance_month("2026-10"), before)
+                    self.assertEqual(store.connection.execute(
+                        "SELECT status FROM attendance_corrections WHERE id='pending'").fetchone()[0], "pending")
+
+    def test_attendance_correction_rejects_unsafe_person_ids_but_allows_rejection(self):
+        from storage import Store
+        route = "/api/attendance/corrections"
+        month, day = "2026-10", "2026-10-12"
+        before = self.json_request(f"/api/attendance?month={month}")[1]["overrides"]
+        for unsafe in (2**53, 2**53 + 1):
+            with self.subTest(employee_id=unsafe):
+                status, result = self.json_request(f"{route}?month={month}&date={day}&employee_id={unsafe}")
+                self.assertEqual(status, 400, result)
+                self.assertIn("güvenle okunamıyor", result["error"])
+                status, result = self.json_request(route, "POST", {
+                    "month": month, "date": day, "employee_id": unsafe, "code": "R",
+                    "reason": "Kaynak kontrolü", "fingerprint": "x"})
+                self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute(
+                "INSERT INTO attendance_corrections VALUES (?,?,?,?,?,?,?,?,?,'pending',NULL,NULL)",
+                ("legacy", month, day, 2**53, "R", "Eski talep", "x", "Test", "2026-10-01"))
+        status, result = self.json_request(route, "PUT", {"month": month, "id": "legacy", "approve": True})
+        self.assertEqual(status, 400, result)
+        self.assertIn("güvenle okunamıyor", result["error"])
+        self.assertEqual(self.json_request(f"/api/attendance?month={month}")[1]["overrides"], before)
+        self.assertEqual(self.json_request(route, "PUT", {"month": month, "id": "legacy", "approve": False})[0], 200)
+
     def test_attendance_correction_approves_only_one_cell_and_respects_period_lock(self):
         employee = self.add_person("Düzeltme Personeli")["id"]
         month, day, second = "2026-10", "2026-10-12", "2026-10-13"
@@ -2391,9 +7395,18 @@ class ApplicationTests(unittest.TestCase):
         status, preview = self.json_request(f"{route}?month={month}&date={day}&employee_id={employee}")
         self.assertEqual(status, 200, preview)
         self.assertEqual(preview["code"], "X")
+        status, proposed_preview = self.json_request(
+            f"{route}?month={month}&date={day}&employee_id={employee}&code=R"
+        )
+        self.assertEqual(status, 200, proposed_preview)
+        self.assertEqual(proposed_preview["monthly_code_totals"], {
+            "before": {"H": 1, "X": 1}, "after": {"H": 1, "R": 1},
+        })
+        self.assertEqual(proposed_preview["fingerprint"], preview["fingerprint"])
+        self.assertEqual(self.json_request(attendance)[1]["overrides"], initial)
         status, created = self.json_request(route, "POST", {
             "month": month, "date": day, "employee_id": employee, "code": "R",
-            "reason": "Kaynak karşılaştırıldı", "fingerprint": preview["fingerprint"],
+            "reason": "Kaynak karşılaştırıldı", "fingerprint": proposed_preview["fingerprint"],
         })
         self.assertEqual(status, 201, created)
         self.assertEqual(self.json_request(attendance)[1]["overrides"], initial)
@@ -2405,6 +7418,12 @@ class ApplicationTests(unittest.TestCase):
         with Store(self.server.data_path) as store:
             store.set_period_locked(month, False)
         self.assertEqual(self.json_request(route, "PUT", decision)[0], 200)
+        with Store(self.server.data_path) as store:
+            details = json.loads(store.connection.execute(
+                "SELECT details FROM change_history WHERE action='attendance.correction_approve' ORDER BY id DESC"
+            ).fetchone()[0])
+            self.assertEqual((details["previous_status"], details["status"]), ("pending", "approved"))
+            self.assertNotIn("reason", details)
         actual = self.json_request(attendance)[1]
         self.assertEqual(actual["overrides"], {**initial, day: {str(employee): "R"}})
         self.assertEqual(actual["deductions"], {str(employee): 12})
@@ -2414,7 +7433,7 @@ class ApplicationTests(unittest.TestCase):
         from storage import Store
 
         first = self.add_person("Ipek Kaya")["id"]
-        self.add_person("İpek Kaya")
+        second = self.add_person("İpek Kaya")["id"]
         month, day = "2026-10", "2026-10-12"
         self.assertEqual(self.json_request("/api/attendance", "PUT", {
             "month": month, "revision": "", "overrides": {day: {str(first): "X"}},
@@ -2429,6 +7448,17 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200, evidence)
         self.assertTrue(evidence["ambiguous"])
         self.assertEqual(evidence["punches"], [])
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {month: {"records": [
+                {"employee_id": first, "name": "Ipek Kaya", "date": day, "in": "08:00", "out": "16:00"},
+                {"employee_id": second, "name": "İpek Kaya", "date": day, "in": "09:00", "out": "17:00"},
+            ]}})
+        status, evidence = self.json_request(
+            f"/api/attendance/corrections?month={month}&date={day}&employee_id={first}",
+        )
+        self.assertEqual(status, 200, evidence)
+        self.assertFalse(evidence["ambiguous"])
+        self.assertEqual(evidence["punches"], [{"in": "08:00", "out": "16:00"}])
 
     def test_dated_overtime_rule_preserves_prior_month_and_requires_fresh_preview(self):
         from datetime import date
@@ -2447,10 +7477,53 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(self.json_request(route, "PUT", {**payload, "preview": preview["preview"]})[0], 400)
         status, fresh = self.json_request(route, "POST", payload)
         self.assertEqual(status, 200, fresh)
+        with patch.object(Store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            self.assertEqual(self.json_request(route, "PUT", {**payload, "preview": fresh["preview"]})[0], 500)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("overtime_rule_versions", {}), {})
+            self.assertEqual(store.change_history(action="settings.overtime_transition"), [])
         self.assertEqual(self.json_request(route, "PUT", {**payload, "preview": fresh["preview"]})[0], 200)
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.overtime_transition")
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["details"]["effective_date"], f"{new_month}-01")
+            self.assertEqual(history[0]["details"]["before"], baseline)
+            self.assertEqual(history[0]["details"]["after"], payload["settings"])
         for month, hours in ((old_month, baseline["daily_limit_hours"]), (new_month, 7)):
             self.assertEqual(self.json_request(f"/api/attendance?month={month}")[1]["overtime_settings"]["daily_limit_hours"], hours)
         self.assertEqual(self.json_request("/api/overtime-settings", "PUT", baseline)[0], 400)
+
+    def test_dated_overtime_rejects_unreadable_previous_settings_without_writing(self):
+        from datetime import date
+        from analytics import shift_month
+
+        month = shift_month(date.today().strftime("%Y-%m"), 1)
+        settings = self.json_request("/api/overtime-settings")[1]
+        payload = {"month": month, "settings": {**settings, "daily_limit_hours": 7}}
+        status, preview = self.json_request("/api/overtime-settings/transition", "POST", payload)
+        self.assertEqual(status, 200, preview)
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("overtime_settings", "geçersiz")
+        for method, request in (("POST", payload), ("PUT", {**payload, "preview": preview["preview"]})):
+            status, result = self.json_request("/api/overtime-settings/transition", method, request)
+            self.assertEqual(status, 400, result)
+            self.assertIn("Önceki fazla mesai", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("overtime_settings", None), "geçersiz")
+            self.assertEqual(store._setting("overtime_rule_versions", {}), {})
+            self.assertEqual(store.change_history(action="settings.overtime_transition"), [])
+
+        for versions in ([], {"geçersiz": settings}, {date.today().strftime("%Y-%m"): "geçersiz"}):
+            with self.subTest(versions=versions):
+                with Store(self.server.data_path) as store, store.connection:
+                    store._write_setting("overtime_settings", settings)
+                    store._write_setting("overtime_rule_versions", versions)
+                status, result = self.json_request("/api/overtime-settings/transition", "POST", payload)
+                self.assertEqual(status, 400, result)
+                self.assertIn("Önceki fazla mesai", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting("overtime_rule_versions", {}), versions)
+                    self.assertEqual(store.change_history(action="settings.overtime_transition"), [])
 
     def test_protected_schedule_cell_rejects_direct_write_and_is_skipped_in_bulk(self):
         employee = self.add_person("Korunan Personel")["id"]
@@ -2495,6 +7568,75 @@ class ApplicationTests(unittest.TestCase):
             "month": month, "entries": proposed, "revision": revision,
         })[0], 200)
 
+    def test_schedule_protection_requires_backup_and_rechecks_authorization(self):
+        employee = self.add_person("Koruma testi")["id"]
+        month, day = "2026-10", "2026-10-12"
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": month, "entries": [{
+                "row_id": "protection-test", "employee_id": employee, "section": "MARKET",
+                "days": {day: {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }], "revision": "",
+        })
+        self.assertEqual(status, 200, saved)
+        route = "/api/schedule/protection"
+        payload = {"month": month, "row_id": "protection-test", "date": day,
+                   "revision": saved["revision"], "protected": True, "reason": "Kesinleşen vardiya"}
+        for protected in (True, False):
+            payload["protected"] = protected
+            with Store(self.server.data_path) as store:
+                before = store.connection.execute("SELECT COUNT(*) FROM schedule_protection").fetchone()[0]
+                history_before = len(store.change_history(action="schedule.protect")) + len(
+                    store.change_history(action="schedule.unprotect"))
+            with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                self.assertEqual(self.json_request(route, "PUT", payload)[0], 500)
+            authorization = Mock(side_effect=[None, PermissionError("Oturum artık geçerli değil")])
+            with patch("operations._manager_authorizer", return_value=authorization):
+                with patch.object(Store, "_backup_before_change"):
+                    self.assertEqual(self.json_request(route, "PUT", payload)[0], 403)
+            self.assertEqual(authorization.call_count, 2)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM schedule_protection").fetchone()[0], before)
+                self.assertEqual(len(store.change_history(action="schedule.protect")) + len(
+                    store.change_history(action="schedule.unprotect")), history_before)
+            status, result = self.json_request(route, "PUT", payload)
+            self.assertEqual(status, 200, result)
+            self.assertEqual(len(result["cells"]), int(protected))
+
+    def test_schedule_protection_rejects_manager_revoked_during_backup(self):
+        employee = self.add_person("Oturum testi")["id"]
+        month, day = "2026-10", "2026-10-12"
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": month, "entries": [{
+                "row_id": "session-test", "employee_id": employee, "section": "MARKET",
+                "days": {day: {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }], "revision": "",
+        })
+        self.assertEqual(status, 200, saved)
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        payload = {"month": month, "row_id": "session-test", "date": day,
+                   "revision": saved["revision"], "protected": True, "reason": "Kesinleşen vardiya"}
+        original_backup = Store._backup_before_change
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        with patch.object(Store, "_backup_before_change", backup_then_revoke):
+            status, result, _ = self.cookie_request("/api/schedule/protection", "PUT", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu artık geçerli değil", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM schedule_protection").fetchone()[0], 0)
+            self.assertEqual(store.change_history(action="schedule.protect"), [])
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/schedule/protection", "PUT", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(len(result["cells"]), 1)
+
     def test_existing_schedule_protection_rows_migrate_with_explicit_unknown_metadata(self):
         import schedule_protection
         from storage import Store
@@ -2515,6 +7657,171 @@ class ApplicationTests(unittest.TestCase):
         with Store(path) as store:
             cell = schedule_protection.locks(store, "2026-10")[0]
             self.assertEqual((cell["reason"], cell["protected_by"]), ("", ""))
+
+    def test_both_publish_endpoints_require_matching_retention_consent(self):
+        person = self.add_person("Yayın Personeli")
+        month = "2026-10"
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": month, "entries": [{
+                "row_id": "publish", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                "days": {"2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }], "revision": "",
+        })
+        self.assertEqual(status, 200, saved)
+        plans = {
+            f"{year}-{number:02d}": {"entries": [], "at": f"{year}-{number:02d}-01T00:00:00+00:00"}
+            for year in (2023, 2024) for number in range(1, 13)
+        }
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("published_plans", plans)
+        payload = {"month": month, "revision": saved["revision"]}
+        for endpoint in ("/api/schedule/publish", "/api/operations/publish"):
+            status, result = self.json_request(endpoint, "POST", payload)
+            self.assertEqual(status, 400, result)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store._setting("published_plans", {}), plans)
+        status, preview = self.json_request(f"/api/schedule/plan-diff?month={month}")
+        self.assertEqual(status, 200, preview)
+        status, other = self.json_request(f"/api/operations/publish-diff?month={month}")
+        self.assertEqual(status, 200, other)
+        self.assertEqual(preview["retention"], other["retention"])
+        self.assertEqual(preview["retention"]["discard_month"], "2023-01")
+        status, result = self.json_request("/api/schedule/publish", "POST", {
+            **payload, "retention": preview["retention"],
+        })
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            retained = store._setting("published_plans", {})
+            self.assertNotIn("2023-01", retained)
+            self.assertIn(month, retained)
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("published_plans", plans)
+        status, result = self.json_request("/api/operations/publish", "POST", {
+            **payload, "retention": other["retention"],
+        })
+        self.assertEqual(status, 200, result)
+
+    def test_publish_endpoints_recheck_session_and_require_backup(self):
+        person = self.add_person("Sentetik")
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "publish", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                "days": {"2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }],
+        })
+        self.assertEqual(status, 200, saved)
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/users", "PUT", {
+            "username": "Operator", "password": "abcdef", "role": "operator",
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        status, _, _ = self.cookie_request("/api/access/permissions", "PUT", {
+            "username": "Operator", "permissions": ["schedule.write"], "confirm_sensitive": True,
+        }, cookie=admin)
+        self.assertEqual(status, 200)
+        payload = {"month": "2026-10", "revision": saved["revision"]}
+        original_backup = Store._backup_before_change
+        for route, username in (("/api/schedule/publish", "Operator"), ("/api/operations/publish", "Admin")):
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST", {
+                "username": username, "password": "abcdef",
+            })
+            self.assertEqual(status, 200)
+            with self.subTest(route=route, failure="backup"):
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("sentetik hata")):
+                    status, _, _ = self.cookie_request(route, "POST", payload, cookie=cookie)
+                self.assertEqual(status, 500)
+            with self.subTest(route=route, failure="revoked"):
+                def revoke_after_backup(store):
+                    original_backup(store)
+                    self.server.sessions.clear()
+                with patch.object(Store, "_backup_before_change", revoke_after_backup):
+                    status, result, _ = self.cookie_request(route, "POST", payload, cookie=cookie)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturum", result["error"].lower())
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store._setting("published_plans", {}), {})
+                self.assertEqual(store.change_history(action="schedule.publish"), [])
+                self.assertEqual(store.connection.execute(
+                    "SELECT COUNT(*) FROM access_notifications").fetchone()[0], 0)
+            status, _, cookie = self.cookie_request("/api/auth/login", "POST", {
+                "username": username, "password": "abcdef",
+            })
+            self.assertEqual(status, 200)
+            status, result, _ = self.cookie_request(route, "POST", payload, cookie=cookie)
+            self.assertEqual(status, 200, result)
+            with Store(self.server.data_path) as store, store.connection:
+                store._write_setting("published_plans", {})
+                store.connection.execute("DELETE FROM change_history WHERE action='schedule.publish'")
+                store.connection.execute("DELETE FROM access_notifications")
+
+    def test_emergency_apply_rechecks_manager_after_backup(self):
+        absent = self.add_person("Devamsız")["id"]
+        replacement = self.add_person("Yedek")["id"]
+        status, saved = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "absent", "employee_id": absent, "section": "MARKET",
+                "days": {"2026-10-12": {"kind": "work", "start": "08:00", "end": "16:00"}},
+            }],
+        })
+        self.assertEqual(status, 200, saved)
+        status, preview = self.json_request("/api/operations/emergency/preview", "POST", {
+            "employee_id": absent, "date": "2026-10-12", "reason": "Acil devamsızlık",
+        })
+        self.assertEqual(status, 200, preview)
+        candidate = next(item for item in preview["alternatives"] if item["employee_id"] == replacement)
+        self.assertTrue(candidate["eligible"])
+        payload = {
+            "employee_id": absent, "date": "2026-10-12", "reason": "Acil devamsızlık",
+            "status": "absent", "replacement_id": replacement,
+            "revision": saved["revision"], "confirm": True,
+        }
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        def revoke_after_backup(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        with patch.object(Store, "_backup_before_change", revoke_after_backup):
+            status, result, _ = self.cookie_request(
+                "/api/operations/emergency/apply", "POST", payload, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu artık geçerli değil", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-10")["revision"], saved["revision"])
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_emergency_audit").fetchone()[0], 0)
+            self.assertEqual(store.change_history(action="operations.emergency"), [])
+        status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+            "username": "Admin", "password": "abcdef",
+        })
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request(
+            "/api/operations/emergency/apply", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_mutual_swap_manager_session_change_is_rejected(self):
+        import operations
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        original = operations.manage_mutual_swap
+
+        def changed_before_action(store, month, payload, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, month, payload, authorize=authorize)
+
+        with patch.object(operations, "manage_mutual_swap", changed_before_action):
+            status, result, _ = self.cookie_request("/api/operations/mutual-swaps", "POST", {
+                "month": "2026-10", "action": "cancel", "id": "missing",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("mutual_shift_swaps", {}), {})
 
     def test_mutual_swap_preview_reports_attendance_and_rejects_stale_preview(self):
         ada = self.add_person("Takas Personeli Ada")["id"]
@@ -2544,6 +7851,13 @@ class ApplicationTests(unittest.TestCase):
         impacts = {item["employee_id"]: item for item in preview["attendance_impacts"]}
         self.assertLess(impacts[ada]["worked_hours_before"], impacts[ada]["worked_hours_after"])
         self.assertGreater(impacts[bora]["worked_hours_before"], impacts[bora]["worked_hours_after"])
+        for employee_id in (ada, bora):
+            hours = impacts[employee_id]["cost_hours"]
+            self.assertEqual(hours["before"]["worked_hours"], impacts[employee_id]["worked_hours_before"])
+            self.assertEqual(hours["after"]["worked_hours"], impacts[employee_id]["worked_hours_after"])
+            self.assertEqual(hours["before"]["overtime_hours"], impacts[employee_id]["overtime_hours_before"])
+            self.assertIn("ubgt_hours", hours["before"])
+            self.assertFalse(hours["overtime_manual"])
         self.assertEqual(self.json_request(f"/api/schedule?month={month}")[1]["revision"], saved["revision"])
         self.assertEqual(self.json_request(f"{route}?month={month}")[1]["items"], [])
 
@@ -2611,19 +7925,218 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(pending["adjustments"][0]["locked"])
         self.assertEqual(pending["adjustments"][0]["reason"], correction["reason"])
         review_route = "/api/operations/payroll-adjustments/review"
+        rejected_id = pending["adjustments"][0]["id"]
+        with patch.object(Store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            self.assertEqual(self.json_request(review_route, "POST", {
+                "month": month, "id": rejected_id, "approve": False,
+            })[0], 500)
+        self.assertEqual(self.json_request(status_path)[1]["adjustments"][0]["status"], "pending")
         self.assertEqual(self.json_request(review_route, "POST", {
-            "month": month, "id": pending["adjustments"][0]["id"], "approve": True,
+            "month": month, "id": rejected_id, "approve": False,
+        })[0], 200)
+        self.assertEqual(self.json_request(request_route, "POST", correction)[0], 201)
+        pending = self.json_request(status_path)[1]
+        approved_id = next(item["id"] for item in pending["adjustments"] if item["status"] == "pending")
+        self.assertEqual(self.json_request(review_route, "POST", {
+            "month": month, "id": approved_id, "approve": True,
         })[0], 200)
         approved = self.json_request(status_path)[1]
-        self.assertEqual(approved["adjustments"][0]["status"], "approved")
+        self.assertEqual(next(item["status"] for item in approved["adjustments"] if item["id"] == approved_id), "approved")
         self.assertEqual(len(approved["versions"]), 1)
         with Store(Path(self.temp.name) / "data.sqlite3") as store:
+            requested = store.change_history(action="operations.payroll_adjustment_request")[0]["details"]
+            decision = store.change_history(action="operations.payroll_adjustment_approved")[0]["details"]
+            rejected = store.change_history(action="operations.payroll_adjustment_rejected")[0]["details"]
+            self.assertEqual((requested["previous_status"], requested["status"]), (None, "pending"))
+            self.assertEqual((decision["previous_status"], decision["status"]), ("pending", "approved"))
+            self.assertEqual((rejected["previous_status"], rejected["status"]), ("pending", "rejected"))
+            self.assertEqual(rejected["id"], rejected_id)
+            self.assertEqual(requested["id"], decision["id"])
+            self.assertEqual(requested["delivery_id"], decision["delivery_id"])
+            self.assertNotIn(correction["reason"], json.dumps(requested, ensure_ascii=False))
             saved_delivery = store.connection.execute(
                 "SELECT fingerprint,payload FROM operations_payroll_deliveries WHERE id=?", (delivery["id"],),
             ).fetchone()
             self.assertEqual(saved_delivery["fingerprint"], current["fingerprint"])
             self.assertEqual(json.loads(saved_delivery["payload"])["1"]["Kesinti tutarı"], 0)
         self.assertEqual(self.json_request(route, "POST", {**payload, "fingerprint": result["fingerprint"]})[0], 201)
+
+    def test_payroll_delivery_and_adjustments_recheck_session_and_backup(self):
+        employee = str(self.add_person("Sentetik")["id"])
+        month = "2026-10"
+        route = "/api/operations/payroll-delivery"
+        status, saved = self.json_request("/api/attendance", "PUT", {
+            "month": month, "revision": "", "overrides": {"2026-10-12": {employee: "X"}},
+        })
+        self.assertEqual(status, 200, saved)
+        first = self.json_request(f"{route}?month={month}")[1]
+        delivery_payload = {"month": month, "fingerprint": first["fingerprint"],
+                            "reference": "Muhasebeye teslim", "confirmed": True}
+        status, delivery = self.json_request(route, "POST", delivery_payload)
+        self.assertEqual(status, 201, delivery)
+        status, _ = self.json_request("/api/attendance", "PUT", {
+            "month": month, "revision": saved["revision"],
+            "overrides": {"2026-10-12": {employee: "X"}}, "deductions": {employee: 50},
+        })
+        self.assertEqual(status, 200)
+        current = self.json_request(f"{route}?month={month}")[1]
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("locked_periods", [month])
+        correction = {"month": month, "fingerprint": current["fingerprint"],
+                      "delivery_id": delivery["id"], "reason": "Sentetik düzeltme"}
+        request_route = "/api/operations/payroll-adjustments/request"
+        status, requested = self.json_request(request_route, "POST", correction)
+        self.assertEqual(status, 201, requested)
+        cases = [
+            (route, {**delivery_payload, "fingerprint": current["fingerprint"]}),
+            (request_route, correction),
+            ("/api/operations/payroll-adjustments/review",
+             {"month": month, "id": requested["id"], "approve": False}),
+        ]
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        for path, payload in cases:
+            with self.subTest(path=path, failure="backup"):
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("sentetik hata")):
+                    status, _, _ = self.cookie_request(path, "POST", payload, cookie=admin)
+                self.assertEqual(status, 500)
+            with self.subTest(path=path, failure="revoked"):
+                def revoke_after_backup(store):
+                    original_backup(store)
+                    self.server.sessions.clear()
+                with patch.object(Store, "_backup_before_change", revoke_after_backup):
+                    status, result, _ = self.cookie_request(path, "POST", payload, cookie=admin)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturumu artık geçerli değil", result["error"])
+                status, _, admin = self.cookie_request("/api/auth/login", "POST", {
+                    "username": "Admin", "password": "abcdef",
+                })
+                self.assertEqual(status, 200)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_payroll_deliveries").fetchone()[0], 1)
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_payroll_adjustments").fetchone()[0], 1)
+            self.assertEqual(store.connection.execute(
+                "SELECT status FROM operations_payroll_adjustments").fetchone()[0], "pending")
+            self.assertEqual(len(store.change_history(action="operations.payroll_delivery")), 1)
+            self.assertEqual(len(store.change_history(action="operations.payroll_adjustment_request")), 1)
+            self.assertEqual(store.change_history(action="operations.payroll_adjustment_rejected"), [])
+
+    def test_payroll_adjustment_rechecks_period_lock_after_backup(self):
+        employee = str(self.add_person("Sentetik")["id"])
+        month = "2026-10"
+        route = "/api/operations/payroll-delivery"
+        status, saved = self.json_request("/api/attendance", "PUT", {
+            "month": month, "revision": "", "overrides": {"2026-10-12": {employee: "X"}},
+        })
+        self.assertEqual(status, 200)
+        first = self.json_request(f"{route}?month={month}")[1]
+        status, delivery = self.json_request(route, "POST", {
+            "month": month, "fingerprint": first["fingerprint"],
+            "reference": "Muhasebe", "confirmed": True,
+        })
+        self.assertEqual(status, 201)
+        status, _ = self.json_request("/api/attendance", "PUT", {
+            "month": month, "revision": saved["revision"],
+            "overrides": {"2026-10-12": {employee: "X"}}, "deductions": {employee: 50},
+        })
+        self.assertEqual(status, 200)
+        current = self.json_request(f"{route}?month={month}")[1]
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("locked_periods", [month])
+        original_backup = Store._backup_before_change
+        def unlock_after_backup(store):
+            original_backup(store)
+            with Store(self.server.data_path) as other, other.connection:
+                other._write_setting("locked_periods", [])
+        with patch.object(Store, "_backup_before_change", unlock_after_backup):
+            status, result = self.json_request("/api/operations/payroll-adjustments/request", "POST", {
+                "month": month, "fingerprint": current["fingerprint"],
+                "delivery_id": delivery["id"], "reason": "Sentetik düzeltme",
+            })
+        self.assertEqual(status, 400, result)
+        self.assertIn("Dönem kilidi değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_payroll_adjustments").fetchone()[0], 0)
+            self.assertEqual(store.change_history(action="operations.payroll_adjustment_request"), [])
+
+    def test_hourly_leave_rule_history_via_http(self):
+        rule = {"description": "Özel kurum açıklaması", "effective_date": "2026-10-01"}
+        self.assertEqual(self.json_request("/api/linked-leave/hourly-rule", "PUT", rule)[0], 200)
+        status, response = self.json_request("/api/linked-leave/hourly-rule")
+        self.assertEqual(status, 200)
+        self.assertEqual(response["description"], rule["description"])
+        status, response = self.json_request("/api/history?action=linked_leave.hourly_rule")
+        self.assertEqual(status, 200)
+        item = response["history"][0]
+        self.assertEqual(item["details"]["previous_effective_date"], "")
+        self.assertEqual(item["details"]["effective_date"], "2026-10-01")
+        self.assertNotIn(rule["description"], str(item))
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("hourly_leave_attendance_rule", {"description": "bozuk"})
+        status, response = self.json_request("/api/linked-leave/hourly-rule", "PUT", rule)
+        self.assertEqual(status, 400)
+        self.assertIn("Önceki saatlik izin açıklaması", response["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("hourly_leave_attendance_rule", {}), {"description": "bozuk"})
+
+    def test_overtime_budget_backup_failure_and_revoked_authorization_preserve_target(self):
+        import operations
+        payload = {"month": "2026-10", "section": "MARKET", "target": 5.5}
+        with Store(self.server.data_path) as store:
+            operations.save_overtime_budget(store, payload)
+            before = store._setting("overtime_budget:2026-10", {})
+            with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                with self.assertRaisesRegex(OSError, "yedek hatası"):
+                    operations.save_overtime_budget(store, {**payload, "target": None})
+            authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+            with patch.object(store, "_backup_before_change") as backup:
+                with self.assertRaisesRegex(ValueError, "yetki değişti"):
+                    operations.save_overtime_budget(store, {**payload, "target": 7}, authorize=authorization)
+                backup.assert_called_once()
+            self.assertEqual(authorization.call_count, 2)
+            self.assertEqual(store._setting("overtime_budget:2026-10", {}), before)
+
+    def test_overtime_budget_history_is_atomic_and_preserves_invalid_setting(self):
+        import operations
+        payload = {"month": "2026-10", "section": "MARKET", "target": 0}
+        with Store(self.server.data_path) as store:
+            operations.save_overtime_budget(store, payload)
+            operations.save_overtime_budget(store, {**payload, "target": 5.5})
+            operations.save_overtime_budget(store, {**payload, "target": None})
+            history = store.change_history(action="operations.overtime_budget")
+            self.assertEqual([(row["details"]["previous_target"], row["details"]["target"]) for row in history],
+                             [(5.5, None), (0, 5.5), (None, 0)])
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaises(RuntimeError):
+                    operations.save_overtime_budget(store, payload)
+            self.assertEqual(store._setting("overtime_budget:2026-10", {}), {})
+            with store.connection:
+                store._write_setting("overtime_budget:2026-10", {"MARKET": "bozuk"})
+            with self.assertRaisesRegex(ValueError, "Önceki mesai hedefleri"):
+                operations.save_overtime_budget(store, payload)
+            self.assertEqual(store._setting("overtime_budget:2026-10", {}), {"MARKET": "bozuk"})
+
+    def test_overtime_budget_history_tracks_concurrent_writes(self):
+        import operations
+        barrier = threading.Barrier(2)
+        def save(target):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                operations.save_overtime_budget(store, {"month": "2026-10", "section": "MARKET", "target": target})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, (3, 5)))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="operations.overtime_budget")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["previous_target"], history[1]["details"]["target"])
+            self.assertIsNone(history[1]["details"]["previous_target"])
+            self.assertEqual(history[0]["details"]["target"], store._setting("overtime_budget:2026-10", {})["MARKET"])
 
     def test_overtime_budget_separates_forecast_and_recorded_hours(self):
         person = self.add_person("Bütçe Personeli")
@@ -2737,6 +8250,70 @@ class ApplicationTests(unittest.TestCase):
         self.assertGreater(result["baseline"]["staffing"], result["proposed"]["staffing"])
         self.assertEqual(self.json_request("/api/schedule?month=2026-10")[1]["entries"], [])
 
+    def test_schedule_suggestion_check_reports_preferences_as_soft_targets(self):
+        person = self.add_person("Gece tercihi")
+        self.assertEqual(self.json_request("/api/employee-profile", "PUT", {
+            "employee_id": person["id"], "profile": {"preferences": {"no_night": True}},
+        })[0], 200)
+        original = [{
+            "row_id": "preference-worker", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+            "days": {"2026-10-01": {"kind": "work", "start": "22:00", "end": "06:00"}},
+        }]
+        self.assertEqual(self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": original,
+        })[0], 200)
+        proposed = [{
+            **original[0],
+            "days": {"2026-10-01": {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]
+
+        status, result = self.json_request("/api/schedule/suggestion-check", "POST", {
+            "month": "2026-10", "entries": proposed,
+        })
+
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["baseline"]["preferences"], 1)
+        self.assertEqual(result["proposed"]["preferences"], 0)
+        self.assertEqual(self.json_request("/api/schedule?month=2026-10")[1]["entries"], original)
+
+    def test_balancing_uses_plan_and_fixed_pattern_not_manual_overtime(self):
+        scheduled = self.add_person("Planlı")
+        fixed = self.add_person("Sabit")
+        self.assertEqual(self.json_request("/api/employee-profile", "PUT", {
+            "employee_id": fixed["id"], "profile": {
+                "staff_type": "nonshift", "fixed_pattern": ["X", "H", "H", "H", "H", "H", "H"],
+                "fixed_start": "08:00", "fixed_end": "16:00",
+            },
+        })[0], 200)
+        self.assertEqual(self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "plan", "employee_id": scheduled["id"], "section": "MARKET", "slot": 1,
+                "days": {"2026-10-26": {"kind": "work", "start": "08:00", "end": "20:00"}},
+            }],
+        })[0], 200)
+        self.assertEqual(self.json_request("/api/attendance", "PUT", {
+            "month": "2026-10", "revision": "",
+            "overrides": {"2026-10-26": {str(scheduled["id"]): "R", str(fixed["id"]): "R"}},
+            "overtime": {str(scheduled["id"]): 9},
+        })[0], 200)
+        status, report = self.json_request("/api/payroll/balancing?month=2026-10&weeks=2")
+        self.assertEqual(status, 200)
+        totals = {row["employee_id"]: row["total_hours"] for row in report["rows"]}
+        self.assertEqual(totals[scheduled["id"]], 12)
+        self.assertEqual(totals[fixed["id"]], 8)
+        status, estimate = self.json_request("/api/operations/cost", "POST", {
+            "month": "2026-10", "rates": {
+                str(scheduled["id"]): {"basis": "hourly", "amount": 100},
+                str(fixed["id"]): {"basis": "hourly", "amount": 100},
+            },
+            "hours_per_month": 225, "overtime_multiplier": 1.5, "holiday_multiplier": 1,
+        })
+        self.assertEqual(status, 200)
+        hours = {row["employee_id"]: row["worked_hours"] for row in estimate["people"]}
+        self.assertEqual(hours[scheduled["id"]], 12)
+        self.assertEqual(hours[fixed["id"]], 24)
+        self.assertIn("sabit çalışma düzeninden", estimate["notice"])
+
     def test_payroll_extras_comp_leave_balancing_exit_close_and_future_holidays(self):
         from datetime import date as day_type
 
@@ -2796,6 +8373,8 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual((balance["earned_hours"], balance["used_hours"], balance["balance_hours"]), (19.0, 8.0, 11.0))
 
         self.assertEqual(self.json_request("/api/payroll/balancing?month=2026-10&weeks=3")[0], 400)
+        for invalid_weeks in ("-2", "abc", "2.0", "9999"):
+            self.assertEqual(self.json_request(f"/api/payroll/balancing?month=2026-10&weeks={invalid_weeks}")[0], 400)
         status, report = self.json_request("/api/payroll/balancing?month=2026-10&weeks=2")
         self.assertEqual((status, report["start"], report["end"]), (200, "2026-10-19", "2026-11-01"))
         item = next(row for row in report["rows"] if row["employee_id"] == first["id"])
@@ -3023,6 +8602,100 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(self.json_request("/api/duty-board?date=2026-10-05")[1]["notes"], [])
         self.assertEqual(self.json_request("/api/duty-board?date=today")[0], 400)
 
+    def test_asset_http_rechecks_real_session_after_backup(self):
+        import personnel_assets
+        person = self.add_person("Zimmet Yetkisi")
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        payload = {"action": "issue", "employee_id": person["id"], "category": "key",
+                   "item": "Anahtar", "note": ""}
+        status, issued, _ = self.cookie_request("/api/personnel-assets", "POST", payload, cookie=admin)
+        self.assertEqual(status, 200, issued)
+        original = personnel_assets.return_asset
+        def change_user_after_backup(store, payload, authorize=None):
+            backup = store._backup_before_change
+            def backup_then_change():
+                backup()
+                with Store(self.server.data_path) as other:
+                    other.save_user("Yönetici", "yeni-parola", "admin")
+            with patch.object(store, "_backup_before_change", side_effect=backup_then_change):
+                return original(store, payload, authorize=authorize)
+        with patch.object(personnel_assets, "return_asset", side_effect=change_user_after_backup):
+            status, result, _ = self.cookie_request("/api/personnel-assets", "POST",
+                {"action": "return", "asset_id": issued["asset"]["id"]}, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("yetkisi", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertIsNone(store.connection.execute(
+                "SELECT returned_at FROM employee_assets WHERE id=?", (issued["asset"]["id"],)).fetchone()[0])
+
+    def test_asset_writes_recheck_person_and_authorization_after_backup(self):
+        import personnel_assets
+        person = self.add_person("Zimmet Yarışı")
+        payload = {"action": "issue", "employee_id": person["id"], "category": "key",
+                   "item": "Anahtar", "note": ""}
+        with Store(self.server.data_path) as store:
+            def deactivate_during_backup():
+                with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+                    connection.execute("UPDATE employees SET active=0 WHERE id=?", (person["id"],))
+            with patch.object(store, "_backup_before_change", side_effect=deactivate_during_backup):
+                with self.assertRaisesRegex(ValueError, "Pasif"):
+                    personnel_assets.issue_asset(store, payload)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM employee_assets").fetchone()[0], 0)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute("UPDATE employees SET active=1 WHERE id=?", (person["id"],))
+        with Store(self.server.data_path) as store:
+            issued = personnel_assets.issue_asset(store, payload)
+            calls = []
+            def authorize():
+                calls.append(True)
+                if len(calls) == 2:
+                    raise ValueError("Yetki değişti.")
+            with self.assertRaisesRegex(ValueError, "Yetki değişti"):
+                personnel_assets.return_asset(store, {"action": "return", "asset_id": issued["id"]},
+                                              authorize=authorize)
+            self.assertEqual(len(calls), 2)
+            self.assertIsNone(store.connection.execute(
+                "SELECT returned_at FROM employee_assets WHERE id=?", (issued["id"],)).fetchone()[0])
+            self.assertFalse(store.connection.in_transaction)
+
+    def test_personnel_home_and_assets_reject_unsafe_ids_without_writes(self):
+        person = self.add_person("Güvenli Personel")
+        unsafe_ids = (2**53, 2**53 + 1)
+        with Store(self.server.data_path) as store, store.connection:
+            for employee_id in unsafe_ids:
+                store.connection.execute("INSERT INTO employees(id, name, active) VALUES (?, ?, 1)",
+                                         (employee_id, f"Büyük {employee_id}"))
+            for asset_id in (2**53 - 1, *unsafe_ids):
+                store.connection.execute(
+                    "INSERT INTO employee_assets(id, employee_id, category, item, issued_at, issued_by) "
+                    "VALUES (?, ?, 'key', ?, '2026-01-01', 'Test')", (asset_id, person["id"], f"Eşya {asset_id}"))
+        for employee_id in unsafe_ids:
+            for path, method, payload in (
+                (f"/api/personnel-assets?employee_id={employee_id}", "GET", None),
+                (f"/api/employee-profile?employee_id={employee_id}", "GET", None),
+                ("/api/employee-profile", "PUT", {"employee_id": employee_id, "profile": {"home_section": "MARKET"}}),
+                ("/api/personnel-assets", "POST", {"action": "issue", "employee_id": employee_id,
+                                                   "category": "key", "item": "Anahtar", "note": ""}),
+            ):
+                with self.subTest(path=path, employee_id=employee_id):
+                    status, result = self.json_request(path, method, payload)
+                    self.assertEqual(status, 400, result)
+            status, result = self.json_request("/api/personnel-assets", "POST", {
+                "action": "return", "asset_id": employee_id})
+            self.assertEqual(status, 400, result)
+            self.assertIn("Zimmet kimliği", result["error"])
+        status, result = self.json_request("/api/personnel-assets", "POST", {
+            "action": "issue", "employee_id": person["id"], "category": "key", "item": "Yeni", "note": ""})
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM employee_assets").fetchone()[0], 3)
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM employee_assets WHERE returned_at IS NOT NULL").fetchone()[0], 0)
+        self.assertEqual(self.json_request("/api/personnel-assets", "POST", {
+            "action": "return", "asset_id": 2**53 - 1})[0], 200)
+
     def test_personnel_asset_issue_return_history_and_person_preservation(self):
         from storage import Store
 
@@ -3063,8 +8736,37 @@ class ApplicationTests(unittest.TestCase):
             self.assertEqual(store.connection.execute(
                 "SELECT COUNT(*) FROM employee_assets WHERE employee_id=?", (person["id"],),
             ).fetchone()[0], 1)
-            actions = [item["action"] for item in store.change_history(action="employee_asset.")]
-            self.assertEqual(actions, ["employee_asset.return", "employee_asset.issue"])
+            events = store.change_history(action="employee_asset.")
+            self.assertEqual([item["action"] for item in events], ["employee_asset.return", "employee_asset.issue"])
+            self.assertEqual([(item["details"]["previous_status"], item["details"]["status"]) for item in events],
+                             [("issued", "returned"), (None, "issued")])
+
+    def test_person_status_history_preserves_previous_value_and_rolls_back(self):
+        from storage import Store
+
+        person = self.add_person("Durum Testi")
+        path = Path(self.temp.name) / "data.sqlite3"
+        with Store(path) as store:
+            store.set_person_active(person["id"], False)
+            history = store.change_history(action="employee.status")
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["details"]["previous_active"], True)
+            self.assertEqual(history[0]["details"]["active"], False)
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaises(RuntimeError):
+                    store.set_person_active(person["id"], True)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertFalse(next(item for item in store.people() if item["id"] == person["id"])["active"])
+
+            def concurrent_change():
+                with Store(path) as other, other.connection:
+                    other.connection.execute("UPDATE employees SET active=1 WHERE id=?", (person["id"],))
+
+            with patch.object(store, "_backup_before_change", side_effect=concurrent_change):
+                store.set_person_active(person["id"], True)
+            self.assertEqual(len(store.change_history(action="employee.status")), 1)
+            self.assertTrue(next(item for item in store.people() if item["id"] == person["id"])["active"])
+            self.assertFalse(store.connection.in_transaction)
 
     def test_handover_task_owner_and_due_date_are_validated_and_returned(self):
         from storage import Store
@@ -3088,6 +8790,7 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual((task["assignee_id"], task["due_date"]), (person["id"], "2026-10-06"))
 
         for invalid in (
+            {"date": "20261005"},
             {"assignee_id": 999999},
             {"assignee_id": inactive["id"]},
             {"assignee_id": True},
@@ -3097,6 +8800,83 @@ class ApplicationTests(unittest.TestCase):
         ):
             payload = {"date": "2026-10-05", "text": "Geçersiz devir görevi"} | invalid
             self.assertEqual(self.json_request("/api/handover", "POST", payload)[0], 400, invalid)
+
+    def test_handover_capacity_and_corruption_never_discard_existing_tasks(self):
+        from storage import Store
+
+        path = Path(self.temp.name) / "data.sqlite3"
+        payload = {"date": "2026-10-05", "text": "Açık iş"}
+        with patch.object(Store, "_HANDOVER_LIMIT", 2):
+            with Store(path) as store:
+                first = store.add_handover_note(payload)
+                with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                    with self.assertRaises(RuntimeError):
+                        store.add_handover_note(payload)
+                    with self.assertRaises(RuntimeError):
+                        store.update_handover_note(first["id"], status="read")
+                self.assertEqual([(item["id"], item["status"]) for item in store.handover_notes()],
+                                 [(first["id"], "open")])
+                self.assertFalse(store.connection.in_transaction)
+            barrier = threading.Barrier(2)
+            results = []
+
+            def create():
+                with Store(path) as store:
+                    barrier.wait(timeout=10)
+                    try:
+                        results.append(store.add_handover_note(payload)["id"])
+                    except ValueError as exc:
+                        results.append(str(exc))
+
+            threads = [threading.Thread(target=create) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(len(results), 2)
+            self.assertEqual(sum("sınırına ulaşıldı" in result for result in results), 1)
+            status, response = self.json_request("/api/handover", "POST", payload)
+            self.assertEqual(status, 400)
+            self.assertIn("mevcut kayıtlar silinmedi", response["error"])
+            with Store(path) as store:
+                notes = store.handover_notes()
+                self.assertEqual(len(notes), 2)
+                self.assertIn(first["id"], [note["id"] for note in notes])
+            barrier = threading.Barrier(2)
+            errors = []
+
+            def mark_read(note_id):
+                with Store(path) as store:
+                    barrier.wait(timeout=10)
+                    try:
+                        store.update_handover_note(note_id, status="read")
+                    except Exception as exc:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=mark_read, args=(note["id"],)) for note in notes]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            with Store(path) as store:
+                notes = store.handover_notes()
+                self.assertEqual([note["status"] for note in notes], ["read", "read"])
+                with store.connection:
+                    store._write_setting("handover_notes", [notes[0], "bozuk kayıt"])
+                with self.assertRaisesRegex(ValueError, "mevcut kayıtlar değiştirilmedi"):
+                    store.handover_notes()
+                with self.assertRaisesRegex(ValueError, "mevcut kayıtlar değiştirilmedi"):
+                    store.add_handover_note(payload)
+                with self.assertRaisesRegex(ValueError, "mevcut kayıtlar değiştirilmedi"):
+                    store.update_handover_note(notes[0]["id"], delete=True)
+                self.assertEqual(store._setting("handover_notes", []), [notes[0], "bozuk kayıt"])
+                self.assertFalse(store.connection.in_transaction)
+            status, response = self.json_request("/api/handover?from=2026-10-05&to=2026-10-05")
+            self.assertEqual(status, 400)
+            self.assertIn("mevcut kayıtlar değiştirilmedi", response["error"])
 
     def test_handover_read_acknowledgment_persists_without_claiming_and_carries_forward(self):
         _, created = self.json_request("/api/handover", "POST", {
@@ -3147,6 +8927,274 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual((completed["status"], completed["done"]), ("completed", True))
         self.assertFalse(any(note["id"] == note_id for note in self.json_request(
             "/api/handover?from=2026-10-06&to=2026-10-06")[1]["notes"]))
+
+    def test_new_month_reports_concurrent_target_change_without_locking_source(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_save = Store.save_schedule_month
+        def competing_save(store, month, entries, revision, **kwargs):
+            with Store(self.server.data_path) as other:
+                concurrent = [{**entries[0], "row_id": "concurrent"}]
+                self.assertIsNotNone(original_save(other, month, concurrent, ""))
+            return original_save(store, month, entries, revision, **kwargs)
+        with patch.object(Store, "save_schedule_month", competing_save):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 400, result)
+        self.assertIn("sihirbaz sırasında değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-11")["entries"][0]["row_id"], "concurrent")
+            self.assertNotIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+
+    def test_new_month_rechecks_source_before_saving_target(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_save = Store.save_schedule_month
+        def change_source(store, month, entries, revision, **kwargs):
+            with Store(self.server.data_path) as other:
+                previous = other.schedule_month("2026-10")
+                changed = [{**previous["entries"][0], "days": {
+                    "2026-10-31": {"kind": "work", "start": "08:00", "end": "16:00"},
+                }}]
+                self.assertIsNotNone(original_save(other, "2026-10", changed, previous["revision"]))
+            return original_save(store, month, entries, revision, **kwargs)
+        with patch.object(Store, "save_schedule_month", change_source):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": True, "lock_previous": True,
+            })
+        self.assertEqual(status, 400, result)
+        self.assertIn("Kaynak vardiya veya etkin personel değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-11")["entries"], [])
+            self.assertNotIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+
+    def test_new_month_reports_saved_plan_when_manager_session_expires_before_lock(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_save = Store.save_schedule_month
+        def revoke_after_save(store, month, entries, revision, **kwargs):
+            saved = original_save(store, month, entries, revision, **kwargs)
+            self.server.sessions.clear()
+            return saved
+        with patch.object(Store, "save_schedule_month", revoke_after_save):
+            status, result, _ = self.cookie_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            }, cookie=admin)
+        self.assertEqual(status, 500, result)
+        self.assertIn("2026-11 vardiyası kaydedildi", result["error"])
+        self.assertIn("sonraki adım tamamlanamadı", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(len(store.schedule_month("2026-11")["entries"]), 1)
+            self.assertNotIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+
+    def test_new_month_rechecks_active_personnel_before_saving_target(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_save = Store.save_schedule_month
+        def deactivate_before_save(store, month, entries, revision, **kwargs):
+            with Store(self.server.data_path) as other:
+                other.set_person_active(person["id"], False)
+            return original_save(store, month, entries, revision, **kwargs)
+        with patch.object(Store, "save_schedule_month", deactivate_before_save):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 400, result)
+        self.assertIn("etkin personel değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-11")["entries"], [])
+            self.assertNotIn("2026-10", store.locked_periods())
+
+    def test_new_month_does_not_lock_source_changed_after_target_save(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_save = Store.save_schedule_month
+        def change_source_after_save(store, month, entries, revision, **kwargs):
+            saved = original_save(store, month, entries, revision, **kwargs)
+            with Store(self.server.data_path) as other:
+                previous = other.schedule_month("2026-10")
+                changed = [{**previous["entries"][0], "days": {
+                    "2026-10-31": {"kind": "work", "start": "08:00", "end": "16:00"},
+                }}]
+                self.assertIsNotNone(original_save(other, "2026-10", changed, previous["revision"]))
+            return saved
+        with patch.object(Store, "save_schedule_month", change_source_after_save):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 500, result)
+        self.assertIn("2026-11 vardiyası kaydedildi", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(len(store.schedule_month("2026-11")["entries"]), 1)
+            self.assertNotIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+
+    def test_new_month_rechecks_manager_session_before_saving_plan(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        status, _, admin = self.cookie_request("/api/users", "PUT", {
+            "username": "Admin", "password": "abcdef", "role": "admin",
+        })
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+        with patch.object(Store, "_backup_before_change", backup_then_revoke):
+            status, result, _ = self.cookie_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu artık geçerli değil", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_month("2026-11")["entries"], [])
+            self.assertNotIn("2026-10", store.locked_periods())
+
+    def test_new_month_reports_completed_steps_when_final_history_fails(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_record = Store.record_change
+        def fail_final_history(store, action, *args, **kwargs):
+            if action == "month.wizard":
+                raise sqlite3.OperationalError("sentetik teknik ayrıntı")
+            return original_record(store, action, *args, **kwargs)
+        with patch.object(Store, "record_change", fail_final_history):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 500, result)
+        self.assertIn("2026-11 vardiyası kaydedildi", result["error"])
+        self.assertIn("2026-10 dönemi kilitlendi", result["error"])
+        self.assertNotIn("sentetik teknik ayrıntı", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(len(store.schedule_month("2026-11")["entries"]), 1)
+            self.assertIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+
+    def test_new_month_reports_completed_steps_after_unexpected_history_error(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        original_record = Store.record_change
+
+        def fail_final_history(store, action, *args, **kwargs):
+            if action == "month.wizard":
+                raise RuntimeError("sentetik teknik ayrıntı")
+            return original_record(store, action, *args, **kwargs)
+
+        with patch.object(Store, "record_change", fail_final_history):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": True,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 500, result)
+        self.assertIn("2026-11 vardiyası kaydedildi", result["error"])
+        self.assertIn("2026-10 dönemi kilitlendi", result["error"])
+        self.assertNotIn("sentetik teknik ayrıntı", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(len(store.schedule_month("2026-11")["entries"]), 1)
+            self.assertIn("2026-10", store.locked_periods())
+            self.assertEqual(store.change_history(action="month.wizard"), [])
+            self.assertEqual(store.technical_error_history()[0]["error_type"], "RuntimeError")
+
+    def test_new_month_does_not_lock_a_missing_previous_period(self):
+        status, result = self.json_request("/api/workspace/new-month", "POST", {
+            "month": "2026-11", "copy_roster": True,
+            "fill_pattern": False, "lock_previous": True,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("arşiv kaydı bulunamadı", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.locked_periods(), [])
+            self.assertEqual(store.schedule_month("2026-11")["entries"], [])
+
+    def test_new_month_lock_request_handles_concurrent_unlock(self):
+        person = self.add_person("Sentetik")
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": "", "entries": [{
+                "row_id": "source", "employee_id": person["id"],
+                "section": "MARKET", "slot": 1, "days": {},
+            }],
+        })
+        self.assertEqual(status, 200)
+        with Store(self.server.data_path) as store:
+            store.set_period_locked("2026-10", True)
+        original_lock = Store.set_period_locked
+        def unlock_before_write(store, month, locked, reason="", **kwargs):
+            with Store(self.server.data_path) as other:
+                original_lock(other, month, False, "Sentetik yarış")
+            return original_lock(store, month, locked, reason, **kwargs)
+        with patch.object(Store, "set_period_locked", unlock_before_write):
+            status, result = self.json_request("/api/workspace/new-month", "POST", {
+                "month": "2026-11", "copy_roster": False,
+                "fill_pattern": False, "lock_previous": True,
+            })
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["locked"])
+        with Store(self.server.data_path) as store:
+            self.assertIn("2026-10", store.locked_periods())
 
     def test_workspace_settings_transfer_problem_report_sample_new_month_branches_and_phone(self):
         import io as _io
@@ -3242,8 +9290,10 @@ class ApplicationTests(unittest.TestCase):
         port = phone["port"]
         token = phone["urls"][0].split("t=")[1]
         try:
-            with self.assertRaises(HTTPError):
+            with self.assertRaises(HTTPError) as refused:
                 _urlopen(f"http://127.0.0.1:{port}/m?t=yanlis")
+            with refused.exception:
+                self.assertEqual(refused.exception.code, 403)
             with _urlopen(f"http://127.0.0.1:{port}/m?t={token}&d=2026-10-05") as response:
                 page = response.read().decode("utf-8")
             self.assertIn("05.10 – 11.10.2026", page)
@@ -3271,6 +9321,7 @@ class ApplicationTests(unittest.TestCase):
             status, failed = self.json_request("/api/dashboard?date=2026-10-01")
         self.assertEqual(status, 500)
         self.assertNotIn("Kişi adı", repr(failed))
+        self.assertEqual(failed["operation"], "yönetici özeti")
         self.assertRegex(failed["error_code"], r"^VP-[A-F0-9]{10}$")
         self.assertRegex(failed["operation_id"], r"^[a-f0-9]{16}$")
 
@@ -3377,9 +9428,15 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         ws = load_workbook(BytesIO(body)).active
         self.assertEqual(ws.page_setup.orientation, "landscape")
+        self.assertEqual(ws.print_title_rows, "$1:$3")
+        self.assertEqual(ws.print_title_cols, "$A:$B")
         self.assertEqual(ws.oddHeader.center.text, "İSTASYON && İSTASYON")
         self.assertEqual(ws.oddFooter.left.text, "Hazırlayan: ____")
         self.assertEqual(ws.oddFooter.right.text, "Sayfa &P / &N")
+        status, preview = self.json_request("/api/export-preview?kind=attendance&month=2026-10")
+        self.assertEqual(status, 200, preview)
+        self.assertIn("1 sayfa genişlik", preview["html"])
+        self.assertIn("Yinelenen başlıklar hesaba katılır", preview["html"])
         validations = ws.data_validations.dataValidation
         self.assertEqual(len(validations), 1)
         self.assertIn("G.Ç", validations[0].formula1)
@@ -3396,6 +9453,7 @@ class ApplicationTests(unittest.TestCase):
         ws = load_workbook(BytesIO(self.request("/api/export?kind=attendance&month=2026-10")[2])).active
         self.assertFalse(ws.data_validations.dataValidation)
         self.assertFalse(ws.oddFooter.right.text)
+        self.assertEqual(ws.print_title_rows, "$1:$3")
         bad = json.loads(json.dumps(settings))
         bad["sheets"]["attendance:template:0"]["page_setup"] = {"footer_text": "x" * 121}
         self.assertEqual(self.json_request("/api/workbook-settings", "PUT", bad)[0], 400)
@@ -3421,6 +9479,138 @@ class ApplicationTests(unittest.TestCase):
         status, preview = self.json_request("/api/export-preview?kind=schedule&month=2026-10&week=0")
         self.assertEqual(status, 200, preview)
         self.assertIn("Çıktı Kişi", preview["html"])
+        schedule_sheet = load_workbook(BytesIO(self.request(
+            "/api/export?kind=schedule&month=2026-10&week=0",
+        )[2])).active
+        self.assertEqual(schedule_sheet.print_title_rows, "$1:$3")
+        self.assertEqual(schedule_sheet.print_title_cols, "$B:$C")
+
+    def test_excel_preview_estimates_print_pages_and_marks_boundaries(self):
+        import export_preview
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.page_setup.paperSize = 9
+        sheet.page_setup.orientation = "portrait"
+        sheet.sheet_properties.pageSetUpPr.fitToPage = False
+        for column in range(1, 4):
+            sheet.column_dimensions[get_column_letter(column)].width = 80
+            sheet.cell(1, column, f"Column {column}")
+        data = BytesIO()
+        workbook.save(data)
+
+        html = export_preview.workbook_html(data.getvalue())
+
+        self.assertIn("3 sayfa genişlik × 1 sayfa yükseklik (3 sayfa)", html)
+        self.assertIn("border-left:2px dashed #c24f35", html)
+        self.assertIn("yazıcı ayarlarına göre değişebilir", html)
+
+        sheet.print_area = "A1:B2"
+        data = BytesIO()
+        workbook.save(data)
+        html = export_preview.workbook_html(data.getvalue())
+        self.assertIn("Yazdırma alanı dışında kalıp yazdırılmayacak dolu hücre: 1.", html)
+
+        sheet["B2"] = "inside"
+        sheet.print_area = "B2:C3"
+        data = BytesIO()
+        workbook.save(data)
+        html = export_preview.workbook_html(data.getvalue())
+        self.assertIn(">inside</td>", html)
+        self.assertNotIn(">Column 1</td>", html)
+        sheet.column_dimensions["B"].width = 200
+        data = BytesIO()
+        workbook.save(data)
+        html = export_preview.workbook_html(data.getvalue())
+        self.assertIn("Tek sayfaya sığmayan: 1 sütun, 0 satır.", html)
+
+    def test_excel_preview_fits_grouped_columns_with_repeated_titles(self):
+        from export_preview import workbook_html
+
+        book = Workbook()
+        sheet = book.active
+        sheet.append(list("ABCDEFG"))
+        sheet.column_dimensions.group("A", "G", hidden=False)
+        sheet.column_dimensions["A"].width = 35
+        sheet.print_title_cols = "A:A"
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.fitToHeight = 0
+        for width, pages in ((None, 1), (0, 6), (2, 2)):
+            with self.subTest(width=width):
+                sheet.page_setup.fitToWidth = width
+                output = BytesIO()
+                book.save(output)
+                html = workbook_html(output.getvalue())
+                self.assertIn(f"{pages} sayfa genişlik × 1 sayfa yükseklik", html)
+                self.assertEqual(html.count('<col style="width:250px">'), 7)
+
+    def test_excel_preview_reserves_print_titles_outside_print_area(self):
+        from export_preview import workbook_html
+
+        book = Workbook()
+        sheet = book.active
+        sheet.print_area = "A3:A5"
+        sheet.print_title_rows = "1:2"
+        for i in range(1, 6):
+            sheet.row_dimensions[i].height = 210
+            sheet.cell(i, 1, i)
+        sheet.row_dimensions[2].hidden = True
+        sheet.sheet_properties.pageSetUpPr.fitToPage = False
+        data = BytesIO()
+        book.save(data)
+        self.assertIn("1 sayfa genişlik × 2 sayfa yükseklik", workbook_html(data.getvalue()))
+
+    def test_fit_reserves_titles_on_every_trial_page_but_not_twice_in_print(self):
+        from export_preview import workbook_html
+
+        book = Workbook()
+        sheet = book.active
+        sheet.page_setup.paperSize = sheet.PAPERSIZE_LETTER
+        sheet.page_margins.top = sheet.page_margins.bottom = 1  # 648 printable points
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.fitToWidth = 0
+        for i, height in enumerate((140, 190, 190, 190, 190), 1):
+            sheet.cell(i, 1, i)
+            sheet.row_dimensions[i].height = height
+
+        def preview():
+            output = BytesIO()
+            book.save(output)
+            return workbook_html(output.getvalue())
+
+        sheet.page_setup.fitToHeight = 2
+        self.assertIn("Tahmini ölçek: %100.", preview())
+        sheet.print_title_rows = "1:1"
+        html = preview()
+        # At 99% the first three rows plus the title reserve do not fit;
+        # their 660 points fit at 98%. Dividing total height by two misses this.
+        self.assertIn("Tahmini ölçek: %98.", html)
+        self.assertIn("2 sayfa yükseklik", html)
+        sheet.print_area = "A1:A3"
+        sheet.page_setup.fitToHeight = 0
+        html = preview()
+        self.assertIn("Tahmini ölçek: %100.", html)
+        self.assertIn("1 sayfa yükseklik", html)
+
+    def test_excel_preview_discloses_truncation_and_limited_outside_check(self):
+        import export_preview
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet["A1"] = "visible"
+        sheet["A161"] = "outside scanned rows"
+        data = BytesIO()
+        workbook.save(data)
+        html = export_preview.workbook_html(data.getvalue())
+        self.assertIn("sayfa tahmini yalnız gösterilen alan içindir", html)
+        self.assertNotIn("outside scanned rows", html)
+
+        sheet.print_area = "A1:A1"
+        data = BytesIO()
+        workbook.save(data)
+        html = export_preview.workbook_html(data.getvalue())
+        self.assertIn("dolu hücre denetimi yalnız ilk 160 satır ve 60 sütunla sınırlıdır", html)
+        self.assertNotIn("sayfa tahmini yalnız gösterilen alan içindir", html)
 
     def test_exports_match_template_structure_cell_by_cell(self):
         def signature(cell):
@@ -3797,7 +9987,18 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual((ws.page_setup.fitToWidth, ws.page_setup.fitToHeight), (1, 0))
         self.assertAlmostEqual(ws.page_margins.top, 1.0, places=2)
         self.assertEqual(ws.print_title_rows, "$1:$3")
+        self.assertIsNone(ws.print_title_cols)
         self.assertTrue(ws.print_options.horizontalCentered)
+
+        area_only = {"sheets": {"attendance:2026-10:0": {
+            "cells": {}, "hide_notes": False, "zoom": 100,
+            "page_setup": {"print_area": "C1:H20"},
+        }}, "quick_colors": {}}
+        status, saved = self.json_request("/api/workbook-settings", "PUT", area_only)
+        self.assertEqual(status, 200, saved)
+        status, _, body = self.request("/api/export?kind=attendance&month=2026-10")
+        self.assertEqual(status, 200)
+        self.assertIsNone(load_workbook(BytesIO(body)).active.print_title_cols)
 
         for invalid_sheet in (
             {**sheet, "merges_add": [{"row": 5, "column": 3, "rowspan": 1, "colspan": 2}]},
@@ -3820,6 +10021,89 @@ class ApplicationTests(unittest.TestCase):
         status, payload = self.json_request("/api/template-versions")
         self.assertEqual(status, 200)
         self.assertEqual([item["sheet"]["zoom"] for item in payload["versions"][key]], [70, 60])
+        status, current = self.json_request("/api/workbook-settings")
+        self.assertEqual(status, 200)
+        restored_sheet = payload["versions"][key][0]["sheet"]
+        current["sheets"][key] = restored_sheet
+        status, restored = self.json_request("/api/workbook-settings", "PUT", current)
+        self.assertEqual(status, 200)
+        self.assertEqual(restored["sheets"][key], restored_sheet)
+        status, payload = self.json_request("/api/template-versions")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["versions"][key][0]["sheet"]["zoom"], 80)
+
+    def test_template_versions_capture_latest_committed_snapshot(self):
+        key = "schedule:template:0"
+        def settings(zoom):
+            return {"sheets": {key: {"cells": {}, "hide_notes": False, "zoom": zoom}}, "quick_colors": {}}
+
+        ready = threading.Event()
+        start = threading.Event()
+        reading = threading.Event()
+        committed = threading.Event()
+
+        def change_template():
+            with Store(self.server.data_path) as store:
+                original = store.workbook_settings
+
+                def observed_settings():
+                    value = original()
+                    reading.set()
+                    if not committed.wait(5):
+                        raise TimeoutError("İlk şablon değişikliği tamamlanamadı")
+                    return value
+
+                store.workbook_settings = observed_settings
+                store._backup_before_change = lambda: None
+                ready.set()
+                if not start.wait(5):
+                    raise TimeoutError("Eşzamanlı şablon değişikliği başlatılamadı")
+                store.save_workbook_settings(settings(80))
+
+        with Store(self.server.data_path) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+            writer._write_setting("workbook_settings", settings(60))
+            writer.connection.commit()
+            future = pool.submit(change_template)
+            self.assertTrue(ready.wait(5))
+            writer.connection.execute("BEGIN IMMEDIATE")
+            writer._write_setting("workbook_settings", settings(70))
+            start.set()
+            reading.wait(0.5)
+            writer.connection.commit()
+            committed.set()
+            future.result(timeout=5)
+            self.assertEqual(writer.workbook_settings()["sheets"][key]["zoom"], 80)
+            self.assertEqual(writer.template_versions()[key][0]["sheet"]["zoom"], 70)
+
+    def test_template_versions_roll_back_when_history_fails(self):
+        key = "schedule:template:0"
+        before = {"sheets": {key: {"cells": {}, "zoom": 60}}, "quick_colors": {}}
+        after = {"sheets": {key: {"cells": {}, "zoom": 80}}, "quick_colors": {}}
+        with Store(self.server.data_path) as store:
+            store.save_workbook_settings(before)
+            with patch.object(store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                    store.save_workbook_settings(after)
+            self.assertEqual(store.workbook_settings(), before)
+            self.assertEqual(store.template_versions(), {})
+
+    def test_workbook_history_summarizes_counts_without_cell_contents(self):
+        key = "schedule:template:0"
+        before = {"sheets": {key: {"cells": {"1:1": {"text": "Gizli içerik"}}}},
+                  "quick_colors": {"work": "#123456"}}
+        after = {"sheets": {key: {"cells": {"1:1": {"text": "Yeni içerik"}}},
+                            "schedule:2026-10:0": {"cells": {}}},
+                 "quick_colors": {"work": "#654321", "leave": "#abcdef"}}
+        with Store(self.server.data_path) as store:
+            store.save_workbook_settings(before)
+            store.save_workbook_settings(after)
+            history = store.change_history(action="settings.workbook")
+            self.assertEqual(history[0]["details"], {
+                "previous_sheets": 1, "sheets": 2, "changed_sheets": 2,
+                "previous_colors": 1, "colors": 2, "changed_colors": 2,
+            })
+            self.assertNotIn("Gizli içerik", json.dumps(history, ensure_ascii=False))
+            self.assertNotIn("Yeni içerik", json.dumps(history, ensure_ascii=False))
 
     def test_monthly_exports_record_the_template_revision_used(self):
         import hashlib
@@ -3874,6 +10158,9 @@ class ApplicationTests(unittest.TestCase):
 
     def test_desktop_save_dialog_writes_to_selected_path_and_cancellation_does_not_write(self):
         path = Path(self.temp.name) / "secilen-cikti.xlsx"
+        export_lock_patch = patch.object(DesktopAPI, "_cross_process_export", return_value=nullcontext())
+        export_lock_patch.start()
+        self.addCleanup(export_lock_patch.stop)
 
         class FakeWindow:
             def __init__(self, selection):
@@ -3891,6 +10178,173 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(api.save_excel("attendance", "2026-10"), {"cancelled": True})
         with self.assertRaises(ValueError):
             api.save_excel("other", "2026-10")
+
+    def test_desktop_duplicate_exports_are_rejected_across_api_instances(self):
+        first = DesktopAPI(self.base_url)
+        second = DesktopAPI(self.base_url)
+        export_lock_patch = patch.object(DesktopAPI, "_cross_process_export", return_value=nullcontext())
+        export_lock_patch.start()
+        self.addCleanup(export_lock_patch.stop)
+        for method, args, other in (
+            ("save_excel", ("schedule", "2026-10", 0, ""), ("attendance", "2026-10", 0, "")),
+            ("save_form", ("pdf", b"report", "summary.pdf"), ("csv", b"report", "summary.csv")),
+            ("save_form", ("jpg", b"report", None), ("csv", b"report", "summary.csv")),
+        ):
+            with self.subTest(method=method):
+                entered, release = threading.Event(), threading.Event()
+
+                def hold(*_args):
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("Test kaydetme işlemi serbest bırakılmadı.")
+                    return {"cancelled": True}
+
+                private = "_save_excel" if method == "save_excel" else "_save_form"
+                with patch.object(first, private, side_effect=hold), \
+                     patch.object(second, private, return_value={"cancelled": True}):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(getattr(first, method), *args)
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            with self.assertRaisesRegex(ValueError, "zaten kaydediliyor"):
+                                getattr(second, method)(*args)
+                            if method == "save_form" and args[0] == "jpg":
+                                with self.assertRaisesRegex(ValueError, "zaten kaydediliyor"):
+                                    second.save_form("jpg", b"report", "TABLO.jpg")
+                            if method == "save_excel":
+                                self.server.save_excel = second.save_excel
+                                status, body = self.json_request("/api/save-excel", "POST", {
+                                    "kind": "schedule", "month": "2026-10", "week": 0,
+                                })
+                                self.assertEqual(status, 400)
+                                self.assertIn("zaten kaydediliyor", body["error"])
+                            self.assertEqual(getattr(second, method)(*other), {"cancelled": True})
+                        finally:
+                            release.set()
+                        self.assertEqual(future.result(timeout=5), {"cancelled": True})
+                    self.assertEqual(getattr(second, method)(*args), {"cancelled": True})
+
+                with patch.object(first, private, side_effect=OSError("test hatası")):
+                    with self.assertRaises(OSError):
+                        getattr(first, method)(*args)
+                with patch.object(second, private, return_value={"cancelled": True}):
+                    self.assertEqual(getattr(second, method)(*args), {"cancelled": True})
+
+    @unittest.skipUnless(os.name == "nt", "Windows named mutexes are required")
+    def test_desktop_duplicate_exports_are_rejected_across_processes(self):
+        key = ("excel", "schedule", "2026-10", 0, Path(__file__).resolve().parents[1].name)
+        child_code = (
+            "from main import DesktopAPI\n"
+            "try:\n"
+            f"    with DesktopAPI._cross_process_export({key!r}): pass\n"
+            "except ValueError as error:\n"
+            "    print(error)\n"
+            "    raise SystemExit(23)\n"
+        )
+        with DesktopAPI._cross_process_export(key):
+            result = subprocess.run(
+                [sys.executable, "-c", child_code], cwd=Path(__file__).resolve().parents[1],
+                capture_output=True, text=True, encoding="utf-8", timeout=30,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertIn("başka bir uygulama penceresinde", result.stdout)
+        with DesktopAPI._cross_process_export(key):
+            pass
+
+    def test_desktop_save_conflict_supports_overwrite_new_version_and_cancel(self):
+        path = Path(self.temp.name) / "summary.pdf"
+        path.write_bytes(b"original")
+        export_lock_patch = patch.object(DesktopAPI, "_cross_process_export", return_value=nullcontext())
+        export_lock_patch.start()
+        self.addCleanup(export_lock_patch.stop)
+
+        class FakeWindow:
+            def __init__(self, selection, decisions):
+                self.selection = selection
+                self.decisions = iter(decisions)
+
+            def create_file_dialog(self, *args, **kwargs):
+                return self.selection
+
+            def create_confirmation_dialog(self, *args, **kwargs):
+                return next(self.decisions)
+
+        api = DesktopAPI(self.base_url)
+        api._window = FakeWindow((str(path),), [False, True])
+        result = api.save_form("pdf", b"new version", "summary.pdf")
+        version = path.with_name("summary_v2.pdf")
+        self.assertEqual(result, {"cancelled": False, "path": str(version)})
+        self.assertEqual(path.read_bytes(), b"original")
+        self.assertEqual(version.read_bytes(), b"new version")
+
+        api._window = FakeWindow((str(path),), [False, False])
+        self.assertEqual(api.save_form("pdf", b"discard", "summary.pdf"), {"cancelled": True})
+        self.assertEqual(path.read_bytes(), b"original")
+
+        version.write_bytes(b"existing version")
+        api._window = FakeWindow((str(path),), [False, True])
+        next_version = path.with_name("summary_v3.pdf")
+        self.assertEqual(api.save_form("pdf", b"third version", "summary.pdf")["path"], str(next_version))
+        self.assertEqual(version.read_bytes(), b"existing version")
+        self.assertEqual(next_version.read_bytes(), b"third version")
+
+        api._window = FakeWindow((str(path),), [True])
+        self.assertEqual(api.save_form("pdf", b"replacement", "summary.pdf")["path"], str(path))
+        self.assertEqual(path.read_bytes(), b"replacement")
+        with self.assertRaises(FileExistsError):
+            api._write_export_file(path, b"unapproved overwrite", False)
+        self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_desktop_excel_conflict_paths_match_confirmation_labels(self):
+        class FakeWindow:
+            def __init__(self, path, decisions):
+                self.path = path
+                self.decisions = iter(decisions)
+                self.messages = []
+
+            def create_file_dialog(self, *args, **kwargs):
+                return (str(self.path),)
+
+            def create_confirmation_dialog(self, title, message):
+                self.messages.append((title, message))
+                return next(self.decisions)
+
+        api = DesktopAPI(self.base_url)
+        with patch.object(DesktopAPI, "_cross_process_export", return_value=nullcontext()):
+            for name, decisions in (("cancel", [False, False]), ("version", [False, True]),
+                                    ("overwrite", [True])):
+                with self.subTest(choice=name):
+                    path = Path(self.temp.name) / f"{name}.xlsx"
+                    original = Workbook()
+                    original.active["A1"] = "SENTETIK_ORIJINAL"
+                    original.save(path)
+                    original.close()
+                    before = path.read_bytes()
+                    window = FakeWindow(path, decisions)
+                    api._window = window
+                    result = api.save_excel("schedule", "2026-10")
+                    self.assertIn("Tamam: üzerine yaz. İptal: yeni sürüm oluştur.", window.messages[0][1])
+                    version = path.with_name(f"{name}_v2.xlsx")
+                    if name != "overwrite":
+                        self.assertIn("Tamam: kaydet. İptal: vazgeç.", window.messages[1][1])
+                    if name == "cancel":
+                        self.assertEqual(result, {"cancelled": True})
+                        self.assertEqual(path.read_bytes(), before)
+                        self.assertFalse(version.exists())
+                    elif name == "version":
+                        self.assertEqual(result["path"], str(version))
+                        self.assertEqual(path.read_bytes(), before)
+                        with closing(load_workbook(version, read_only=True)) as output:
+                            self.assertNotEqual(output.worksheets[0]["A1"].value, "SENTETIK_ORIJINAL")
+                    else:
+                        self.assertEqual(result["path"], str(path))
+                        self.assertNotEqual(path.read_bytes(), before)
+                        with closing(load_workbook(path, read_only=True)) as output:
+                            self.assertNotEqual(output.worksheets[0]["A1"].value, "SENTETIK_ORIJINAL")
+                    if name != "overwrite":
+                        with closing(load_workbook(path, read_only=True)) as output:
+                            self.assertEqual(output.active["A1"].value, "SENTETIK_ORIJINAL")
 
     def test_import_previews_excel_and_word_without_saving(self):
         wb = Workbook()
@@ -3978,6 +10432,7 @@ class ApplicationTests(unittest.TestCase):
         status, _, body = self.request("/api/export?kind=schedule&month=2026-11")
         self.assertEqual(status, 200)
         sheet = load_workbook(BytesIO(body)).worksheets[0]
+        self.assertIsNone(sheet.print_title_cols)
         self.assertEqual(sheet["C45"].value, "Ek satır")
         self.assertEqual(sheet["W6"].value, "Ek sütun")
         self.assertEqual(sheet["W6"].fill.fgColor.rgb[-6:], "DDEBF7")
@@ -4184,6 +10639,173 @@ class ApplicationTests(unittest.TestCase):
         codes = attendance["attendance"]["rows"][0]["codes"]
         self.assertEqual(codes["2026-10-05"], "H")
         self.assertEqual(codes["2026-10-06"], "R")
+
+    def test_schedule_template_and_quick_entry_writes_recheck_live_authorization(self):
+        cases = [
+            ("/api/schedule-templates", {"templates": []}, "schedule_templates", "settings.schedule_templates"),
+            ("/api/quick-entries", {"entries": []}, "quick_entries", "settings.quick_entries"),
+        ]
+        for path, payload, setting, action in cases:
+            with self.subTest(path=path):
+                authorize = Mock(side_effect=[None, ValueError("Oturum yetkisi değişti")])
+                with patch("operations._manager_authorizer", return_value=authorize), \
+                        patch.object(Store, "_backup_before_change"):
+                    status, result = self.json_request(path, "PUT", payload)
+                self.assertEqual(status, 400, result)
+                self.assertIn("yetkisi değişti", result["error"])
+                self.assertEqual(authorize.call_count, 2)
+                with Store(self.server.data_path) as store:
+                    self.assertIsNone(store._setting(setting, None))
+                    self.assertEqual(store.change_history(action=action), [])
+
+    def test_schedule_template_and_quick_entry_reject_revoked_real_session(self):
+        status, _, _ = self.cookie_request("/api/users", "PUT",
+                                           {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        original_backup = Store._backup_before_change
+
+        def backup_then_revoke(store):
+            original_backup(store)
+            self.server.sessions.clear()
+
+        for path, payload, setting in (
+            ("/api/schedule-templates", {"templates": []}, "schedule_templates"),
+            ("/api/quick-entries", {"entries": []}, "quick_entries"),
+        ):
+            with self.subTest(path=path):
+                status, _, admin = self.cookie_request("/api/auth/login", "POST",
+                                                        {"username": "Admin", "password": "abcdef"})
+                self.assertEqual(status, 200)
+                with patch.object(Store, "_backup_before_change", backup_then_revoke):
+                    status, result, _ = self.cookie_request(path, "PUT", payload, cookie=admin)
+                self.assertEqual(status, 400, result)
+                self.assertIn("oturumu artık geçerli değil", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertIsNone(store._setting(setting, None))
+
+    def test_schedule_template_history_is_atomic_and_omits_personnel_details(self):
+        from unittest.mock import patch
+        self.add_person("Şablon Personeli")
+        initial = [{"id": "weekly", "name": "Eski", "entries": [
+            {"employee_id": 1, "section": "MARKET", "slot": 1, "days": {"0": {"note": "özel not"}}}
+        ]}]
+        changed = [{"id": "weekly", "name": "Yeni", "entries": [
+            {"employee_id": 1, "section": "MARKET", "slot": 1, "days": {"0": {"note": "başka not"}}}
+        ]}]
+        with Store(self.server.data_path) as store:
+            store.save_schedule_templates(initial)
+            store.save_schedule_templates(changed)
+            history = store.change_history(action="settings.schedule_templates")[0]["details"]
+            self.assertEqual(history, {"before": [{"id": "weekly", "name": "Eski", "rows": 1}],
+                                       "after": [{"id": "weekly", "name": "Yeni", "rows": 1}],
+                                       "modified_entries": ["weekly"]})
+            self.assertNotIn("not", str(history))
+            self.assertNotIn("employee_id", str(history))
+            second = {"id": "second", "name": "Diğer", "entries": []}
+            store.save_schedule_templates([changed[0], second])
+            reordered = [second, changed[0]]
+            store.save_schedule_templates(reordered)
+            reorder_history = store.change_history(action="settings.schedule_templates")[0]["details"]
+            self.assertEqual([item["id"] for item in reorder_history["before"]], ["weekly", "second"])
+            self.assertEqual([item["id"] for item in reorder_history["after"]], ["second", "weekly"])
+            self.assertEqual(reorder_history["modified_entries"], [])
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaises(RuntimeError):
+                    store.save_schedule_templates([])
+            self.assertEqual(store.schedule_templates(), reordered)
+            with store.connection:
+                store._write_setting("schedule_templates", {"malformed": True})
+            with self.assertRaisesRegex(ValueError, "Önceki vardiya şablonları"):
+                store.save_schedule_templates([])
+            self.assertEqual(store.schedule_templates(), {"malformed": True})
+
+    def test_schedule_template_history_tracks_concurrent_writes(self):
+        barrier = threading.Barrier(2)
+        templates = [[{"id": "a", "name": "Bir", "entries": []}],
+                     [{"id": "b", "name": "İki", "entries": []}]]
+        def save(value):
+            with Store(self.server.data_path) as store:
+                barrier.wait(timeout=10)
+                store.save_schedule_templates(value)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(save, templates))
+        with Store(self.server.data_path) as store:
+            history = store.change_history(action="settings.schedule_templates")
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["details"]["before"], history[1]["details"]["after"])
+            self.assertEqual(history[1]["details"]["before"], [])
+            current = store.schedule_templates()[0]
+            self.assertEqual(history[0]["details"]["after"],
+                             [{"id": current["id"], "name": current["name"], "rows": 0}])
+
+    def test_schedule_templates_reject_person_deleted_after_preview(self):
+        person = self.add_person("Şablon Personeli")
+        payload = {"templates": [{"id": "weekly", "name": "Hafta", "entries": [{
+            "employee_id": person["id"], "section": "MARKET", "slot": 1,
+            "days": {"0": {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]}]}
+
+        def delete_after_backup(_store):
+            connection = sqlite3.connect(self.server.data_path)
+            try:
+                connection.execute("DELETE FROM employees WHERE id=?", (person["id"],))
+                connection.commit()
+            finally:
+                connection.close()
+
+        with patch.object(Store, "_backup_before_change", delete_after_backup):
+            status, result = self.json_request("/api/schedule-templates", "PUT", payload)
+        self.assertEqual(status, 400, result)
+        self.assertIn("personel değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_templates(), [])
+            self.assertEqual(store.change_history(action="settings.schedule_templates"), [])
+
+    def test_schedule_templates_reject_section_removed_after_validation(self):
+        person = self.add_person("Şablon Personeli")
+        sections = [{"name": "MARKET", "rows": 6}, {"name": "TEMİZLİK", "rows": 1},
+                    {"name": "ÖSSE", "rows": 11}, {"name": "KASA", "rows": 2}]
+        self.assertEqual(self.json_request("/api/schedule-sections", "PUT", {"sections": sections})[0], 200)
+        payload = {"templates": [{"id": "weekly", "name": "Hafta", "entries": [{
+            "employee_id": person["id"], "section": "KASA", "slot": 1,
+            "days": {"0": {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]}]}
+
+        def remove_section_after_backup(_store):
+            connection = sqlite3.connect(self.server.data_path)
+            try:
+                connection.execute("UPDATE app_settings SET payload=? WHERE name='schedule_sections'",
+                                   (json.dumps(sections[:3], ensure_ascii=False),))
+                connection.commit()
+            finally:
+                connection.close()
+
+        with patch.object(Store, "_backup_before_change", remove_section_after_backup):
+            status, result = self.json_request("/api/schedule-templates", "PUT", payload)
+        self.assertEqual(status, 400, result)
+        self.assertIn("bölüm veya satır değişti", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_templates(), [])
+            self.assertEqual(store.change_history(action="settings.schedule_templates"), [])
+
+    def test_schedule_sections_reject_removal_of_template_section(self):
+        person = self.add_person("Şablon Personeli")
+        sections = [{"name": "MARKET", "rows": 6}, {"name": "TEMİZLİK", "rows": 1},
+                    {"name": "ÖSSE", "rows": 11}, {"name": "KASA", "rows": 2}]
+        self.assertEqual(self.json_request("/api/schedule-sections", "PUT", {"sections": sections})[0], 200)
+        templates = [{"id": "weekly", "name": "Hafta", "entries": [{
+            "employee_id": person["id"], "section": "KASA", "slot": 1,
+            "days": {"0": {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]}]
+        self.assertEqual(self.json_request("/api/schedule-templates", "PUT", {"templates": templates})[0], 200)
+        status, result = self.json_request("/api/schedule-sections", "PUT", {"sections": sections[:3]})
+        self.assertEqual(status, 400, result)
+        self.assertIn("vardiya şablonu", result["error"])
+        self.assertIn("KASA", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_sections(), sections)
+            self.assertEqual(store.schedule_templates(), templates)
+        self.assertIn("KASA", [item["name"] for item in self.json_request("/api/schedule-sections")[1]["sections"]])
 
     def test_schedule_templates_validate_and_persist_weekly_entries(self):
         person = self.add_person()
@@ -4631,6 +11253,37 @@ class ApplicationTests(unittest.TestCase):
         backups = self.json_request("/api/backups")[1]["backups"]
         self.assertIn(restored["safety_backup"]["id"], [item["id"] for item in backups])
 
+    def test_schedule_scenarios_restore_from_backup(self):
+        payload = {"month": "2026-11", "name": "Yedeklenen", "entries": []}
+        status, created = self.json_request("/api/schedule/scenarios", "POST", payload)
+        self.assertEqual(status, 201)
+        scenario = created["scenario"]
+        status, backup = self.json_request("/api/backups", "POST", {})
+        self.assertEqual(status, 201)
+        self.assertEqual(self.json_request("/api/schedule/scenarios/delete", "POST", {
+            "month": "2026-11", "id": scenario["id"],
+        })[0], 200)
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-11")[1]["scenarios"], [])
+        self.assertEqual(self.json_request("/api/backups/restore", "POST", {
+            "id": backup["backup"]["id"],
+        })[0], 200)
+        self.assertEqual(self.json_request("/api/schedule/scenarios?month=2026-11")[1]["scenarios"], [scenario])
+
+    def test_backup_failure_reports_cause_and_offers_retry(self):
+        with patch.object(Store, "create_backup", side_effect=OSError(errno.ENOSPC, "private path")):
+            status, result = self.json_request("/api/backups", "POST", {})
+        self.assertEqual(status, 500)
+        self.assertIn("yeterli alan", result["error"])
+        self.assertNotIn("private path", result["error"])
+        self.assertTrue(result["error_code"])
+        self.assertTrue(result["operation_id"])
+
+        _, _, html = self.request("/")
+        _, _, script = self.request("/app.js")
+        self.assertIn(b'id="backup-operation-result" role="status" aria-live="polite"', html)
+        self.assertIn(b"Yeniden dene", script)
+        self.assertIn(b"createBackup(event.currentTarget)", script)
+
     def test_selected_backup_restores_nonempty_template_and_document_attachment(self):
         import document_workflows
 
@@ -4768,6 +11421,62 @@ class ApplicationTests(unittest.TestCase):
         )
         query = urlencode({"kind": "schedule", "month": "2026-99"})
         self.assertEqual(self.json_request(f"/api/archive/search?{query}")[0], 400)
+
+    def test_global_search_paginates_matching_people(self):
+        for index in range(10):
+            self.add_person(f"Deneme Kisi {index:02d}")
+        first = self.json_request("/api/search?q=deneme")[1]
+        self.assertEqual(len(first["results"]), 8)
+        self.assertEqual(first["total"], 10)
+        self.assertEqual(first["next_offset"], 8)
+        second = self.json_request("/api/search?q=deneme&offset=8")[1]
+        self.assertEqual(first["people_revision"], second["people_revision"])
+        self.assertEqual(len(second["results"]), 2)
+        self.assertIsNone(second["next_offset"])
+        self.assertEqual(len({p["id"] for p in first["results"] + second["results"]}), 10)
+        self.add_person("Deneme Kisi 11")
+        self.assertNotEqual(first["people_revision"], self.json_request("/api/search?q=deneme&offset=8")[1]["people_revision"])
+        self.assertEqual(self.json_request("/api/search?q=deneme&offset=-1")[0], 400)
+        self.assertEqual(self.json_request("/api/search?q=deneme&offset=abc")[0], 400)
+
+    def test_global_search_months_belong_to_exact_employee(self):
+        first = self.add_person("Ali")
+        second = self.add_person("Ali Veli")
+        for month, person in (("2026-10", first), ("2026-11", second)):
+            revision = self.json_request(f"/api/schedule?month={month}")[1]["revision"]
+            status, _ = self.json_request("/api/schedule", "PUT", {
+                "month": month, "revision": revision, "entries": [{
+                    "row_id": f"search-{month}", "employee_id": person["id"],
+                    "section": "MARKET", "slot": 1,
+                    "days": {f"{month}-05": {"kind": "weekly_off"}},
+                }],
+            })
+            self.assertEqual(status, 200)
+        results = self.json_request("/api/search?q=ali")[1]["results"]
+        by_id = {person["id"]: person["months"] for person in results}
+        self.assertEqual(by_id[first["id"]], ["2026-10"])
+        self.assertEqual(by_id[second["id"]], ["2026-11"])
+        archive = self.json_request("/api/archive/search?kind=schedule&employee=ali")[1]
+        self.assertEqual(archive["months"], ["2026-11", "2026-10"])
+
+    def test_global_search_revision_changes_when_saved_schedule_changes(self):
+        people = [self.add_person(f"Aranan Kisi {index:02d}") for index in range(10)]
+        first = self.json_request("/api/search?q=aranan")[1]
+        self.assertEqual(first["people_revision"], self.json_request("/api/search?q=aranan&offset=8")[1]["people_revision"])
+        revision = self.json_request("/api/schedule?month=2026-10")[1]["revision"]
+        status, _ = self.json_request("/api/schedule", "PUT", {
+            "month": "2026-10", "revision": revision, "entries": [{
+                "row_id": "search-revision", "employee_id": people[0]["id"],
+                "section": "MARKET", "slot": 1,
+                "days": {"2026-10-05": {"kind": "weekly_off"}},
+            }],
+        })
+        self.assertEqual(status, 200)
+        changed = self.json_request("/api/search?q=aranan&offset=8")[1]
+        self.assertNotEqual(first["people_revision"], changed["people_revision"])
+        refreshed = self.json_request("/api/search?q=aranan")[1]
+        self.assertEqual(refreshed["people_revision"], changed["people_revision"])
+        self.assertIn("2026-10", refreshed["results"][0]["months"])
 
     def test_archive_export_filters_by_selected_employee_and_preserves_template(self):
         first = self.add_person("Ayşe Yılmaz")
@@ -4957,9 +11666,632 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(any(name.endswith(".xlsx") for name in names))
         self.assertTrue(any(name.endswith(".pdf") for name in names))
         self.assertIn("DONEM_KONTROLU_2026-10.txt", names)
+        self.assertIn("PAKET_OZETI_2026-10.txt", names)
+        with zipfile.ZipFile(BytesIO(content)) as package:
+            summary = package.read("PAKET_OZETI_2026-10.txt").decode("utf-8-sig")
+            package_names = set(package.namelist())
+        self.assertIn("Oluşturulan dosyalar:", summary)
+        self.assertIn("Oluşturulmayan dosyalar:", summary)
+        self.assertIn("BORDRO_2026-10.xlsx", summary)
+        self.assertIn("CIKTI_KIMLIGI.json", summary)
+        self.assertIn("- Yok.", summary)
+        generated_section = summary.split("Oluşturulan dosyalar:", 1)[1].split("Oluşturulmayan dosyalar:", 1)[0]
+        reported_files = {line[2:] for line in generated_section.splitlines() if line.startswith("- ")}
+        self.assertEqual(reported_files, package_names - {"PAKET_OZETI_2026-10.txt"})
         self.assertEqual(self.request("/api/reports/month-package?month=2027-03")[0], 400)
 
-    def test_group_a_pdks_reconciliation_late_early_and_unknown_names(self):
+    def test_month_package_lists_schedule_outputs_missing_without_schedule(self):
+        import zipfile
+
+        person = self.add_person("Ayşe Yılmaz")
+        status, _ = self.json_request("/api/attendance", "PUT", {
+            "month": "2026-10", "revision": "",
+            "overrides": {"2026-10-05": {str(person["id"]): "X"}},
+            "deductions": {},
+        })
+        self.assertEqual(status, 200)
+
+        status, _, content = self.request("/api/reports/month-package?month=2026-10")
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(BytesIO(content)) as package:
+            names = package.namelist()
+            summary = package.read("PAKET_OZETI_2026-10.txt").decode("utf-8-sig")
+        self.assertIn("PUANTAJ_2026-10.xlsx", names)
+        self.assertNotIn("VARDIYA_LISTESI_2026-10.xlsx", names)
+        self.assertIn("- VARDIYA_LISTESI_2026-10.xlsx — ilgili dönem kaydı bulunmadığından oluşturulmadı.", summary)
+        self.assertIn("- VARDIYA_PROGRAMI_2026-10.pdf — ilgili dönem kaydı bulunmadığından oluşturulmadı.", summary)
+        generated_section = summary.split("Oluşturulan dosyalar:", 1)[1].split("Oluşturulmayan dosyalar:", 1)[0]
+        reported_files = {line[2:] for line in generated_section.splitlines() if line.startswith("- ")}
+        self.assertEqual(reported_files, set(names) - {"PAKET_OZETI_2026-10.txt"})
+
+    def test_pdks_invalid_source_container_is_reported_without_replacement(self):
+        employee = self.add_person("Deneme")
+        source = "Personel;Tarih;Giris;Cikis\nCihaz Deneme;2026-01-05;08:00;16:00\n"
+        content = base64.b64encode(source.encode("utf-8")).decode()
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", ["invalid"])
+        status, result = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 400, result)
+        self.assertIn("kaynak listesi geçersiz", result["error"])
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": "2026-01", "filename": "pdks.csv", "content": content, "tolerance": 5,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("kaynak listesi geçersiz", result["error"])
+        status, result = self.json_request("/api/pdks/clear", "POST", {
+            "month": "2026-01", "source_revision": "a" * 64,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("kaynak listesi geçersiz", result["error"])
+        status, preview = self.json_request("/api/continuity/pdks/preview", "POST", {
+            "month": "2026-01", "filename": "pdks.csv", "content": content,
+            "mapping": {"Cihaz Deneme": employee["id"]},
+        })
+        self.assertEqual(status, 200, preview)
+        status, result = self.json_request("/api/continuity/pdks/apply", "POST", {
+            "preview_id": preview["preview_id"], "confirmed": True,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("kaynak listesi geçersiz", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), ["invalid"])
+
+    def test_pdks_invalid_monthly_source_is_not_reported_as_missing(self):
+        for invalid in ({}, None, [], {"records": "invalid"}, {"records": []}):
+            with self.subTest(invalid=invalid):
+                with Store(self.server.data_path) as store, store.connection:
+                    store._write_setting("pdks_records", {"2026-01": invalid})
+                status, result = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+                self.assertEqual(status, 400, result)
+                self.assertIn("PDKS kaynağı geçersiz", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting("pdks_records", {}), {"2026-01": invalid})
+
+    def test_pdks_import_never_evicts_other_months_at_capacity(self):
+        self.add_person("Deneme")
+        initial = {
+            f"2026-{month:02d}": {"file": f"previous-{month}.csv", "records": [],
+                                  "imported_at": "2026-01-01T10:00", "actor": "Test"}
+            for month in range(1, 7)
+        }
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", initial)
+
+        def import_month(month):
+            source = f"Personel;Tarih;Giris;Cikis\nDeneme;{month}-05;08:00;16:00\n"
+            return self.json_request("/api/pdks/import", "POST", {
+                "month": month, "filename": "pdks.csv",
+                "content": base64.b64encode(source.encode("utf-8")).decode(), "tolerance": 5,
+            })
+
+        for month in ("2026-07", "2025-12"):
+            status, result = import_month(month)
+            self.assertEqual(status, 400, result)
+            self.assertIn("6 dönem", result["error"])
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store._setting("pdks_records", {}), initial)
+        status, result = import_month("2026-06")
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            saved = store._setting("pdks_records", {})
+            self.assertEqual(set(saved), set(initial))
+            self.assertEqual({m: saved[m] for m in initial if m != "2026-06"},
+                             {m: initial[m] for m in initial if m != "2026-06"})
+            details = store.change_history(action="pdks.import")[0]["details"]
+            self.assertEqual((details["previous_source"], details["previous_records"], details["records"]),
+                             (True, 0, 1))
+        status, current = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, current)
+        self.assertEqual(self.json_request("/api/pdks/clear", "POST", {
+            "month": "2026-01", "source_revision": current["source_revision"],
+        })[0], 200)
+        with Store(self.server.data_path) as store:
+            details = store.change_history(action="pdks.clear")[0]["details"]
+            self.assertEqual((details["previous_source"], details["previous_records"], details["records"]),
+                             (True, 0, None))
+        status, result = import_month("2026-07")
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(set(store._setting("pdks_records", {})), set(initial) - {"2026-01"} | {"2026-07"})
+            details = store.change_history(action="pdks.import")[0]["details"]
+            self.assertEqual((details["previous_source"], details["previous_records"], details["records"]),
+                             (False, None, 1))
+        with Store(self.server.data_path) as store, store.connection:
+            saved = store._setting("pdks_records", {})
+            saved["2026-08"] = {"file": "other-path.csv", "records": []}
+            store._write_setting("pdks_records", saved)
+        status, result = import_month("2026-07")
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            saved = store._setting("pdks_records", {})
+            self.assertEqual(len(saved), 7)
+            self.assertIn("2026-08", saved)
+        self.assertEqual(import_month("2026-09")[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), saved)
+
+    def test_mapped_pdks_apply_accepts_live_admin_session(self):
+        employee = self.add_person("Deneme")
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        source = "Personel;Tarih;Giris;Cikis\nCihaz Deneme;2026-01-05;08:00;16:00\n"
+        status, preview, _ = self.cookie_request("/api/continuity/pdks/preview", "POST", {
+            "month": "2026-01", "filename": "pdks.csv",
+            "content": base64.b64encode(source.encode("utf-8")).decode(), "mapping": {"Cihaz Deneme": employee["id"]},
+        }, cookie=admin)
+        self.assertEqual(status, 200, preview)
+        status, result, _ = self.cookie_request("/api/continuity/pdks/apply", "POST", {
+            "preview_id": preview["preview_id"], "confirmed": True,
+        }, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["saved"])
+
+    def test_pdks_import_requires_backup_and_live_authorization_for_both_paths(self):
+        self.add_person("Deneme")
+        with Store(self.server.data_path) as store:
+            store.set_period_locked("2026-02", True)
+            before = store._setting("pdks_records", {})
+        for month in ("2026-01", "2026-02"):
+            source = f"Personel;Tarih;Giris;Cikis\nDeneme;{month}-05;08:00;16:00\n"
+            payload = {"month": month, "filename": "pdks.csv",
+                       "content": base64.b64encode(source.encode("utf-8")).decode(), "tolerance": 5}
+            with self.subTest(month=month):
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    self.assertEqual(self.json_request("/api/pdks/import", "POST", payload)[0], 500)
+                authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+                with patch("operations._manager_authorizer", return_value=authorization):
+                    with patch.object(Store, "_backup_before_change") as backup:
+                        status, result = self.json_request("/api/pdks/import", "POST", payload)
+                        self.assertEqual(status, 400, result)
+                        backup.assert_called_once()
+                self.assertEqual(authorization.call_count, 2)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM late_pdks_imports").fetchone()[0], 0)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        source = "Personel;Tarih;Giris;Cikis\nDeneme;2026-01-05;08:00;16:00\n"
+        status, result, _ = self.cookie_request("/api/pdks/import", "POST", {
+            "month": "2026-01", "filename": "pdks.csv",
+            "content": base64.b64encode(source.encode("utf-8")).decode(), "tolerance": 5,
+        }, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_pdks_history_failure_rolls_back_import_and_clear(self):
+        self.add_person("Deneme")
+        initial = {"2026-01": {"file": "original.csv", "records": [],
+                               "imported_at": "2026-01-01T10:00", "actor": "Test"}}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", initial)
+        source = "Personel;Tarih;Giris;Cikis\nDeneme;2026-01-05;08:00;16:00\n"
+        payload = {"month": "2026-01", "filename": "pdks.csv",
+                   "content": base64.b64encode(source.encode("utf-8")).decode(), "tolerance": 5}
+        with patch.object(Store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+            self.assertEqual(self.json_request("/api/pdks/import", "POST", payload)[0], 500)
+        status, current = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, current)
+        with patch.object(Store, "record_change", side_effect=RuntimeError("geçmiş hatası")):
+            self.assertEqual(self.json_request("/api/pdks/clear", "POST", {
+                "month": "2026-01", "source_revision": current["source_revision"],
+            })[0], 500)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), initial)
+            self.assertEqual(store.change_history(action="pdks.import"), [])
+            self.assertEqual(store.change_history(action="pdks.clear"), [])
+
+    def test_pdks_capacity_is_checked_inside_write_transaction(self):
+        self.add_person("Deneme")
+        initial = {
+            f"2026-{month:02d}": {"file": f"previous-{month}.csv", "records": []}
+            for month in range(1, 6)
+        }
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", initial)
+        barrier = threading.Barrier(2)
+
+        def submit(month):
+            source = f"Personel;Tarih;Giris;Cikis\nDeneme;{month}-05;08:00;16:00\n"
+            body = {"month": month, "filename": "pdks.csv",
+                    "content": base64.b64encode(source.encode("utf-8")).decode(), "tolerance": 5}
+            barrier.wait(timeout=10)
+            return self.json_request("/api/pdks/import", "POST", body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(submit, ("2026-06", "2026-07")))
+        self.assertEqual(sorted(status for status, _ in responses), [200, 400])
+        with Store(self.server.data_path) as store:
+            saved = store._setting("pdks_records", {})
+            self.assertEqual(len(saved), 6)
+            self.assertTrue(set(initial) <= set(saved))
+            self.assertEqual({m: saved[m] for m in initial}, initial)
+
+    def test_pdks_clear_preserves_concurrent_period_update(self):
+        initial = {"2026-01": {"file": "first.csv", "records": [],
+                               "imported_at": "2026-01-01T10:00", "actor": "Test"}}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", initial)
+        status, current = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, current)
+        source_revision = current["source_revision"]
+        read_started = threading.Event()
+        original_setting = Store._setting
+
+        def watch_setting(store, name, default):
+            value = original_setting(store, name, default)
+            if name == "pdks_records":
+                read_started.set()
+            return value
+
+        with Store(self.server.data_path) as writer:
+            writer.connection.execute("BEGIN IMMEDIATE")
+            writer._write_setting("pdks_records", {
+                **initial, "2026-02": {"file": "second.csv", "records": []},
+            })
+            with patch.object(Store, "_setting", watch_setting), ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self.json_request, "/api/pdks/clear", "POST", {
+                    "month": "2026-01", "source_revision": source_revision,
+                })
+                read_started.wait(timeout=1)
+                writer.connection.commit()
+                status, result = pending.result(timeout=15)
+        self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), {
+                "2026-02": {"file": "second.csv", "records": []},
+            })
+
+    def test_pdks_clear_requires_backup_and_live_authorization(self):
+        source = {"file": "first.csv", "records": [], "imported_at": "2026-01-01T10:00", "actor": "Test"}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-01": source})
+        status, current = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, current)
+        payload = {"month": "2026-01", "source_revision": current["source_revision"]}
+        with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+            self.assertEqual(self.json_request("/api/pdks/clear", "POST", payload)[0], 500)
+        authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+        with patch("operations._manager_authorizer", return_value=authorization):
+            with patch.object(Store, "_backup_before_change") as backup:
+                status, result = self.json_request("/api/pdks/clear", "POST", payload)
+                self.assertEqual(status, 400, result)
+                backup.assert_called_once()
+        self.assertEqual(authorization.call_count, 2)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), {"2026-01": source})
+            self.assertEqual(store.change_history(action="pdks.clear"), [])
+
+    def test_pdks_clear_rejects_stale_or_missing_source_revision(self):
+        source = {"file": "first.csv", "records": [], "imported_at": "2026-01-01T10:00", "actor": "Test"}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-01": source})
+        status, result = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, result)
+        revision = result["source_revision"]
+        updated = {**source, "file": "updated.csv"}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-01": updated})
+        for payload in ({"month": "2026-01"}, {"month": "2026-01", "source_revision": revision}):
+            status, result = self.json_request("/api/pdks/clear", "POST", payload)
+            self.assertEqual(status, 400, result)
+            with Store(self.server.data_path) as store:
+                self.assertEqual(store._setting("pdks_records", {}), {"2026-01": updated})
+        status, result = self.json_request("/api/pdks?month=2026-01&tolerance=5")
+        self.assertEqual(status, 200, result)
+        self.assertNotEqual(result["source_revision"], revision)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request("/api/pdks/clear", "POST", {
+            "month": "2026-01", "source_revision": result["source_revision"],
+        }, cookie=admin)[0], 200)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), {})
+
+    def test_pdks_rejects_bad_identity_or_date_without_partial_import(self):
+        source = "Personel;Tarih;Giris;Cikis\nDeneme;2026-10-05;08:00;16:00\n"
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-10": {"file": "existing.csv", "records": []}})
+            before = store._setting("pdks_records", {})
+        for invalid in (";2026-10-06;08:00;16:00", "Deneme;geçersiz;08:00;16:00"):
+            content = base64.b64encode((source + invalid + "\n").encode("utf-8")).decode()
+            for path, payload in (
+                ("/api/pdks/import", {"month": "2026-10", "filename": "pdks.csv", "content": content, "tolerance": 5}),
+                ("/api/continuity/pdks/preview", {"month": "2026-10", "filename": "pdks.csv", "content": content, "mapping": {}}),
+            ):
+                with self.subTest(invalid=invalid, path=path):
+                    status, result = self.json_request(path, "POST", payload)
+                    self.assertEqual(status, 400, result)
+                    self.assertIn("3. satır", result["error"])
+                    self.assertIn("aktarım yapılmadı", result["error"])
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["Personel", "Tarih", "Giris", "Cikis"])
+        sheet.append(["Deneme", "2026-10-05", "08:00", "16:00"])
+        sheet.append(["Deneme", "geçersiz", "08:00", "16:00"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": "2026-10", "filename": "pdks.xlsx",
+            "content": base64.b64encode(buffer.getvalue()).decode(), "tolerance": 5,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("3. satır", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM late_pdks_imports").fetchone()[0], 0)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM continuity_previews").fetchone()[0], 0)
+
+    def test_pdks_excess_csv_rows_are_rejected_without_replacing_saved_source(self):
+        source = "Personel;Tarih;Giris;Cikis\n" + "Test;2026-10-05;08:00;16:00\n" * 6020
+        content = base64.b64encode(source.encode("utf-8")).decode()
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-10": {"file": "existing.csv", "records": []}})
+            before = store._setting("pdks_records", {})
+        for path, payload in (
+            ("/api/pdks/import", {"month": "2026-10", "filename": "pdks.csv", "content": content, "tolerance": 5}),
+            ("/api/continuity/pdks/preview", {"month": "2026-10", "filename": "pdks.csv", "content": content, "mapping": {}}),
+        ):
+            with self.subTest(path=path):
+                status, result = self.json_request(path, "POST", payload)
+                self.assertEqual(status, 400, result)
+                self.assertIn("satır sınırını aşıyor", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before)
+
+    def test_pdks_excess_xlsx_rows_are_rejected_without_replacing_saved_source(self):
+        workbook = Workbook(write_only=True)
+        sheet = workbook.create_sheet()
+        sheet.append(["Personel", "Tarih", "Giris", "Cikis"])
+        for _ in range(6020):
+            sheet.append(["Test", "2026-10-05", "08:00", "16:00"])
+        buffer = BytesIO()
+        workbook.save(buffer)
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {"2026-10": {"file": "existing.csv", "records": []}})
+            before = store._setting("pdks_records", {})
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": "2026-10", "filename": "pdks.xlsx",
+            "content": base64.b64encode(buffer.getvalue()).decode(), "tolerance": 5,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("satır sınırını aşıyor", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before)
+
+    def test_pdks_invalid_csv_encoding_returns_actionable_error_without_changes(self):
+        content = base64.b64encode(b"Personel;Tarih;Giris;Cikis\n\x81;2026-10-05;08:00;16:00\n").decode()
+        with Store(self.server.data_path) as store:
+            before = store._setting("pdks_records", {})
+        for path, payload in (
+            ("/api/pdks/import", {"month": "2026-10", "filename": "pdks.csv", "content": content, "tolerance": 5}),
+            ("/api/continuity/pdks/preview", {"month": "2026-10", "filename": "pdks.csv", "content": content, "mapping": {}}),
+        ):
+            with self.subTest(path=path):
+                status, result = self.json_request(path, "POST", payload)
+                self.assertEqual(status, 400, result)
+                self.assertIn("UTF-8", result["error"])
+                self.assertIn("Windows-1254", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before)
+
+    def test_pdks_import_refuses_ambiguous_names_without_replacing_saved_source(self):
+        from storage import Store
+
+        self.add_person("Ipek Kaya")
+        self.add_person("İpek Kaya")
+        month = "2026-10"
+        previous = {"file": "eski.csv", "records": [{
+            "name": "Ipek Kaya", "date": "2026-10-05", "in": "07:00", "out": "15:00",
+        }], "imported_at": "once", "actor": "test"}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {month: previous})
+        status, result = self.json_request(f"/api/pdks?month={month}&tolerance=5")
+        self.assertEqual(status, 400, result)
+        self.assertIn("birden fazla personelle", result["error"])
+        source = "Personel;Tarih;Giriş;Çıkış\nIpek Kaya;2026-10-05;08:00;16:00\n"
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": month, "filename": "pdks.csv", "tolerance": 5,
+            "content": base64.b64encode(source.encode("utf-8-sig")).decode(),
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("birden fazla personelle", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {})[month], previous)
+            store.set_period_locked(month, True)
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": month, "filename": "pdks.csv", "tolerance": 5,
+            "content": base64.b64encode(source.encode("utf-8-sig")).decode(),
+        })
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["queued"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {})[month], previous)
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM late_pdks_imports WHERE month=? AND status='pending'", (month,)
+            ).fetchone()[0], 1)
+            queue_id = store.connection.execute(
+                "SELECT id FROM late_pdks_imports WHERE month=? AND status='pending'", (month,)
+            ).fetchone()[0]
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        status, result, _ = self.cookie_request("/api/pdks/late-imports", "POST",
+                                                {"id": queue_id, "note": "Kaynak incelendi"}, cookie=admin)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["status"], "reviewed")
+
+    def test_pdks_normal_import_refuses_distinct_source_names_for_same_person_day(self):
+        from storage import Store
+
+        self.add_person("Ayşe Yılmaz")
+        month = "2026-10"
+        previous = {"file": "eski.csv", "records": [], "imported_at": "once", "actor": "test"}
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("pdks_records", {month: previous})
+        source = ("Personel;Tarih;Giriş;Çıkış\n"
+                  "Ayşe Yılmaz;2026-10-05;08:00;16:00\n"
+                  "Ayse Yilmaz;2026-10-05;09:00;17:00\n")
+        status, result = self.json_request("/api/pdks/import", "POST", {
+            "month": month, "filename": "pdks.csv", "tolerance": 5,
+            "content": base64.b64encode(source.encode("utf-8-sig")).decode(),
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("aynı kişi ve gün", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {})[month], previous)
+
+    def test_concurrent_pdks_review_saves_one_event(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+        import attendance_corrections
+
+        person = self.add_person("Eşzamanlı İnceleme")
+        event = {"type": "late", "date": "2026-10-05", "employee_id": person["id"],
+                 "name": person["name"], "message": "20 dk geç", "review_fingerprint": "a" * 64}
+        payload = {"month": "2026-10", "date": event["date"], "employee_id": person["id"], "kind": "late",
+                   "tolerance": 5, "fingerprint": event["review_fingerprint"],
+                   "reason": "Bildirilen gerekçe", "decision": "Yönetici inceledi"}
+        barrier = threading.Barrier(2)
+
+        def save_review():
+            with Store(self.server.data_path) as store:
+                handler = SimpleNamespace(_pdks_result=lambda *_: {"items": [event]})
+                barrier.wait(timeout=10)
+                try:
+                    attendance_corrections.review_pdks_event(handler, store, payload)
+                    return "saved"
+                except ValueError as exc:
+                    return str(exc)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: save_review(), range(2)))
+        self.assertEqual(results.count("saved"), 1)
+        self.assertEqual(sum("zaten incelendi" in result for result in results), 1)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM pdks_event_reviews").fetchone()[0], 1)
+
+    def test_pdks_event_review_rejects_unsafe_person_id(self):
+        import attendance_corrections
+        from types import SimpleNamespace
+
+        payload = {"month": "2026-10", "date": "2026-10-05", "employee_id": 2**53,
+                   "kind": "late", "tolerance": 5, "fingerprint": "a" * 64,
+                   "reason": "Bildirilen gerekçe", "decision": "Yönetici inceledi"}
+        with Store(self.server.data_path) as store:
+            handler = SimpleNamespace(_pdks_result=Mock())
+            for employee_id in (2**53, 2**53 + 1):
+                with self.subTest(employee_id=employee_id):
+                    with self.assertRaisesRegex(ValueError, "güvenle okunamıyor"):
+                        attendance_corrections.review_pdks_event(
+                            handler, store, {**payload, "employee_id": employee_id})
+            handler._pdks_result.assert_not_called()
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM pdks_event_reviews").fetchone()[0], 0)
+
+    def test_pdks_event_review_requires_backup_and_live_authorization(self):
+        import attendance_corrections
+        from types import SimpleNamespace
+
+        employee_id = self.add_person("PDKS Yetki")["id"]
+        payload = {"month": "2026-10", "date": "2026-10-05", "employee_id": employee_id,
+                   "kind": "late", "tolerance": 5, "fingerprint": "a" * 64,
+                   "reason": "Bildirilen gerekçe", "decision": "Yönetici inceledi"}
+        handler = SimpleNamespace(_pdks_result=Mock())
+        with Store(self.server.data_path) as store:
+            with patch.object(store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                with self.assertRaisesRegex(OSError, "yedek hatası"):
+                    attendance_corrections.review_pdks_event(handler, store, payload)
+            authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+            with patch.object(store, "_backup_before_change") as backup:
+                with self.assertRaisesRegex(ValueError, "yetki değişti"):
+                    attendance_corrections.review_pdks_event(handler, store, payload, authorize=authorization)
+                backup.assert_called_once()
+            self.assertEqual(authorization.call_count, 2)
+            handler._pdks_result.assert_not_called()
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM pdks_event_reviews").fetchone()[0], 0)
+            store.connection.execute("BEGIN")
+            try:
+                with self.assertRaisesRegex(ValueError, "Açık işlem"):
+                    attendance_corrections.review_pdks_event(handler, store, payload)
+            finally:
+                store.connection.rollback()
+
+    def test_pdks_event_review_preserves_sources_and_rejects_stale_events(self):
+        person = self.add_person("PDKS İnceleme")
+        month, day = "2026-10", "2026-10-05"
+        entries = [{"row_id": "review", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                    "days": {day: {"kind": "work", "start": "08:00", "end": "16:00"}}}]
+        self.assertEqual(self.json_request("/api/schedule", "PUT",
+                                          {"month": month, "revision": "", "entries": entries})[0], 200)
+        csv_body = f"Personel;Tarih;Giriş;Çıkış\nPDKS İnceleme;{day};08:20;15:40\n"
+        status, comparison = self.json_request("/api/pdks/import", "POST", {
+            "month": month, "filename": "pdks.csv", "tolerance": 5,
+            "content": base64.b64encode(csv_body.encode("utf-8")).decode(),
+        })
+        self.assertEqual(status, 200, comparison)
+        late = next(item for item in comparison["items"] if item["type"] == "late")
+        early = next(item for item in comparison["items"] if item["type"] == "early")
+        with Store(self.server.data_path) as store:
+            before_pdks = store._setting("pdks_records", {})
+            before_schedule = store.schedule_month(month)
+            before_attendance = store.attendance_month(month)
+        payload = {"month": month, "date": day, "employee_id": person["id"], "kind": "late",
+                   "tolerance": 5, "fingerprint": late["review_fingerprint"],
+                   "reason": "Personel bildirdi: ulaşım gecikmesi", "decision": "Yönetici kayıtları inceledi"}
+        import attendance_corrections
+        from types import SimpleNamespace
+        with Store(self.server.data_path) as store:
+            handler = SimpleNamespace(_pdks_result=lambda *_: comparison)
+            with patch.object(store, "record_change", side_effect=RuntimeError("geçmiş yazılamadı")):
+                with self.assertRaisesRegex(RuntimeError, "geçmiş yazılamadı"):
+                    attendance_corrections.review_pdks_event(handler, store, payload)
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM pdks_event_reviews").fetchone()[0], 0)
+        status, result = self.json_request("/api/pdks/event-reviews", "POST", payload)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.json_request("/api/pdks/event-reviews", "POST", payload)[0], 400)
+        history = self.json_request(f"/api/pdks/event-reviews?month={month}")[1]["items"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual((history[0]["reason"], history[0]["decision"]), (payload["reason"], payload["decision"]))
+        self.assertEqual(history[0]["event"]["message"], late["message"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("pdks_records", {}), before_pdks)
+            self.assertEqual(store.schedule_month(month), before_schedule)
+            self.assertEqual(store.attendance_month(month), before_attendance)
+            with self.assertRaisesRegex(ValueError, "PDKS olay incelemesi"):
+                store.delete_person(person["id"], force=True)
+        entries[0]["days"][day]["start"] = "08:05"
+        self.assertEqual(self.json_request("/api/schedule", "PUT",
+                                          {"month": month, "revision": before_schedule["revision"],
+                                           "entries": entries})[0], 200)
+        stale = {**payload, "kind": "early", "fingerprint": early["review_fingerprint"]}
+        self.assertEqual(self.json_request("/api/pdks/event-reviews", "POST", stale)[0], 400)
+        refreshed = self.json_request(f"/api/pdks?month={month}&tolerance=5")[1]
+        fresh_early = next(item for item in refreshed["items"] if item["type"] == "early")
+        altered = csv_body.replace("15:40", "15:30")
+        self.assertEqual(self.json_request("/api/pdks/import", "POST", {
+            "month": month, "filename": "pdks.csv", "tolerance": 5,
+            "content": base64.b64encode(altered.encode("utf-8")).decode(),
+        })[0], 200)
+        self.assertEqual(self.json_request("/api/pdks/event-reviews", "POST",
+                         {**stale, "fingerprint": fresh_early["review_fingerprint"]})[0], 400)
+        self.assertEqual(len(self.json_request(f"/api/pdks/event-reviews?month={month}")[1]["items"]), 1)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+                         {"username": "Viewer", "password": "abcdef", "role": "viewer"}, cookie=admin)[0], 200)
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST", {"username": "Viewer", "password": "abcdef"})
+        self.assertEqual(self.cookie_request(f"/api/pdks/event-reviews?month={month}", cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request("/api/pdks/event-reviews", "POST", payload, cookie=viewer)[0], 403)
+        status, current, _ = self.cookie_request(f"/api/pdks?month={month}&tolerance=5", cookie=admin)
+        self.assertEqual(status, 200)
+        fresh = next(item for item in current["items"] if item["type"] == "early")
+        status, result, _ = self.cookie_request("/api/pdks/event-reviews", "POST",
+                                                {**stale, "fingerprint": fresh["review_fingerprint"]}, cookie=admin)
+        self.assertEqual(status, 200, result)
+
+    def test_group_a_pdks_reconciliation_late_early_missing_directions_and_unknown_names(self):
         first, second = self.add_person("Ayşe Yılmaz"), self.add_person("Mehmet Can")
         self.assertEqual(self.json_request("/api/schedule", "PUT", {"month": "2026-10", "revision": "", "entries": [
             {"row_id": "a", "employee_id": first["id"], "section": "MARKET", "slot": 1, "days": {
@@ -4967,6 +12299,8 @@ class ApplicationTests(unittest.TestCase):
                 "2026-10-06": {"kind": "work", "start": "22:00", "end": "06:00"},
                 "2026-10-07": {"kind": "overnight_exit"},
                 "2026-10-08": {"kind": "work", "start": "08:00", "end": "16:00"},
+                "2026-10-09": {"kind": "work", "start": "08:00", "end": "16:00"},
+                "2026-10-10": {"kind": "work", "start": "08:00", "end": "16:00"},
             }},
             {"row_id": "b", "employee_id": second["id"], "section": "MARKET", "slot": 2, "days": {
                 "2026-10-05": {"kind": "weekly_off"},
@@ -4980,6 +12314,8 @@ class ApplicationTests(unittest.TestCase):
         sheet.append([1, "Ayşe Yılmaz", "06.10.2026", "21:58", "06:02"])
         sheet.append([2, "Mehmet Can", "05.10.2026", "09:00", "17:00"])
         sheet.append([3, "Bilinmeyen Kişi", "05.10.2026", "09:00", "17:00"])
+        sheet.append([1, "Ayşe Yılmaz", "09.10.2026", "", "16:00"])
+        sheet.append([1, "Ayşe Yılmaz", "10.10.2026", "08:00", ""])
         buffer = BytesIO()
         workbook.save(buffer)
         status, result = self.json_request("/api/pdks/import", "POST", {
@@ -4991,14 +12327,35 @@ class ApplicationTests(unittest.TestCase):
         self.assertIn(("late", "2026-10-05", first["id"]), kinds)
         self.assertIn(("early", "2026-10-05", first["id"]), kinds)
         self.assertIn(("no_show", "2026-10-08", first["id"]), kinds)
+        self.assertIn(("missing_entry", "2026-10-09", first["id"]), kinds)
+        self.assertIn(("missing_exit", "2026-10-10", first["id"]), kinds)
         self.assertIn(("unplanned", "2026-10-05", second["id"]), kinds)
         self.assertFalse(any(item["date"] in ("2026-10-06", "2026-10-07") for item in result["items"]))
         person = next(item for item in result["people"] if item["employee_id"] == first["id"])
         self.assertEqual((person["late_minutes"], person["early_minutes"]), (17, 20))
         self.assertEqual(result["unknown_names"], [{"name": "Bilinmeyen Kişi", "count": 1}])
+        self.assertEqual(
+            (result["counts"]["missing_punch"], result["counts"]["missing_entry"],
+             result["counts"]["missing_exit"]),
+            (2, 1, 1),
+        )
+        self.assertEqual((person["missing_punch"], person["missing_entry"], person["missing_exit"]), (2, 1, 1))
         first_record = next(item for item in result["punch_records"] if item["date"] == "2026-10-05")
         self.assertEqual([item["time"] for item in first_record["punches"]], ["08:17", "15:40"])
         self.assertEqual(first_record["pairings"], [{"in": "08:17", "out": "15:40", "rows": [3]}])
+        durations = {(item["employee_id"], item["date"]): item for item in result["durations"]}
+        self.assertEqual(
+            (durations[(first["id"], "2026-10-05")]["planned_minutes"],
+             durations[(first["id"], "2026-10-05")]["actual_minutes"],
+             durations[(first["id"], "2026-10-05")]["difference_minutes"]),
+            (480, 443, -37),
+        )
+        self.assertEqual(
+            (durations[(first["id"], "2026-10-06")]["planned_minutes"],
+             durations[(first["id"], "2026-10-06")]["actual_minutes"],
+             durations[(first["id"], "2026-10-06")]["difference_minutes"]),
+            (480, 484, 4),
+        )
         refreshed = self.json_request("/api/pdks?month=2026-10&tolerance=30")[1]
         self.assertEqual(refreshed["counts"]["late"], 0)
         self.assertEqual(refreshed["punch_records"], result["punch_records"])
@@ -5134,6 +12491,180 @@ class ApplicationTests(unittest.TestCase):
                          ["pregnant"])
 
 
+    def test_leave_sick_and_termination_reject_unsafe_person_ids(self):
+        with Store(self.server.data_path) as store, store.connection:
+            for employee_id in (2**53 - 1, 2**53, 2**53 + 1):
+                store.connection.execute("INSERT INTO employees(id, name, active) VALUES (?, ?, 1)",
+                                         (employee_id, f"Personel {employee_id}"))
+        for employee_id in (2**53, 2**53 + 1):
+            with self.subTest(employee_id=employee_id):
+                for path, payload in (
+                    ("/api/leave-requests", {"action": "add", "request": {
+                        "employee_id": employee_id, "start": "2026-06-01", "end": "2026-06-03",
+                        "code": "S", "status": "pending"}}),
+                    ("/api/sick-reports", {"action": "add", "report": {
+                        "employee_id": employee_id, "start": "2026-06-01", "end": "2026-06-03",
+                        "type": "illness", "report_no": "E-1"}}),
+                ):
+                    status, result = self.json_request(path, "POST", payload)
+                    self.assertEqual(status, 400, result)
+                    self.assertIn("güvenle okunamıyor", result["error"])
+                self.assertEqual(self.json_request(
+                    f"/api/leave/termination?employee_id={employee_id}&exit_date=2026-06-30")[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.leave_requests(), [])
+            self.assertEqual(store._setting("sick_reports", []), [])
+        safe = 2**53 - 1
+        self.assertEqual(self.json_request("/api/leave-requests", "POST", {"action": "add", "request": {
+            "employee_id": safe, "start": "2026-06-01", "end": "2026-06-03",
+            "code": "S", "status": "pending"}})[0], 200)
+        self.assertEqual(self.json_request("/api/sick-reports", "POST", {"action": "add", "report": {
+            "employee_id": safe, "start": "2026-06-01", "end": "2026-06-03",
+            "type": "illness", "report_no": "E-1"}})[0], 200)
+
+    def test_leave_status_history_preserves_unknown_and_rolls_back(self):
+        employee = self.add_person("İzin geçmişi")["id"]
+        route = "/api/leave-requests"
+        request = {"employee_id": employee, "start": "2026-06-01", "end": "2026-06-02",
+                   "code": "S", "note": "Özel bilgi"}
+        self.assertEqual(self.json_request(route, "POST", {"action": "add", "request": request})[0], 200)
+        with Store(self.server.data_path) as store:
+            identifier = store.leave_requests()[0]["id"]
+        update = {"action": "status", "id": identifier, "status": "approved"}
+        with patch.object(Store, "record_change", side_effect=ValueError("geçmiş hatası")):
+            self.assertEqual(self.json_request(route, "POST", update)[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.leave_requests()[0]["status"], "pending")
+        self.assertEqual(self.json_request(route, "POST", update)[0], 200)
+        self.assertEqual(self.json_request(route, "POST", {"action": "delete", "id": identifier})[0], 200)
+        with Store(self.server.data_path) as store:
+            for action, expected in (("leave_request.add", (None, "pending")),
+                                     ("leave_request.status", ("pending", "approved")),
+                                     ("leave_request.delete", ("approved", None))):
+                details = json.loads(store.connection.execute(
+                    "SELECT details FROM change_history WHERE action=? ORDER BY id DESC", (action,)
+                ).fetchone()[0])
+                self.assertEqual((details["previous_status"], details["status"]), expected)
+                self.assertEqual(details["id"], identifier)
+                self.assertNotIn("note", details)
+            with store.connection:
+                store._write_setting("leave_requests", [{"id": identifier, "status": ["bozuk"]}])
+        self.assertEqual(self.json_request(route, "POST", update)[0], 200)
+        with Store(self.server.data_path) as store:
+            details = json.loads(store.connection.execute(
+                "SELECT details FROM change_history WHERE action='leave_request.status' ORDER BY id DESC"
+            ).fetchone()[0])
+            self.assertEqual(details["previous_status"], "unknown")
+            duplicate = {"id": identifier, "status": "pending", "employee_id": employee}
+            with store.connection:
+                store._write_setting("leave_requests", [duplicate, {**duplicate, "status": "rejected"}])
+        for action in (update, {"action": "delete", "id": identifier}):
+            status, result = self.json_request(route, "POST", action)
+            self.assertEqual(status, 400, result)
+            self.assertIn("hiçbir kayıt değiştirilmedi", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.leave_requests(), [duplicate, {**duplicate, "status": "rejected"}])
+
+    def test_sick_report_history_and_duplicate_id_are_safe(self):
+        employee = self.add_person("Rapor geçmişi")["id"]
+        route = "/api/sick-reports"
+        report = {"employee_id": employee, "start": "2026-06-01", "end": "2026-06-02",
+                  "type": "illness", "report_no": "E-1"}
+        self.assertEqual(self.json_request(route, "POST", {"action": "add", "report": report})[0], 200)
+        with Store(self.server.data_path) as store:
+            record = store._setting("sick_reports", [])[0]
+            identifier = record["id"]
+        deletion = {"action": "delete", "id": identifier}
+        with patch.object(Store, "record_change", side_effect=ValueError("geçmiş hatası")):
+            self.assertEqual(self.json_request(route, "POST", deletion)[0], 400)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("sick_reports", []), [record])
+        self.assertEqual(self.json_request(route, "POST", deletion)[0], 200)
+        with Store(self.server.data_path) as store:
+            for action, expected in (("sick_report.add", (None, "active")), ("sick_report.delete", ("active", None))):
+                details = json.loads(store.connection.execute(
+                    "SELECT details FROM change_history WHERE action=? ORDER BY id DESC", (action,)
+                ).fetchone()[0])
+                self.assertEqual((details["previous_status"], details["status"]), expected)
+                self.assertEqual(details["id"], identifier)
+            with store.connection:
+                store._write_setting("sick_reports", [record, record])
+        status, result = self.json_request(route, "POST", deletion)
+        self.assertEqual(status, 400, result)
+        self.assertIn("hiçbir kayıt silinmedi", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("sick_reports", []), [record, record])
+
+    def test_leave_and_sick_records_preserve_history_and_recheck_authorization(self):
+        requests = [{"id": f"leave-{i}", "status": "pending"} for i in range(3001)]
+        reports = [{"id": f"sick-{i}"} for i in range(2001)]
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("leave_requests", requests)
+            store._write_setting("sick_reports", reports)
+        paths = [
+            ("/api/leave-requests", {"action": "add", "request": {}},
+             {"action": "status", "id": "leave-0", "status": "approved"}),
+            ("/api/sick-reports", {"action": "add", "report": {}},
+             {"action": "delete", "id": "sick-0"}),
+        ]
+        for path, addition, update in paths:
+            with self.subTest(path=path):
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+                    self.assertEqual(self.json_request(path, "POST", update)[0], 500)
+                authorization = Mock(side_effect=[None, ValueError("yetki değişti")])
+                with patch("operations._manager_authorizer", return_value=authorization):
+                    with patch.object(Store, "_backup_before_change"):
+                        self.assertEqual(self.json_request(path, "POST", update)[0], 400)
+                self.assertEqual(authorization.call_count, 2)
+                status, result = self.json_request(path, "POST", addition)
+                self.assertEqual(status, 400, result)
+                self.assertIn("eski kayıtlar silinmedi", result["error"])
+                with Store(self.server.data_path) as store:
+                    self.assertEqual(store._setting("leave_requests", []), requests)
+                    self.assertEqual(store._setting("sick_reports", []), reports)
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+                                               {"username": "Admin", "password": "abcdef", "role": "admin"})
+        self.assertEqual(status, 200)
+        for path, _, update in paths:
+            self.assertEqual(self.cookie_request(path, "POST", update, cookie=admin)[0], 200)
+        with Store(self.server.data_path) as store:
+            saved_requests = store._setting("leave_requests", [])
+            saved_reports = store._setting("sick_reports", [])
+            self.assertEqual(len(saved_requests), 3001)
+            self.assertEqual(saved_requests[0]["status"], "approved")
+            self.assertEqual(saved_requests[1:], requests[1:])
+            self.assertEqual(saved_reports, reports[1:])
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("leave_requests", requests[:3000])
+            store._write_setting("sick_reports", reports[:2000])
+        for path, addition, _ in paths:
+            status, result, _ = self.cookie_request(path, "POST", addition, cookie=admin)
+            self.assertEqual(status, 400, result)
+            self.assertIn("eski kayıtlar silinmedi", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store._setting("leave_requests", []), requests[:3000])
+            self.assertEqual(store._setting("sick_reports", []), reports[:2000])
+
+    def test_leave_and_sick_concurrent_updates_do_not_lose_records(self):
+        requests = [{"id": f"leave-{i}", "status": "pending"} for i in range(2)]
+        reports = [{"id": f"sick-{i}"} for i in range(3)]
+        with Store(self.server.data_path) as store, store.connection:
+            store._write_setting("leave_requests", requests)
+            store._write_setting("sick_reports", reports)
+        for path, payloads in (
+            ("/api/leave-requests", [{"action": "status", "id": f"leave-{i}", "status": "approved"} for i in range(2)]),
+            ("/api/sick-reports", [{"action": "delete", "id": f"sick-{i}"} for i in range(2)]),
+        ):
+            barrier = threading.Barrier(2)
+            def submit(payload):
+                barrier.wait(timeout=10)
+                return self.json_request(path, "POST", payload)[0]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(submit, payloads)), [200, 200])
+        with Store(self.server.data_path) as store:
+            self.assertEqual([item["status"] for item in store.leave_requests()], ["approved", "approved"])
+            self.assertEqual(store._setting("sick_reports", []), [reports[2]])
+
     def test_group_c_sgk_days_payroll_export_sick_reports_and_leave(self):
         first, second = self.add_person("Ayşe Bordro"), self.add_person("Can Yeni")
         shift = {"kind": "work", "start": "08:00", "end": "18:00"}
@@ -5232,6 +12763,43 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual((pay["remaining_days"], pay["daily_wage"], pay["amount"]), (30.0, 1000.0, 30000.0))
 
+    def test_fairness_reports_missing_and_empty_months_without_inventing_history(self):
+        person = self.add_person("Dağılım Kişisi")
+        for month, day in (("2025-01", "2025-01-01"), ("2026-01", "2026-01-01"), ("2026-03", "2026-03-28")):
+            status, result = self.json_request("/api/schedule", "PUT", {
+                "month": month, "revision": "", "entries": [{
+                    "row_id": "fairness-row", "employee_id": person["id"], "section": "MARKET", "slot": 1,
+                    "days": {day: {"kind": "work", "start": "22:00", "end": "06:00"}},
+                }],
+            })
+            self.assertEqual(status, 200, result)
+        with Store(self.server.data_path) as store:
+            store.save_schedule_month("2026-02", [], "")
+        status, result = self.json_request("/api/planning/fairness?from=2026-01&to=2026-04")
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["months"], ["2026-01", "2026-02", "2026-03", "2026-04"])
+        self.assertEqual(result["missing_months"], ["2026-04"])
+        self.assertEqual(result["empty_months"], ["2026-02"])
+        self.assertEqual((result["people"][0]["shifts"], result["people"][0]["night"],
+                          result["people"][0]["weekend"], result["people"][0]["holiday"]), (2, 2, 1, 1))
+        monthly = {item["month"]: item for item in result["people"][0]["monthly"]}
+        self.assertEqual(
+            (monthly["2026-01"]["status"], monthly["2026-01"]["night"], monthly["2026-01"]["holiday"]),
+            ("recorded", 1, 1),
+        )
+        self.assertEqual(
+            (monthly["2026-02"]["status"], monthly["2026-02"]["shifts"]),
+            ("empty", 0),
+        )
+        self.assertEqual(monthly["2026-04"]["status"], "missing")
+        status, longer = self.json_request("/api/planning/fairness?from=2024-01&to=2026-12")
+        self.assertEqual(status, 200, longer)
+        self.assertEqual((len(longer["months"]), len(longer["missing_months"])), (36, 32))
+        self.assertEqual(longer["empty_months"], ["2026-02"])
+        self.assertEqual(longer["people"][0]["holiday"], 2)
+        self.assertEqual(self.json_request("/api/planning/fairness?from=2023-12&to=2026-12")[0], 400)
+        self.assertEqual(self.json_request("/api/planning/fairness?from=2026-12&to=2026-01")[0], 400)
+
     def test_group_d_fairness_preferences_skills_leave_requests_borrowed_and_import(self):
         first, second, third = self.add_person("Ayşe Plan"), self.add_person("Bora Gece"), self.add_person("Cem Kasa")
         night = {"kind": "work", "start": "22:00", "end": "06:00"}
@@ -5272,7 +12840,7 @@ class ApplicationTests(unittest.TestCase):
                          (7, 7, 2))
         self.assertEqual(fair["people"][0]["employee_id"], second["id"])
         self.assertIn("night", people[second["id"]]["flags"])
-        self.assertEqual(self.json_request("/api/planning/fairness?from=2026-01&to=2027-06")[0], 400)
+        self.assertEqual(self.json_request("/api/planning/fairness?from=2026-01&to=2027-06")[0], 200)
 
         self.assertEqual(self.json_request("/api/planning-settings", "PUT", {"daily_limit": 1, "skill_requirements": [
             {"skill": "Kasa", "section": "ÖSSE"}]})[0], 200)
@@ -5685,6 +13253,134 @@ class ApplicationTests(unittest.TestCase):
             path.unlink(missing_ok=True)
 
 
+    def test_schedule_sections_backup_failure_keeps_active_and_saved_settings(self):
+        status, before = self.json_request("/api/schedule-sections")
+        self.assertEqual(status, 200)
+        sections = [{"name": "MARKET", "rows": 8}, {"name": "TEMİZLİK", "rows": 1},
+                    {"name": "ÖSSE", "rows": 11}]
+        with patch.object(Store, "_backup_before_change", side_effect=OSError("backup failed")):
+            status, _ = self.json_request("/api/schedule-sections", "PUT", {"sections": sections})
+        self.assertEqual(status, 500)
+        self.assertEqual(self.json_request("/api/schedule-sections")[1], before)
+        with Store(self.server.data_path) as store:
+            self.assertIsNone(store.schedule_sections())
+
+    def test_settings_import_preview_uses_consistent_snapshot(self):
+        import ui_settings
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            store.connection.execute("PRAGMA journal_mode=WAL")
+            with store.connection:
+                store._write_setting("ui_settings", {"density": "comfortable"})
+                store._write_setting("quick_entries", [])
+            original_load = ui_settings.load
+            incoming = {"format": workspace_tools.EXPORT_FORMAT, "settings": {
+                "ui_settings": original_load(store), "quick_entries": [],
+            }}
+            changed = []
+
+            def change_after_first_setting(current):
+                result = original_load(current)
+                if not changed:
+                    with closing(sqlite3.connect(self.server.data_path)) as other, other:
+                        other.execute("UPDATE app_settings SET payload=? WHERE name='ui_settings'",
+                                      (json.dumps({"density": "compact"}),))
+                        other.execute("UPDATE app_settings SET payload=? WHERE name='quick_entries'",
+                                      (json.dumps([{"label": "changed"}]),))
+                    changed.append(True)
+                return result
+
+            with patch("ui_settings.load", side_effect=change_after_first_setting):
+                preview = workspace_tools.preview_settings_import(store, incoming)
+            self.assertEqual(changed, [True])
+            self.assertEqual([group["changed"] for group in preview["groups"]], [False, False])
+            self.assertEqual(store._setting("quick_entries", []), [{"label": "changed"}])
+            self.assertFalse(store.connection.in_transaction)
+
+            store.connection.execute("BEGIN")
+            workspace_tools.preview_settings_import(store, incoming)
+            self.assertTrue(store.connection.in_transaction)
+            store.connection.rollback()
+
+    def test_settings_export_uses_consistent_snapshot_and_preserves_caller_transaction(self):
+        import warning_rules
+        import workspace_tools
+        with Store(self.server.data_path) as store:
+            store.connection.execute("PRAGMA journal_mode=WAL")
+            with store.connection:
+                store._write_setting("ui_settings", {"density": "comfortable"})
+                store._write_setting("quick_entries", [])
+            original_load = warning_rules.load
+            changed = []
+
+            def change_after_first_setting(current):
+                result = original_load(current)
+                if not changed:
+                    with closing(sqlite3.connect(self.server.data_path)) as other, other:
+                        other.execute("UPDATE app_settings SET payload=? WHERE name='ui_settings'",
+                                      (json.dumps({"density": "compact"}),))
+                        other.execute("UPDATE app_settings SET payload=? WHERE name='quick_entries'",
+                                      (json.dumps([{"label": "changed"}]),))
+                    changed.append(True)
+                return result
+
+            with patch("warning_rules.load", side_effect=change_after_first_setting):
+                exported = workspace_tools.export_settings(store)
+            self.assertEqual(changed, [True])
+            self.assertEqual(exported["settings"]["ui_settings"]["density"], "comfortable")
+            self.assertEqual(exported["settings"]["quick_entries"], [])
+            self.assertEqual(store._setting("ui_settings", {})["density"], "compact")
+            self.assertEqual(store._setting("quick_entries", []), [{"label": "changed"}])
+            self.assertFalse(store.connection.in_transaction)
+
+            store.connection.execute("BEGIN")
+            store._write_setting("ui_settings", {"density": "comfortable"})
+            self.assertEqual(workspace_tools.export_settings(store)["settings"]["ui_settings"]["density"],
+                             "comfortable")
+            with patch("warning_rules.load", side_effect=ValueError("sentetik")):
+                with self.assertRaisesRegex(ValueError, "eksik ayar dosyası"):
+                    workspace_tools.export_settings(store)
+            self.assertTrue(store.connection.in_transaction)
+            store.connection.rollback()
+            self.assertEqual(store._setting("ui_settings", {})["density"], "compact")
+
+    def test_settings_export_round_trips_all_groups(self):
+        status, exported = self.json_request("/api/reports/settings-export")
+        self.assertEqual(status, 200)
+        status, result = self.json_request("/api/workspace/settings-import", "POST", {"data": exported})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["skipped"], [])
+        self.assertEqual(len(result["applied"]), len(exported["settings"]))
+
+    def test_schedule_sections_default_export_round_trips(self):
+        status, exported = self.json_request("/api/reports/settings-export")
+        self.assertEqual(status, 200)
+        sections = exported["settings"]["schedule_sections"]
+        self.assertTrue(all(set(section) == {"name", "rows"} for section in sections))
+        status, result = self.json_request("/api/workspace/settings-import", "POST", {
+            "data": exported, "keys": ["schedule_sections"],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["skipped"], [])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_sections(), sections)
+
+    def test_schedule_sections_settings_import_updates_active_settings(self):
+        sections = [{"name": "MARKET", "rows": 8}, {"name": "TEMİZLİK", "rows": 1},
+                    {"name": "ÖSSE", "rows": 11}, {"name": "KASA", "rows": 2}]
+        status, result = self.json_request("/api/workspace/settings-import", "POST", {
+            "data": {"format": "vardiya-puantaj-ayarlar", "settings": {"schedule_sections": sections}},
+            "keys": ["schedule_sections"],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["skipped"], [])
+        status, active = self.json_request("/api/schedule-sections")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["name"] for item in active["sections"]], [item["name"] for item in sections])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.schedule_sections(), sections)
+            self.assertEqual(store.change_history(action="settings.schedule_sections")[0]["details"]["after"], sections)
+
     def test_schedule_sections_grow_rows_and_add_custom_block_to_export(self):
         status, data = self.json_request("/api/schedule-sections")
         self.assertEqual(status, 200)
@@ -5701,6 +13397,10 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(data["sections"][3]["name"], "KASA")
         self.assertEqual(data["sections"][0]["capacity"], 11)
         self.assertTrue(data["sections"][3]["custom"])
+        with Store(self.server.data_path) as store:
+            details = store.change_history(action="settings.schedule_sections")[0]["details"]
+            self.assertIsNone(details["before"])
+            self.assertEqual(details["after"], store.schedule_sections())
 
         status, result = self.json_request("/api/people/bulk", "POST",
                                            {"names": [f"Marketçi {index}" for index in range(1, 9)] + ["Kasiyer"]})
@@ -5872,6 +13572,115 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(self.json_request("/api/attendance", "PUT", {
             "month": "2026-11", "revision": data["revision"], "overrides": {}, "roster": {"bogus": []}})[0], 400)
 
+    def test_person_creation_rejects_unsafe_generated_ids_atomically(self):
+        self.add_person("Mevcut")
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute("UPDATE sqlite_sequence SET seq=? WHERE name='employees'", (2**53 - 2,))
+        status, result = self.json_request("/api/people/bulk", "POST", {"names": ["Son Güvenli", "Büyük"]})
+        self.assertEqual(status, 400, result)
+        self.assertIn("güvenle okunamıyor", result["error"])
+        _, people = self.json_request("/api/people")
+        self.assertEqual([person["name"] for person in people["people"]], ["Mevcut"])
+        status, person = self.json_request("/api/people", "POST", {"name": "Son Güvenli"})
+        self.assertEqual(status, 201, person)
+        self.assertEqual(person["person"]["id"], 2**53 - 1)
+        self.assertEqual(self.json_request("/api/people", "POST", {"name": "Büyük"})[0], 400)
+        with Store(self.server.data_path) as store:
+            checks = []
+            def authorize():
+                checks.append(True)
+                if len(checks) == 2:
+                    raise ValueError("Yetki değişti.")
+            with self.assertRaisesRegex(ValueError, "Yetki değişti"):
+                store.add_people(["Yetkisiz"], authorize=authorize)
+            self.assertEqual(len(checks), 2)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertEqual({person["name"] for person in store.people()}, {"Mevcut", "Son Güvenli"})
+
+    def test_person_profile_merges_latest_values_and_rechecks_authorization(self):
+        person = self.add_person("Kart Yarışı")
+        with Store(self.server.data_path) as store:
+            store.save_employee_profile(person["id"], {"phone": "eski"})
+            def update_during_backup():
+                with Store(self.server.data_path) as other:
+                    other.save_employee_profile(person["id"], {"phone": "yeni"})
+            with patch.object(store, "_backup_before_change", side_effect=update_during_backup):
+                result = store.save_employee_profile(person["id"], {"home_section": "MARKET"})
+            self.assertEqual((result["phone"], result["home_section"]), ("yeni", "MARKET"))
+            history = store.change_history(action="employee.profile")
+            self.assertEqual(history[0]["details"]["changes"],
+                             {"home_section": {"before": "", "after": "MARKET"}})
+            self.assertNotIn("yeni", json.dumps(history[0]["details"], ensure_ascii=False))
+            with patch.object(store, "_backup_before_change", side_effect=OSError("Yedek hatası")):
+                with self.assertRaisesRegex(OSError, "Yedek hatası"):
+                    store.save_employee_profile(person["id"], {"home_section": "DEPO"})
+            self.assertEqual(store.employee_profile(person["id"])["home_section"], "MARKET")
+            for operation in (
+                lambda authorize: store.save_employee_profile(person["id"], {"home_section": "DEPO"}, authorize=authorize),
+                lambda authorize: store.set_person_active(person["id"], False, authorize=authorize),
+                lambda authorize: store.delete_person(person["id"], authorize=authorize),
+            ):
+                checks = []
+                def authorize():
+                    checks.append(True)
+                    if len(checks) == 2:
+                        raise ValueError("Yetki değişti.")
+                with self.assertRaisesRegex(ValueError, "Yetki değişti"):
+                    operation(authorize)
+                self.assertEqual(len(checks), 2)
+                self.assertFalse(store.connection.in_transaction)
+            self.assertEqual(store.employee_profile(person["id"])["home_section"], "MARKET")
+            self.assertTrue(store.people()[0]["active"])
+
+    def test_person_profile_http_rechecks_real_session_after_backup(self):
+        person = self.add_person("Kart Yetkisi")
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "parola1", "role": "admin"})
+        self.assertEqual(status, 200)
+        original = Store.save_employee_profile
+        def change_user_after_backup(store, employee_id, profile, authorize=None):
+            backup = store._backup_before_change
+            def backup_then_change():
+                backup()
+                with Store(self.server.data_path) as other:
+                    other.save_user("Yönetici", "yeni-parola", "admin")
+            with patch.object(store, "_backup_before_change", side_effect=backup_then_change):
+                return original(store, employee_id, profile, authorize=authorize)
+        with patch.object(Store, "save_employee_profile", autospec=True, side_effect=change_user_after_backup):
+            status, result, _ = self.cookie_request("/api/employee-profile", "PUT",
+                {"employee_id": person["id"], "profile": {"home_section": "MARKET"}}, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.employee_profile(person["id"])["home_section"], "")
+
+    def test_person_deletion_activation_and_bulk_reject_unsafe_ids_before_writes(self):
+        safe = 2**53 - 1
+        unsafe = (2**53, 2**53 + 1)
+        with Store(self.server.data_path) as store, store.connection:
+            for employee_id in (safe, *unsafe):
+                store.connection.execute("INSERT INTO employees(id, name, active) VALUES (?, ?, 1)",
+                                         (employee_id, f"Personel {employee_id}"))
+        for employee_id in unsafe:
+            for path, payload in (
+                (f"/api/people/{employee_id}/delete", {}),
+                (f"/api/people/{employee_id}/active", {"active": False}),
+                ("/api/personnel/bulk", {"ids": [safe, employee_id], "action": "delete"}),
+                ("/api/personnel/bulk", {"ids": [safe, employee_id], "action": "deactivate"}),
+                ("/api/personnel/bulk", {"ids": [safe, employee_id], "action": "section", "value": "MARKET"}),
+            ):
+                with self.subTest(path=path, employee_id=employee_id):
+                    status, result = self.json_request(path, "POST", payload)
+                    self.assertEqual(status, 400, result)
+                    self.assertIn("güvenle okunamıyor", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual([(person["id"], person["active"]) for person in store.people()],
+                             [(employee_id, True) for employee_id in (safe, *unsafe)])
+        self.assertEqual(self.json_request(f"/api/people/{safe}/active", "POST", {"active": False})[0], 200)
+        self.assertEqual(self.json_request("/api/personnel/bulk", "POST", {
+            "ids": [safe], "action": "activate"})[0], 200)
+        self.assertEqual(self.json_request(f"/api/people/{safe}/delete", "POST", {})[0], 200)
+
     def test_delete_person_requires_force_when_records_exist(self):
         empty = self.add_person("Kayıtsız Kişi")
         busy = self.add_person("Kayıtlı Kişi")
@@ -5885,13 +13694,135 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(result["has_records"])
         self.assertEqual(result["records"]["schedule_months"], 1)
         self.assertEqual(self.json_request(f"/api/people/{busy['id']}/delete", "POST", {"force": "yes"})[0], 400)
-        status, _ = self.json_request(f"/api/people/{busy['id']}/delete", "POST", {"force": True})
+        self.assertEqual(self.json_request(f"/api/people/{busy['id']}/delete", "POST", {"force": True})[0], 400)
+        status, _ = self.json_request(f"/api/people/{busy['id']}/delete", "POST",
+                                      {"force": True, "confirmation": result["confirmation"]})
         self.assertEqual(status, 200)
         _, schedule = self.json_request("/api/schedule?month=2026-11")
         self.assertEqual(schedule["entries"], [])
         _, people = self.json_request("/api/people")
         names = {person["name"] for person in people["people"]}
         self.assertFalse({"Kayıtsız Kişi", "Kayıtlı Kişi"} & names)
+
+    def test_person_deletion_preserves_template_references_and_rechecks_after_backup(self):
+        used = self.add_person("Şablondaki Kişi")
+        other = self.add_person("Şablonda Olmayan")
+        templates = [{"id": "test", "name": "Test", "entries": [
+            {"employee_id": used["id"], "section": "MARKET", "slot": 1}]}]
+        with Store(self.server.data_path) as store:
+            store.save_schedule_templates(templates)
+            for force in (False, True):
+                with self.assertRaisesRegex(ValueError, "vardiya şablonunda"):
+                    store.delete_person(used["id"], force=force)
+            self.assertEqual(store.schedule_templates(), templates)
+        status, response = self.json_request(f"/api/people/{used['id']}/delete", "POST", {})
+        self.assertEqual(status, 400)
+        self.assertIn("vardiya şablonunda", response["error"])
+        status, _ = self.json_request(f"/api/people/{other['id']}/delete", "POST", {})
+        self.assertEqual(status, 200)
+
+        concurrent = self.add_person("Eşzamanlı Şablon")
+        new_templates = [{"id": "test", "name": "Test", "entries": [
+            {"employee_id": concurrent["id"], "section": "MARKET", "slot": 1}]}]
+        def concurrent_write():
+            with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+                connection.execute(
+                    "UPDATE app_settings SET payload=? WHERE name='schedule_templates'",
+                    (json.dumps(new_templates),))
+        with Store(self.server.data_path) as store:
+            with patch.object(store, "_backup_before_change", side_effect=concurrent_write):
+                with self.assertRaisesRegex(ValueError, "vardiya şablonunda"):
+                    store.delete_person(concurrent["id"])
+            self.assertTrue(any(item["id"] == concurrent["id"] for item in store.people()))
+            self.assertEqual(store.schedule_templates(), new_templates)
+
+    def test_person_deletion_rejects_unreadable_templates(self):
+        person = self.add_person("Şablon Kontrolü")
+        for payload in ("{", json.dumps([{"id": "bad", "entries": [{"employee_id": "1"}]}]),
+                        json.dumps([{"id": "bad", "entries": [{"employee_id": 0}]}])):
+            with self.subTest(payload=payload), Store(self.server.data_path) as store:
+                with store.connection:
+                    store.connection.execute(
+                        "INSERT OR REPLACE INTO app_settings(name, payload) VALUES ('schedule_templates', ?)",
+                        (payload,))
+                with self.assertRaisesRegex(ValueError, "şablonları okunamıyor"):
+                    store.delete_person(person["id"])
+                self.assertTrue(any(item["id"] == person["id"] for item in store.people()))
+
+    def test_person_deletion_rechecks_concurrent_records_and_period_locks(self):
+        cases = ("schedule", "locked_schedule", "asset", "forced_schedule")
+        for index, case in enumerate(cases):
+            with self.subTest(case=case):
+                person = self.add_person(f"Eşzamanlı Kişi {index}")
+                month = f"2026-{index + 1:02d}"
+
+                def concurrent_write():
+                    with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
+                        if case == "asset":
+                            connection.execute(
+                                "INSERT INTO employee_assets(employee_id, category, item, issued_at, issued_by) "
+                                "VALUES (?, 'key', 'Anahtar', '2026-01-01', 'Test')", (person["id"],))
+                        else:
+                            connection.execute(
+                                "INSERT INTO schedule_months(period, payload, revision) VALUES (?, ?, ?)",
+                                (month, json.dumps([{"employee_id": person["id"]}]), "revision"))
+                            if case == "locked_schedule":
+                                connection.execute(
+                                    "INSERT OR REPLACE INTO app_settings(name, payload) VALUES ('locked_periods', ?)",
+                                    (json.dumps([month]),))
+
+                with Store(self.server.data_path) as store:
+                    confirmation = store.person_deletion_preview(person["id"])["confirmation"]
+                    with patch.object(store, "_backup_before_change", side_effect=concurrent_write):
+                        with self.assertRaises(PermissionError if case == "schedule" else ValueError):
+                            store.delete_person(person["id"], force=case != "schedule", confirmation=confirmation)
+                    self.assertTrue(any(item["id"] == person["id"] for item in store.people()))
+                    if case == "asset":
+                        self.assertEqual(store.connection.execute(
+                            "SELECT COUNT(*) FROM employee_assets WHERE employee_id=?", (person["id"],)
+                        ).fetchone()[0], 1)
+                    else:
+                        self.assertEqual(json.loads(store.connection.execute(
+                            "SELECT payload FROM schedule_months WHERE period=?", (month,)
+                        ).fetchone()[0]), [{"employee_id": person["id"]}])
+
+    def test_person_deletion_confirmation_rejects_changed_records_individually_and_in_bulk(self):
+        first = self.add_person("Onay Bir")
+        second = self.add_person("Onay İki")
+        with Store(self.server.data_path) as store, store.connection:
+            for person in (first, second):
+                store.connection.execute(
+                    "INSERT INTO employee_balance_openings(employee_id, year, annual_leave_days, overtime_hours) "
+                    "VALUES (?, 2026, 1, 0)", (person["id"],))
+        route = f"/api/people/{first['id']}/delete"
+        status, preview = self.json_request(route, "POST", {})
+        self.assertEqual(status, 409)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute("UPDATE employee_balance_openings SET annual_leave_days=2 WHERE employee_id=?",
+                                     (first["id"],))
+        status, failure = self.json_request(route, "POST", {"force": True, "confirmation": preview["confirmation"]})
+        self.assertEqual(status, 400)
+        self.assertIn("değişti", failure["error"])
+        bulk = "/api/personnel/bulk"
+        status, preview = self.json_request(bulk, "POST", {"ids": [first["id"], second["id"]], "action": "delete"})
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["blocked"], [first["id"], second["id"]])
+        confirmations = {key: value["confirmation"] for key, value in preview["previews"].items()}
+        self.assertEqual(self.json_request(bulk, "POST", {
+            "ids": [first["id"], second["id"]], "action": "delete", "force": True})[0], 400)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.execute("UPDATE employee_balance_openings SET annual_leave_days=3 WHERE employee_id=?",
+                                     (first["id"],))
+        status, result = self.json_request(bulk, "POST", {
+            "ids": [first["id"], second["id"]], "action": "delete", "force": True, "confirmations": confirmations})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["done"], [second["id"]])
+        self.assertEqual(result["blocked"], [first["id"]])
+        self.assertIn("değişti", result["errors"][str(first["id"])])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT annual_leave_days FROM employee_balance_openings WHERE employee_id=?", (first["id"],)
+            ).fetchone()[0], 3)
 
     def test_schedule_export_writes_weekly_overtime_totals(self):
         person = self.add_person("Uzun Vardiya")
@@ -5909,6 +13840,53 @@ class ApplicationTests(unittest.TestCase):
         next_row = next(r for r in range(6, 12) if next_sheet.cell(r, 3).value == "Uzun Vardiya")
         self.assertEqual(next_sheet[f"R{next_row}"].value, 0)
         self.assertEqual(next_sheet[f"T{next_row}"].value, 6)
+
+    def test_lifecycle_manager_session_change_is_rejected(self):
+        import operations
+        person = self.add_person("Personel")
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        original = operations.apply_lifecycle
+
+        def changed_before_action(store, payload, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, payload, authorize=authorize)
+
+        with patch.object(operations, "apply_lifecycle", changed_before_action):
+            status, result, _ = self.cookie_request("/api/operations/lifecycle/apply", "POST", {
+                "employee_id": person["id"], "action": "exit", "effective_date": "2026-10-12",
+                "confirm": True, "revision": "x",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertTrue(store.people()[0]["active"])
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_lifecycle_events").fetchone()[0], 0)
+
+    def test_temporary_assignment_manager_session_change_is_rejected(self):
+        import operations
+        person = self.add_person("Geçici Personel")
+        _, _, admin = self.cookie_request("/api/users", "PUT",
+                                          {"username": "Yönetici", "password": "gizli123", "role": "admin"})
+        assignment = {"employee_id": person["id"], "location_type": "branch", "location": "Şube A",
+                      "start_date": "2026-10-12", "end_date": "2026-10-12",
+                      "start_time": "09:00", "end_time": "17:00", "note": ""}
+        original = operations.save_temporary_assignment
+
+        def changed_before_save(store, payload, authorize=None):
+            store.save_user("Yönetici", "yeni-gizli123", "admin")
+            return original(store, payload, authorize=authorize)
+
+        with patch.object(operations, "save_temporary_assignment", changed_before_save):
+            status, result, _ = self.cookie_request("/api/operations/temporary-assignments/preview", "POST", {
+                "action": "save", "assignment": assignment, "preview": "x",
+            }, cookie=admin)
+        self.assertEqual(status, 400, result)
+        self.assertIn("oturumu", result["error"])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT COUNT(*) FROM operations_temporary_assignments").fetchone()[0], 0)
 
     def test_temporary_assignments_preview_conflicts_and_recheck_before_atomic_save(self):
         person = self.add_person("Geçici Görev Personeli")

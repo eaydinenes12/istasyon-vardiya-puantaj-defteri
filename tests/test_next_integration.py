@@ -4,6 +4,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import unittest
+from unittest import mock
 
 import access_services
 import scheduling
@@ -103,6 +104,40 @@ class NextIntegrationTests(unittest.TestCase):
             self.assertEqual((row["employee_id"], row["status"]), (person["id"], "pending"))
             self.assertEqual(store.schedule_month("2026-12")["entries"], [])
 
+    def test_phone_unknown_post_waits_for_delayed_body_before_404(self):
+        import http.client
+
+        service = PhoneViewServer(self.server.data_path, lambda: Store(self.server.data_path))
+        service.host = "127.0.0.1"
+        self.addCleanup(service.stop)
+        phone = service.start()
+        entered, responding = threading.Event(), threading.Event()
+        original = service.httpd.RequestHandlerClass
+
+        class ObservedHandler(original):
+            def do_POST(self):
+                entered.set()
+                return super().do_POST()
+
+            def _reply(self, *args, **kwargs):
+                responding.set()
+                return super()._reply(*args, **kwargs)
+
+        service.httpd.RequestHandlerClass = ObservedHandler
+        connection = http.client.HTTPConnection("127.0.0.1", phone["port"], timeout=3)
+        try:
+            connection.putrequest("POST", "/api/people")
+            connection.putheader("Content-Length", "2")
+            connection.endheaders()
+            self.assertTrue(entered.wait(2))
+            self.assertFalse(responding.wait(0.1), "Response started before the delayed body arrived")
+            connection.send(b"{}")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 404)
+            response.read()
+        finally:
+            connection.close()
+
     def test_data_routes_schema_and_no_implicit_migration(self):
         person = self.add_person()
         status, result = self.json_request("/api/continuity/status")
@@ -197,6 +232,27 @@ class NextIntegrationTests(unittest.TestCase):
             "month": month, "date": day, "employee_id": person["id"], "code": "R",
             "reason": "Kaynakla eşleştirildi", "fingerprint": current["fingerprint"],
         }
+        with mock.patch.object(Store, "_backup_before_change", side_effect=OSError("yedek hatası")):
+            self.assertEqual(self.http("/api/attendance/corrections", "POST", request, operator)[0], 500)
+
+        original_backup = Store._backup_before_change
+
+        def revoke_write_permission(store):
+            original_backup(store)
+            with store.connection:
+                records = store._user_records()
+                next(item for item in records if item["username"] == "Operator")["permissions"] = ["attendance.read"]
+                store._write_setting("users", records)
+
+        with mock.patch.object(Store, "_backup_before_change", autospec=True, side_effect=revoke_write_permission):
+            status, _, result = self.http("/api/attendance/corrections", "POST", request, operator)
+        self.assertEqual(status, 400, result)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute("SELECT COUNT(*) FROM attendance_corrections").fetchone()[0], 0)
+        self.assertEqual(self.http("/api/access/permissions", "PUT", {
+            "username": "Operator", "permissions": ["attendance.read", "attendance.write"],
+            "confirm_sensitive": False,
+        }, admin)[0], 200)
         status, _, created = self.http("/api/attendance/corrections", "POST", request, operator)
         self.assertEqual(status, 201, created)
         duplicate_status, _, duplicate = self.http("/api/attendance/corrections", "POST", request, operator)
@@ -214,6 +270,14 @@ class NextIntegrationTests(unittest.TestCase):
         self.assertEqual(self.http("/api/attendance/corrections", "PUT", {
             **decision, "approve": False,
         }, admin)[0], 200)
+        with Store(self.server.data_path) as store:
+            for action, expected in (("attendance.correction_request", (None, "pending")),
+                                     ("attendance.correction_reject", ("pending", "rejected"))):
+                details = json.loads(store.connection.execute(
+                    "SELECT details FROM change_history WHERE action=? ORDER BY id DESC", (action,)
+                ).fetchone()[0])
+                self.assertEqual((details["previous_status"], details["status"]), expected)
+                self.assertNotIn("reason", details)
         status, _, saved = self.http(f"/api/attendance?month={month}", cookie=admin)
         self.assertEqual(status, 200, saved)
         self.assertEqual(saved["overrides"], overrides)
@@ -223,12 +287,66 @@ class NextIntegrationTests(unittest.TestCase):
         self.assertEqual([(item["requested_by"], item["status"]) for item in requests["requests"]],
                          [("Operator", "rejected")])
 
+    def test_rule_and_availability_backups_and_live_authorization(self):
+        import operations
+        employee_id = self.add_person()["id"]
+        rule_path = "/api/operations/rules"
+        availability_path = "/api/operations/availability"
+        before_rules = self.json_request(rule_path)[1]
+        before_availability = self.json_request(availability_path)[1]
+        rule_payload = {"rules": [], "revision": before_rules["revision"]}
+        availability_payload = {"employee_id": employee_id, "start_date": "2026-10-01",
+                                "end_date": "2026-10-31", "unavailable_weekdays": [0],
+                                "preference": False, "revision": before_availability["empty_revision"]}
+        for path, payload in ((rule_path, rule_payload), (availability_path, availability_payload)):
+            with self.subTest(path=path):
+                with mock.patch.object(Store, "_backup_before_change", side_effect=OSError("test backup error")):
+                    self.assertNotEqual(self.json_request(path, "PUT", payload)[0], 200)
+                authorization = mock.Mock(side_effect=[None, ValueError("yetki değişti")])
+                with mock.patch.object(operations, "_manager_authorizer", return_value=authorization):
+                    status, result = self.json_request(path, "PUT", payload)
+                self.assertEqual(status, 400, result)
+                self.assertEqual(authorization.call_count, 2)
+                self.assertEqual(self.json_request(rule_path)[1], before_rules)
+                self.assertEqual(self.json_request(availability_path)[1], before_availability)
+
+    def test_stale_rule_and_availability_writes_leave_records_and_history_unchanged(self):
+        employee_id = self.add_person()["id"]
+        rule_path = "/api/operations/rules"
+        availability_path = "/api/operations/availability"
+        rule = {"id": "market-day", "type": "staffing", "section": "MARKET",
+                "start_date": "2026-10-01", "end_date": "2026-10-31", "minimum": 1}
+        old_rules = self.json_request(rule_path)[1]["revision"]
+        self.assertEqual(self.json_request(rule_path, "PUT", {"rules": [rule], "revision": old_rules})[0], 200)
+        old_availability = self.json_request(availability_path)[1]["empty_revision"]
+        availability = {"employee_id": employee_id, "start_date": "2026-10-01",
+                        "end_date": "2026-10-31", "unavailable_weekdays": [0],
+                        "preference": False, "revision": old_availability}
+        self.assertEqual(self.json_request(availability_path, "PUT", availability)[0], 200)
+        rules_before = self.json_request(rule_path)[1]
+        availability_before = self.json_request(availability_path)[1]
+        with Store(self.server.data_path) as store:
+            history_before = store.change_history()
+        status, result = self.json_request(rule_path, "PUT", {"rules": [], "revision": old_rules})
+        self.assertEqual(status, 400, result)
+        self.assertIn("değişti", str(result))
+        status, result = self.json_request(availability_path, "PUT", {
+            "employee_id": employee_id, "delete": True, "revision": old_availability,
+        })
+        self.assertEqual(status, 400, result)
+        self.assertIn("değişti", str(result))
+        self.assertEqual(self.json_request(rule_path)[1], rules_before)
+        self.assertEqual(self.json_request(availability_path)[1], availability_before)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.change_history(), history_before)
+
     def test_configured_hard_rules_enforced_on_single_and_atomic_multimonth_save(self):
         person = self.add_person()
+        _, availability = self.json_request("/api/operations/availability")
         status, result = self.json_request("/api/operations/availability", "PUT", {
             "employee_id": person["id"], "start_date": "2026-03-10", "end_date": "2026-03-20",
             "unavailable_weekdays": [0], "no_night": False, "no_weekend": False, "preference": False,
-            "unavailable_ranges": [],
+            "unavailable_ranges": [], "revision": availability["empty_revision"],
         })
         self.assertEqual(status, 200, result)
         entries = [{"row_id": "restricted", "employee_id": person["id"], "section": "MARKET",

@@ -26,7 +26,8 @@ function controlsTable(headers, rows, empty) {
 
 const CONTROLS_SEVERITY = { error: "Hata", warning: "Uyarı", info: "Bilgi" };
 const PDKS_LABELS = {
-  no_show: "Gelmedi", unplanned: "Plansız çalışma", late: "Geç geldi", early: "Erken çıktı", missing_punch: "Eksik okutma",
+  no_show: "Gelmedi", unplanned: "Plansız çalışma", late: "Geç geldi", early: "Erken çıktı",
+  missing_punch: "Eksik okutma (kayıt)", missing_entry: "Eksik giriş", missing_exit: "Eksik çıkış",
 };
 
 /* ---------- A1 / A4: PDKS ↔ plan mutabakatı, geç gelme / erken çıkma ---------- */
@@ -58,7 +59,7 @@ function pdksTimelineMarkup(records) {
       : `Giriş ${escapeHtml(record.in || "yok")} · Çıkış ${escapeHtml(record.out || "yok")} · eski kayıtta ara okutmalar yok`;
     const pairings = record.pairings?.length
       ? record.pairings.map((item, index) =>
-        `${index + 1}. ${escapeHtml(item.in || "Giriş yok")} → ${escapeHtml(item.out || "Çıkış yok")} (kaynak satırı ${item.rows.join(", ")})`).join("<br>")
+        `${index + 1}. ${escapeHtml(item.in || "Giriş yok")} → ${escapeHtml(item.out || "Çıkış yok")} (kaynak satırı ${item.rows.join(", ")})${record.selected_pairing === index ? " · Mutabakatta seçildi" : ""}`).join("<br>")
       : `Giriş ${escapeHtml(record.in || "yok")} → Çıkış ${escapeHtml(record.out || "yok")}`;
     return `<tr><td>${escapeHtml(record.date)}</td><td>${escapeHtml(record.name)}</td><td>${readings}</td><td>${pairings}</td></tr>`;
   }).join("");
@@ -70,6 +71,8 @@ function pdksTimelineMarkup(records) {
 }
 
 async function openPdks() {
+  const existing = document.getElementById("pdks-dialog");
+  if (existing?.open) { existing.focus(); return; }
   const month = extrasActiveMonth();
   const dialog = extrasDialog("pdks-dialog", `PDKS ↔ plan mutabakatı · ${extrasMonthLabel(month)}`,
     "Kart okuyucu dökümünü (Excel/CSV) planla karşılaştırır: gelmeyen, plansız çalışan, geç gelen ve erken çıkan.");
@@ -81,10 +84,205 @@ async function openPdks() {
   <div class="dialog-footer"><button class="button button-primary" type="button" id="pdks-import">Dosyayı oku ve karşılaştır</button>
   <button class="button button-light" type="button" id="pdks-refresh">Toleransla yeniden hesapla</button>
   <button class="button button-light" type="button" id="pdks-clear">Bu ayın PDKS verisini sil</button></div>
-  <div id="pdks-result"></div>`;
+  <div id="pdks-result"></div>
+  ${accessCanAdmin() ? `<section id="pdks-event-review">
+    <h3 class="extras-subtitle">Geç giriş / erken çıkış incelemesi</h3>
+    <p class="controls-hint">Gerekçeyi kaynağıyla birlikte yazın; bu kayıt personel kimlik doğrulaması, ücret kesintisi veya yaptırım değildir. Ham PDKS ve puantaj değişmez.</p>
+    <form id="pdks-event-review-form" class="forms-fields">
+      <label class="forms-wide">Güncel bulgu <select name="fingerprint" required><option value="">Bulgu seçin</option></select></label>
+      <label class="forms-wide">Bildirilen gerekçe ve kaynağı <textarea name="reason" minlength="3" maxlength="500" required></textarea></label>
+      <label class="forms-wide">Yönetici inceleme sonucu <textarea name="decision" minlength="3" maxlength="500" required></textarea></label>
+      <button class="button button-outline" type="submit">İncelemeyi kaydet</button>
+      <button class="button button-light" type="button" data-pdks-reviews-refresh>İnceleme geçmişini yenile</button>
+    </form>
+    <p data-pdks-review-status role="status"></p><div data-pdks-review-history></div>
+  </section>` : ""}
+  ${accessCan("attendance.write") ? '<section id="pdks-late-queue" aria-live="polite"></section>' : ""}`;
   const tolerance = () => Math.max(0, Math.min(120, Number(dialog.querySelector("#pdks-tolerance").value) || 0));
+  const pdksControls = ["#pdks-file", "#pdks-tolerance", "#pdks-import", "#pdks-refresh", "#pdks-clear"]
+    .map((selector) => dialog.querySelector(selector));
+  let pdksBusy = false;
+  const confirmLateDrafts = (except = null) => {
+    const drafts = [...dialog.querySelectorAll("#pdks-late-queue form input[name='note']")]
+      .some((input) => input.form !== except && input.value.trim());
+    return !drafts || window.confirm("Kaydedilmemiş geç PDKS inceleme notları silinebilir. Devam edilsin mi?");
+  };
+  const preventBusyClose = (event) => {
+    if (event.type === "cancel" || event.target.closest("[data-extras-close]")) {
+      if (pdksBusy || !confirmLateDrafts()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (pdksBusy) toast("PDKS işlemi tamamlanmadan pencere kapatılamaz.", true);
+      }
+    }
+  };
+  dialog.addEventListener("click", preventBusyClose, true);
+  dialog.addEventListener("cancel", preventBusyClose);
+  dialog.addEventListener("close", () => {
+    dialog.removeEventListener("click", preventBusyClose, true);
+    dialog.removeEventListener("cancel", preventBusyClose);
+  }, { once: true });
+  const withPdksControlsLocked = async (callback) => {
+    if (pdksBusy) throw new Error("Önce devam eden PDKS işleminin tamamlanmasını bekleyin.");
+    pdksBusy = true;
+    const controls = [...pdksControls, ...dialog.querySelectorAll("#pdks-late-queue input, #pdks-late-queue button")];
+    const disabled = controls.map((control) => control.disabled);
+    controls.forEach((control) => { control.disabled = true; });
+    try { return await callback(); }
+    finally {
+      controls.forEach((control, index) => { control.disabled = disabled[index]; });
+      pdksBusy = false;
+    }
+  };
+  const reviewForm = dialog.querySelector("#pdks-event-review-form");
+  let reviewItems = [], reviewBlocked = false, reviewPending = false, reviewDraftFor = "";
+  const reviewStatus = dialog.querySelector("[data-pdks-review-status]");
+  if (reviewForm) {
+    const mayClose = () => {
+      if (reviewPending) { reviewStatus.textContent = "İnceleme isteği tamamlanmadan pencere kapatılamaz."; return false; }
+      if (reviewForm.elements.reason.value.trim() || reviewForm.elements.decision.value.trim()) {
+        return window.confirm("Kaydedilmemiş inceleme notları silinecek. Pencere kapatılsın mı?");
+      }
+      return true;
+    };
+    const closeClick = (event) => {
+      if (event.target.closest("[data-extras-close]") && !mayClose()) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    const closeCancel = (event) => { if (!mayClose()) event.preventDefault(); };
+    dialog.addEventListener("click", closeClick, true);
+    dialog.addEventListener("cancel", closeCancel);
+    dialog.addEventListener("close", () => {
+      dialog.removeEventListener("click", closeClick, true);
+      dialog.removeEventListener("cancel", closeCancel);
+    }, { once: true });
+  }
+  reviewForm?.addEventListener("input", (event) => {
+    if (["reason", "decision"].includes(event.target.name) && !reviewDraftFor) {
+      reviewDraftFor = reviewForm.elements.fingerprint.value;
+    }
+  });
+  reviewForm?.elements.fingerprint.addEventListener("change", () => {
+    const select = reviewForm.elements.fingerprint;
+    const hasDraft = reviewForm.elements.reason.value.trim() || reviewForm.elements.decision.value.trim();
+    if (hasDraft && reviewDraftFor && select.value !== reviewDraftFor
+        && !window.confirm("Yazılmış gerekçe ve sonuç başka bir bulguya ait olabilir. Yeni bulgu için bunları kontrol ederek devam etmek istiyor musunuz?")) {
+      select.value = reviewItems.some((item) => item.review_fingerprint === reviewDraftFor) ? reviewDraftFor : "";
+      return;
+    }
+    reviewDraftFor = select.value;
+  });
+  const loadEventReviews = async () => {
+    if (!reviewForm) return;
+    const data = await request(`/api/pdks/event-reviews?month=${month}`);
+    const history = dialog.querySelector("[data-pdks-review-history]");
+    history.innerHTML = `<details><summary>İnceleme geçmişi (${data.items.length})</summary>
+      <p class="controls-hint">Geçmiş, kayıt anındaki bulguyu gösterir; kaynak değiştiyse güncel bulguyla aynı değildir.</p>
+      ${controlsTable(["Tarih", "Personel", "Bulgu", "Bildirilen gerekçe", "Yönetici sonucu", "Kaydeden"],
+        data.items.map((item) => [escapeHtml(item.day), escapeHtml(item.event.name),
+          escapeHtml(item.event.message), escapeHtml(item.reason), escapeHtml(item.decision),
+          `${escapeHtml(item.actor)} · ${escapeHtml(item.created_at)}`]), "İnceleme kaydı yok.")}</details>`;
+    reviewBlocked = false;
+    reviewStatus.textContent = "";
+  };
+  reviewForm?.querySelector("[data-pdks-reviews-refresh]").addEventListener("click", async () => {
+    try { await loadEventReviews(); } catch (error) { reviewStatus.textContent = `Geçmiş okunamadı: ${error.message}`; }
+  });
+  reviewForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (reviewBlocked) { reviewStatus.textContent = "Tekrar göndermeden önce inceleme geçmişini yenileyin."; return; }
+    const selected = reviewItems.find((item) => item.review_fingerprint === reviewForm.elements.fingerprint.value);
+    if (!selected) { reviewStatus.textContent = "Güncel bulguyu seçin."; return; }
+    if (tolerance() !== selected.review_tolerance) {
+      reviewStatus.textContent = "Tolerans değişti; önce karşılaştırmayı yeniden hesaplayın.";
+      return;
+    }
+    const button = reviewForm.querySelector('[type="submit"]');
+    const fields = [...reviewForm.elements];
+    fields.forEach((element) => { element.disabled = true; });
+    reviewPending = true;
+    let saved = false;
+    try {
+      await request("/api/pdks/event-reviews", { method: "POST", body: JSON.stringify({
+        month, date: selected.date, employee_id: selected.employee_id, kind: selected.type,
+        tolerance: selected.review_tolerance, fingerprint: selected.review_fingerprint,
+        reason: reviewForm.elements.reason.value, decision: reviewForm.elements.decision.value,
+      }) });
+      saved = true;
+          await loadEventReviews();
+      reviewForm.elements.reason.value = "";
+      reviewForm.elements.decision.value = "";
+      reviewDraftFor = "";
+      reviewStatus.textContent = "İnceleme kaydedildi; ham kayıt ve puantaj değiştirilmedi.";
+    } catch (error) {
+      reviewBlocked = true;
+      reviewStatus.textContent = saved
+        ? `İnceleme kaydedildi ancak geçmiş yenilenemedi: ${error.message}`
+        : `İşlem sonucu doğrulanamadı: ${error.message} Tekrar göndermeden önce geçmişi yenileyin.`;
+    } finally { reviewPending = false; fields.forEach((element) => { element.disabled = false; }); button.focus(); }
+  });
+  const loadLateQueue = async () => {
+    const target = dialog.querySelector("#pdks-late-queue");
+    if (!target) return;
+    const data = await request(`/api/pdks/late-imports?month=${month}`);
+    target.innerHTML = `<h3 class="extras-subtitle">Kilitli döneme geç gelen PDKS kayıtları</h3>
+      <p class="controls-hint">Bu kaynaklar aktif PDKS kaydını ve puantajı değiştirmez. Gerekli düzeltmeler için dönemi kontrollü açıp Puantaj düzeltme iş akışını kullanın; kaydı ancak inceleme tamamlanınca işaretleyin.</p>
+      ${data.items.length ? data.items.map((item) => `<details class="controls-duration-details">
+        <summary>${escapeHtml(item.file)} · ${item.record_count} kayıt · ${item.status === "pending" ? "İnceleme bekliyor" : "İncelendi"}</summary>
+        <p class="controls-meta">${controlsDate(item.imported_at)} · ${escapeHtml(item.imported_by)}</p>
+        ${item.status === "reviewed" ? `<p class="controls-hint">${escapeHtml(item.reviewed_by)} · ${escapeHtml(item.reviewed_at)} · ${escapeHtml(item.review_note)}</p>` : ""}
+        <button class="button button-outline" type="button" data-late-pdks-details="${item.id}">Kayıtları incele</button>
+        <div data-late-pdks-content="${item.id}"></div>
+      </details>`).join("") : '<p class="archive-empty">Bu ay için geç PDKS aktarımı yok.</p>'}`;
+    for (const button of target.querySelectorAll("[data-late-pdks-details]")) {
+      button.addEventListener("click", async () => extrasRun(button, () => withPdksControlsLocked(async () => {
+        const detail = await request(`/api/pdks/late-imports?id=${button.dataset.latePdksDetails}`);
+        const content = target.querySelector(`[data-late-pdks-content="${button.dataset.latePdksDetails}"]`);
+        if (!content) throw new Error("İnceleme listesi değişti; kaydı yeniden açın.");
+        const draft = content.querySelector("form input[name='note']");
+        if (draft?.value.trim() && !window.confirm("Kaydedilmemiş inceleme notu silinecek. Kayıt yeniden açılsın mı?")) return;
+        content.innerHTML = `${pdksSourceHealthMarkup(detail.source_health)}
+          ${controlsTable(["Personel", "Tarih", "Giriş", "Çıkış"], detail.records.map((item) => [
+            escapeHtml(item.name), controlsDate(item.date), escapeHtml(item.in || "—"), escapeHtml(item.out || "—"),
+          ]), "Kaynakta kayıt yok.")}
+          ${detail.status === "pending" && accessCanAdmin() ? `<form data-late-pdks-review="${detail.id}" class="forms-fields">
+            <label class="forms-wide">İnceleme notu <input name="note" minlength="3" maxlength="500" required></label>
+            <button class="button button-outline" type="submit">İncelendi olarak işaretle</button>
+          </form>` : ""}`;
+        const form = content.querySelector("[data-late-pdks-review]");
+        form?.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const note = new FormData(form).get("note");
+          extrasRun(form.querySelector('[type="submit"]'), () => withPdksControlsLocked(async () => {
+            if (!confirmLateDrafts(form)) return;
+            await request("/api/pdks/late-imports", {
+              method: "POST", body: JSON.stringify({ id: detail.id, note }),
+            });
+            await loadLateQueue();
+          }));
+        });
+      })));
+    }
+  };
+  let sourceRevision = null, importNeedsReview = false;
   const draw = (data) => {
+    sourceRevision = data.imported ? data.source_revision : null;
     const target = dialog.querySelector("#pdks-result");
+    if (reviewForm) {
+      const select = reviewForm.elements.fingerprint;
+      const previous = select.value;
+      reviewItems = (data.items || []).filter((item) => item.review_fingerprint
+        && Number.isSafeInteger(item.employee_id) && item.employee_id > 0)
+        .map((item) => ({...item, review_tolerance: data.tolerance_minutes}));
+      select.innerHTML = '<option value="">Bulgu seçin</option>' + reviewItems.map((item) =>
+        `<option value="${escapeHtml(item.review_fingerprint)}">${escapeHtml(item.date)} · ${escapeHtml(item.name)} · ${escapeHtml(item.message)}</option>`).join("");
+      if (reviewItems.some((item) => item.review_fingerprint === previous)) select.value = previous;
+      else if (previous && (reviewForm.elements.reason.value.trim() || reviewForm.elements.decision.value.trim())) {
+        reviewStatus.textContent = "Önceki bulgu artık güncel değil; yazdığınız notlar korundu. Başka bulgu seçmeden önce notları kontrol edin.";
+      }
+    }
     if (!data.imported) { target.innerHTML = '<p class="archive-empty">Bu ay için PDKS verisi yok. Dosya seçip okutun.</p>'; return; }
     const counts = Object.entries(PDKS_LABELS).map(([key, label]) => `<span class="controls-chip controls-${key}">${label}: <b>${data.counts[key]}</b></span>`).join("");
     const unknown = data.unknown_names.length
@@ -97,33 +295,80 @@ async function openPdks() {
     target.innerHTML = `<p class="controls-meta">${escapeHtml(data.imported.file)} · ${controlsDate(data.imported.imported_at)} · ${data.records} kayıt · tolerans ${data.tolerance_minutes} dk</p>
       <div class="controls-chips">${counts}</div>${unknown}${clockReview}${pdksSourceHealthMarkup(data.source_health)}
       ${pdksTimelineMarkup(data.punch_records)}
+      <details class="controls-duration-details">
+        <summary>Günlük vardiya ve PDKS süreleri (${data.durations.length})</summary>
+        <p class="controls-hint">Planlanan ve okutulan saat aralığı karşılaştırılır; mola düşülmez ve bu değerler ücret hesabı değildir.</p>
+        ${controlsTable(["Tarih", "Personel", "Plan (dk)", "PDKS (dk)", "Fark (dk, PDKS - plan)"],
+          data.durations.map((item) => [controlsDate(item.date), escapeHtml(item.name), item.planned_minutes,
+            item.actual_minutes, item.difference_minutes > 0 ? `+${item.difference_minutes}` : item.difference_minutes]),
+          "Tam giriş/çıkış ve vardiya eşleşmesi yok.")}
+      </details>
       <h3 class="extras-subtitle">Kişi bazında dakika özeti</h3>
-      ${controlsTable(["Personel", "Geç (dk)", "Geç (adet)", "Erken (dk)", "Erken (adet)", "Gelmedi", "Plansız", "Eksik okutma"],
-        data.people.map((p) => [escapeHtml(p.name), p.late_minutes, p.late_count, p.early_minutes, p.early_count, p.no_show, p.unplanned, p.missing_punch]),
+      ${controlsTable(["Personel", "Geç (dk)", "Geç (adet)", "Erken (dk)", "Erken (adet)", "Gelmedi", "Plansız", "Eksik okutma (kayıt)", "Eksik giriş", "Eksik çıkış"],
+        data.people.map((p) => [escapeHtml(p.name), p.late_minutes, p.late_count, p.early_minutes, p.early_count,
+          p.no_show, p.unplanned, p.missing_punch, p.missing_entry, p.missing_exit]),
         "Karşılaştırılacak kişi yok.")}
       <h3 class="extras-subtitle">Farklar</h3>
       ${controlsTable(["Tarih", "Personel", "Tür", "Açıklama"],
         data.items.map((item) => [controlsDate(item.date), escapeHtml(item.name), `<span class="controls-chip controls-${item.type}">${PDKS_LABELS[item.type]}</span>`, escapeHtml(item.message)]),
         "Plan ile PDKS birebir uyuşuyor.")}`;
   };
-  dialog.querySelector("#pdks-import").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
+  dialog.querySelector("#pdks-import").addEventListener("click", (event) => extrasRun(event.currentTarget, () => withPdksControlsLocked(async () => {
+    if (importNeedsReview) throw new Error("Önce karşılaştırmayı yenileyip aktif kaynağı ve inceleme kuyruğunu kontrol edin.");
     const file = dialog.querySelector("#pdks-file").files[0];
     if (!file) throw new Error("Önce PDKS dosyasını seçin.");
     if (file.size > 8_000_000) throw new Error("Dosya 8 MB'tan büyük olamaz.");
-    draw(await request("/api/pdks/import", {
-      method: "POST",
-      body: JSON.stringify({ month, filename: file.name, content: await controlsFileBase64(file), tolerance: tolerance() }),
-    }));
-    toast("PDKS verisi okundu ve planla karşılaştırıldı.");
-  }));
-  dialog.querySelector("#pdks-refresh").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
-    draw(await request(`/api/pdks?month=${month}&tolerance=${tolerance()}`));
-  }));
-  dialog.querySelector("#pdks-clear").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
+    if (!confirmLateDrafts()) return;
+    const content = await controlsFileBase64(file);
+    let result;
+    try {
+      result = await request("/api/pdks/import", {
+        method: "POST", body: JSON.stringify({ month, filename: file.name, content, tolerance: tolerance() }),
+      });
+    } catch (error) {
+      importNeedsReview = true;
+      sourceRevision = null;
+      dialog.querySelector("#pdks-result").textContent = "Aktarım sonucu doğrulanamadı. Yeniden hesaplayıp aktif kaynağı ve inceleme kuyruğunu kontrol edin.";
+      throw error;
+    }
+    importNeedsReview = true;
+    sourceRevision = null;
+    if (result.queued) {
+      dialog.querySelector("#pdks-result").innerHTML = `<p class="controls-warn">${result.records} kayıt kilitli dönem için inceleme kuyruğuna alındı. Aktif PDKS kaynağı ve puantaj değiştirilmedi.</p>`;
+      await loadLateQueue();
+      toast("Geç PDKS verisi yönetici incelemesine alındı.");
+    } else {
+      draw(result);
+      toast("PDKS verisi okundu ve planla karşılaştırıldı.");
+    }
+    importNeedsReview = false;
+  })));
+  dialog.querySelector("#pdks-refresh").addEventListener("click", (event) => extrasRun(event.currentTarget, () => withPdksControlsLocked(async () => {
+    if (!confirmLateDrafts()) return;
+    const result = await request(`/api/pdks?month=${month}&tolerance=${tolerance()}`);
+    await loadLateQueue();
+    draw(result);
+    importNeedsReview = false;
+  })));
+  dialog.querySelector("#pdks-clear").addEventListener("click", (event) => extrasRun(event.currentTarget, () => withPdksControlsLocked(async () => {
+    if (!sourceRevision) throw new Error("Silinecek güncel PDKS kaydı yok; ekranı yenileyin.");
     if (!window.confirm(`${extrasMonthLabel(month)} PDKS verisi silinsin mi?`)) return;
-    draw(await request("/api/pdks/clear", { method: "POST", body: JSON.stringify({ month }) }));
-  }));
+    let result;
+    try {
+      result = await request("/api/pdks/clear", { method: "POST", body: JSON.stringify({ month, source_revision: sourceRevision }) });
+    } catch (error) {
+      sourceRevision = null;
+      dialog.querySelector("#pdks-result").textContent = "Silme sonucu doğrulanamadı. Yeniden hesaplayıp mevcut kaynağı kontrol edin.";
+      throw error;
+    }
+    draw(result);
+  })));
   draw(await request(`/api/pdks?month=${month}&tolerance=5`));
+  await loadLateQueue();
+  try { await loadEventReviews(); } catch (error) {
+    reviewBlocked = true;
+    reviewStatus.textContent = `İnceleme geçmişi okunamadı: ${error.message} Kaydetmeden önce geçmişi yenileyin.`;
+  }
   showExtras(dialog);
 }
 
@@ -138,12 +383,17 @@ async function openPlanDiff() {
     <div id="plan-diff-list"></div>`;
   const labels = { added: "Eklendi", removed: "Silindi", changed: "Değişti" };
   let previewRevision = "";
+  let previewRetention = null;
   const draw = async () => {
     const data = await request(`/api/schedule/plan-diff?month=${month}`);
     previewRevision = data.revision;
-    dialog.querySelector("#plan-diff-meta").textContent = data.published
+    previewRetention = data.retention?.discard_month ? data.retention : null;
+    const meta = data.published
       ? `Son yayın: ${controlsDate(data.published.at)}${data.published.actor ? ` · ${data.published.actor}` : ""} · ${data.changes.length} değişiklik`
       : "Bu ay için henüz plan yayınlanmadı.";
+    dialog.querySelector("#plan-diff-meta").textContent = previewRetention
+      ? `${meta} Yayın sınırı dolu: devam ederseniz ${previewRetention.discard_month} döneminin yayın kaydı kalıcı olarak silinir; kayıtlı çizelge silinmez.`
+      : meta;
     dialog.querySelector("#plan-diff-list").innerHTML = controlsTable(
       ["Tarih", "Personel", "Bölüm", "Değişiklik", "Yayınlanan", "Şimdiki"],
       data.changes.map((item) => [controlsDate(item.date), escapeHtml(item.name),
@@ -154,8 +404,13 @@ async function openPlanDiff() {
   };
   dialog.querySelector("#plan-publish").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
     if (state.scheduleDirty || state.attendanceDirty || state.neighborDirty?.size) throw new Error("Önce açık tablo değişikliklerini kaydedin.");
-    if (!window.confirm(`${extrasMonthLabel(month)} planı yayınlansın mı? Önceki yayın bu kayıtla değiştirilir.`)) return;
-    await request("/api/schedule/publish", { method: "POST", body: JSON.stringify({ month, revision: previewRevision }) });
+    const warning = previewRetention
+      ? `\n\nYayın sınırı dolu. Devam ederseniz ${previewRetention.discard_month} döneminin yayın kaydı kalıcı olarak silinir; kayıtlı çizelge silinmez.`
+      : "";
+    if (!window.confirm(`${extrasMonthLabel(month)} planı yayınlansın mı? Önceki yayın bu kayıtla değiştirilir.${warning}`)) return;
+    await request("/api/schedule/publish", { method: "POST", body: JSON.stringify({
+      month, revision: previewRevision, ...(previewRetention ? {retention: previewRetention} : {}),
+    }) });
     await draw();
     toast("Plan yayınlandı; sonraki değişiklikler fark listesinde görünecek.");
   }));
@@ -232,7 +487,8 @@ function controlsNumber(value) {
 }
 
 function controlsPeopleOptions(selected = "") {
-  return state.people.filter((person) => person.active || String(person.id) === String(selected))
+  return state.people.filter((person) => Number.isSafeInteger(person.id) && person.id > 0
+      && (person.active || String(person.id) === String(selected)))
     .sort((a, b) => a.name.localeCompare(b.name, "tr"))
     .map((person) => `<option value="${person.id}" ${String(person.id) === String(selected) ? "selected" : ""}>${escapeHtml(person.name)}</option>`).join("");
 }
@@ -378,7 +634,7 @@ function controlsMonthShift(month, delta) {
 async function openFairness() {
   const month = state.scheduleMonth;
   const dialog = extrasDialog("fairness-dialog", "Adil dağılım raporu",
-    "Gece, hafta sonu ve bayram vardiyalarının kişiler arasında ne kadar dengeli paylaşıldığını gösterir.");
+    "En fazla 36 ayın kayıtlı gece, hafta sonu ve bayram vardiyalarının kişiler arasında dağılımını gösterir.");
   const body = dialog.querySelector(".extras-body");
   body.innerHTML = `<div class="forms-fields">
       <label>Başlangıç ayı <input id="fair-from" type="month" value="${controlsMonthShift(month, -2)}"></label>
@@ -386,15 +642,42 @@ async function openFairness() {
     </div>
     <div class="dialog-footer"><button class="button button-primary" type="button" id="fair-run">Hesapla</button></div>
     <div id="fair-result"></div>`;
+  let generation = 0;
+  for (const input of body.querySelectorAll("#fair-from, #fair-to")) {
+    input.addEventListener("input", () => {
+      generation++;
+      body.querySelector("#fair-result").textContent = "Ay seçimi değişti; raporu yeniden hesaplayın.";
+    });
+  }
   const run = async () => {
+    const currentGeneration = ++generation;
     const data = await request(`/api/planning/fairness?from=${body.querySelector("#fair-from").value}&to=${body.querySelector("#fair-to").value}`);
+    if (currentGeneration !== generation) return;
     const avg = data.averages;
-    body.querySelector("#fair-result").innerHTML = `<p class="controls-meta">${data.months.map(extrasMonthLabel).join(", ")} · ekip ortalaması: ${controlsNumber(avg.shifts)} vardiya, ${controlsNumber(avg.hours)} saat, ${controlsNumber(avg.night)} gece, ${controlsNumber(avg.weekend)} hafta sonu, ${controlsNumber(avg.holiday)} bayram</p>
-      ${controlsTable(["Personel", "Vardiya", "Saat", "Gece", "Hafta sonu", "Bayram", "Kayıtlı uygunluk bağlamı"],
+    const missing = data.missing_months.map(extrasMonthLabel).join(", ");
+    const empty = data.empty_months.map(extrasMonthLabel).join(", ");
+    body.querySelector("#fair-result").innerHTML = `${missing ? `<p class="controls-hint" role="status">Kayıtlı vardiyası olmayan aylar: ${escapeHtml(missing)}. Bu ayların geçmişi doğrulanamaz.</p>` : ""}
+      ${empty ? `<p class="controls-hint">Boş kaydedilmiş vardiya ayları: ${escapeHtml(empty)}.</p>` : ""}
+      <p class="controls-meta">${data.months.map(extrasMonthLabel).join(", ")} · ekip ortalaması: ${controlsNumber(avg.shifts)} vardiya, ${controlsNumber(avg.hours)} saat, ${controlsNumber(avg.night)} gece, ${controlsNumber(avg.weekend)} hafta sonu, ${controlsNumber(avg.holiday)} bayram</p>
+      ${controlsTable(["Personel", "Vardiya", "Saat", "Gece", "Hafta sonu", "Bayram", "Geçmiş dağılım / uygunluk"],
         data.people.map((row) => {
+          const monthly = row.monthly.map((period) => {
+            const detail = period.status === "missing"
+              ? "kayıtlı plan yok; geçmiş doğrulanamıyor"
+              : period.status === "empty"
+                ? "boş kaydedilmiş plan"
+                : `gece ${period.night} · hafta sonu ${period.weekend} · bayram ${period.holiday}`;
+            return `${extrasMonthLabel(period.month)}: ${detail}`;
+          }).join("<br>");
+          const monthlyDetails = row.monthly.length
+            ? `<details><summary>Aylık dağılım (${row.monthly.length} ay)</summary><small>${monthly}</small></details>`
+            : "<span>Seçilen aralıkta aylık kayıt yok.</span>";
           const periods = row.availability.periods.map((period) =>
             `${extrasMonthLabel(period.month)}: ${period.unrestricted_start_days} engel görünmeyen gün · gece ${period.night_start_days} · hafta sonu ${period.weekend_start_days} · tatil ${period.holiday_start_days}`,
           ).join("<br>");
+          const periodDetails = row.availability.periods.length > 12
+            ? `<details><summary>Ay bazında uygunluk (${row.availability.periods.length} ay)</summary>${periods}</details>`
+            : `<span>${periods}</span>`;
           const restrictions = [
             row.availability.unavailable_weekdays.length
               ? `Uygun değil olarak kayıtlı: ${row.availability.unavailable_weekdays.join(", ")}`
@@ -406,9 +689,9 @@ async function openFairness() {
             row.availability.no_weekend_preference ? "Hafta sonu tercihi: yok" : "",
           ].filter(Boolean).join(" · ") || "Bu kapsamda kayıtlı uygunluk kısıtı yok.";
           return [escapeHtml(row.name), row.shifts, controlsNumber(row.hours), row.night, row.weekend, row.holiday,
-            `<span>${periods}</span><small>${escapeHtml(restrictions)}</small>`];
+            `${monthlyDetails}${periodDetails}<small>${escapeHtml(restrictions)}</small>`];
         }), "Seçilen aylarda vardiya yok.")}
-      <p class="controls-hint">Gece: 20:00–06:00 arasında en az 3 saat; hafta sonu: Cumartesi/Pazar başlayan vardiya. “Engel görünmeyen gün” personel kartındaki kayıtlı tercih ve görev tarihlerine göre hesaplanır; gerçek müsaitlik teyidi değildir. Dağılım tek puanla sıralanmaz.</p>`;
+      <p class="controls-hint">Yalnız kayıtlı plan gösterilir; fiili çalışma veya eksiksiz geçmiş değildir. Ortalamaya ve listeye yalnız seçili aylarda vardiyası olan kişiler dahil edilir. Satırdaki aylık dağılımı açarak gece, hafta sonu ve bayram çalışmalarını ay ay karşılaştırın. Gece: 20:00–06:00 arasında en az 3 saat; hafta sonu: Cumartesi/Pazar başlayan vardiya. Tatil, güncel takvimle çakışan vardiya sayısıdır; raporda geçmiş takvim sürümü kullanılmaz. Yerleşik dinî bayram takvimi ${data.religious_calendar_years[0]}–${data.religious_calendar_years[1]} yıllarını kapsar; diğer yılları ayrıca kontrol edin. “Engel görünmeyen gün” güncel personel kartındaki tercih ve görev tarihlerine göre hesaplanır; geçmişteki tercihler veya gerçek müsaitlik teyidi değildir. Dağılım tek puanla sıralanmaz.</p>`;
   };
   body.querySelector("#fair-run").addEventListener("click", (event) => extrasRun(event.currentTarget, run));
   await run();
@@ -464,7 +747,7 @@ async function openAttendanceImport() {
     if (!file) throw new Error("Önce puantaj dosyasını seçin.");
     if (file.size > 8_000_000) throw new Error("Dosya 8 MB'tan büyük olamaz.");
     payload = { month, filename: file.name, content: await controlsFileBase64(file) };
-    preview = await request("/api/import/attendance-excel", { method: "POST", body: JSON.stringify({ ...payload, apply: false }) });
+    preview = await request("/api/import/attendance-excel", { method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify({ ...payload, apply: false }) });
     includedCodes = null;
     draw(preview);
     body.querySelector("#att-import-apply").disabled = !preview.code_count;
@@ -482,7 +765,7 @@ async function openAttendanceImport() {
     includedCodes = [...body.querySelectorAll("[data-att-import-code]:checked")].map((input) => input.value);
     if (!includedCodes.length) throw new Error("En az bir puantaj kodu seçin.");
     preview = await request("/api/import/attendance-excel", {
-      method: "POST",
+      method: "POST", vpSuppressSaved: true, vpPreview: true,
       body: JSON.stringify({ ...payload, apply: false, include_codes: includedCodes }),
     });
     draw(preview);
@@ -734,7 +1017,7 @@ async function openManagerSummary() {
       <p class="controls-hint">Normal iş günü, puantaj takvimindeki tatil ve hafta sonları dışındaki günlerdir; vardiya veya ücret hesabı değildir. Çalışılan kişi-gün ise kişilerdeki X kodlarının toplamıdır. Devamsızlık oranı = (R + G + Ü) ÷ (X + R + G + Ü). Kayıt yoksa “—” görünür.</p>
       <h3 class="analytics-heading">Öncelikli uyarılar</h3>
       ${controlsTable(["Personel", "Tarih", "Uyarı"], data.warnings.items.map((item) => [escapeHtml(item.name), item.date ? controlsDate(item.date) : "—",
-        `<span class="${item.severity === "error" ? "controls-warn-text" : ""}">${escapeHtml(item.message)}</span>`]), "Hata veya uyarı yok.")}`;
+        `<span class="${item.severity === "error" ? "controls-warn-text" : ""}"><strong>${item.severity === "error" ? "Hata" : item.severity === "warning" ? "Uyarı" : "Önem belirtilmedi"}:</strong> ${escapeHtml(item.message)}</span>`]), "Hata veya uyarı yok.")}`;
     body.querySelectorAll("[data-month-move]").forEach((button) => button.addEventListener("click", () => extrasRun(button, async () => {
       month = controlsMonthShift(month, Number(button.dataset.monthMove));
       await draw();

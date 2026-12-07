@@ -2,6 +2,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import ui_settings
 from storage import Store
@@ -14,6 +15,54 @@ class EasyAssistantSettingsTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_table_settings_history_records_changes_without_workspace_content(self):
+        workspace = self.workspace()
+        workspace["name"] = "Özel içerik"
+        with Store(self.path) as store:
+            ui_settings.save(store, {
+                "half_day_max_hours": 6,
+                "auto_type_color": False,
+                "density": "compact",
+                "hide_empty_rows": False,
+                "easy_workspaces": [workspace],
+            })
+            history = store.change_history(action="settings.table_display")
+            self.assertEqual(len(history), 1)
+            self.assertEqual(history[0]["details"]["changes"], {
+                "half_day_max_hours": {"before": 5.0, "after": 6.0},
+                "auto_type_color": {"before": True, "after": False},
+                "density": {"before": "comfortable", "after": "compact"},
+                "hide_empty_rows": {"before": True, "after": False},
+            })
+            self.assertNotIn("Özel içerik", str(history))
+            ui_settings.save(store, {"density": "compact"})
+            self.assertEqual(len(store.change_history(action="settings.table_display")), 1)
+
+    def test_table_settings_history_failure_rolls_back_settings(self):
+        with Store(self.path) as store:
+            before = ui_settings.load(store)
+            with patch.object(store, "record_change", side_effect=RuntimeError("test")):
+                with self.assertRaisesRegex(RuntimeError, "test"):
+                    ui_settings.save(store, {"density": "compact"})
+            self.assertEqual(ui_settings.load(store), before)
+            self.assertEqual(store.change_history(action="settings.table_display"), [])
+
+    def test_table_settings_denied_inside_transaction_are_not_written(self):
+        with Store(self.path) as store:
+            before = ui_settings.load(store)
+            calls = []
+
+            def authorize():
+                calls.append(None)
+                if len(calls) == 2:
+                    raise PermissionError("test")
+
+            with self.assertRaisesRegex(PermissionError, "test"):
+                ui_settings.save(store, {"density": "compact"}, authorize=authorize)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(ui_settings.load(store), before)
+            self.assertEqual(store.change_history(action="settings.table_display"), [])
 
     def workspace(self):
         return {

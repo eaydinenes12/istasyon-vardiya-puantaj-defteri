@@ -166,7 +166,7 @@
       ["Personel", ["Personel", "İzin talep", "Bağlantılı izin", "Yıllık izin", "Rapor (R)", "Yetkinlik ve izin", "Bölümler arası ödünç", "Kişisel vardiya kartı"]],
       ["Vardiya planlama", ["Bugünün özeti", "Yeni ay", "Otomatik vardiya", "Vardiya döngüsü", "Vardiya değişimi", "Alternatif senaryolar", "Asgari kadro", "Tatil takvimi", "Yayınlanan plan farkı", "Görev panosu"]],
       ["Puantaj ve bordro", ["Ay sonu kontrol", "PDKS", "Puantaj", "SGK", "Bordro ekleri", "Geçmiş puantaj"]],
-      ["Raporlar ve çıktılar", ["Adil dağılım", "Denkleştirme", "Devamsızlık", "Tahmini personel", "Grafikler", "Yönetici özeti", "Yazdırma", "Vardiya programı PDF", "Ay sonu paketi", "Excel çıktı", "E-posta"]],
+      ["Raporlar ve çıktılar", ["Özel raporlar", "Adil dağılım", "Denkleştirme", "Devamsızlık", "Tahmini personel", "Grafikler", "Yönetici özeti", "Yazdırma", "Vardiya programı PDF", "Ay sonu paketi", "Excel çıktı", "E-posta"]],
       ["Tablo ve görünüm", ["Toplu giriş çalışma", "Örnek tablo", "Çalışma düzenleri", "Kaydetmeden önce", "Bölümler ve satırlar", "Vardiya türleri", "Şablon kitaplığı", "Biçimi şablona", "Görünüm:", "Sıkı / rahat"]],
       ["Yedekleme ve veri", ["Güvenli veri aktarımı", "Seçili yedek kurtarma", "Çevrimdışı çalışma paketi", "Yedeği incele", "Bulut yedeği", "Veri sağlığı", "Ayarları dışa", "Örnek veri"]],
       ["Yönetim ve kontroller", ["Operasyon merkezi", "Kullanıcılar", "Kayıt kilidi", "Şubeler", "Telefondan", "Yasal uyum", "Uyarı", "Eksik / hatalı"]],

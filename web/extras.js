@@ -34,6 +34,93 @@ function personPhotoDataUrl(file) {
 
 const extras = { events: new Map(), environment: null };
 
+const extrasContextHelp = {
+  "rotation-dialog": "Personeli ve tarih aralığını seçin, döngü adımlarını oluşturup önizlemeyi inceleyin. Uygulama çizelge taslağını değiştirir; kalıcı kayıt için ayrıca Kaydet gerekir.",
+  "swap-dialog": "Günü ve iki personeli seçip değişim ve uyarı önizlemesini inceleyin. Takas işlemi geçmişe kaydedilir; değişen çizelge taslağını ayrıca kaydedin.",
+  "schedule-scenarios-dialog": "Geçerli taslağı adlandırarak saklayabilir, farkları inceleyebilir veya bir senaryoyu taslağa uygulayabilirsiniz. Ana plan ancak ayrıca kaydedildiğinde değişir.",
+  "new-month-dialog": "Önce açık taslakları kaydedin veya geri alın. Ayı ve kopyalama seçeneklerini inceleyin; önceki dönemi kilitleme yalnız seçerseniz uygulanır.",
+  "linked-leave-dialog": "Personeli, izin türünü ve tarihleri seçin; onay öncesi kapsamı ve çakışmaları inceleyin. Onaylı izin uygun boş günlere işlenir; dolu hücreler ve kilitli dönemler korunur.",
+  "pdks-dialog": "PDKS dosyasını seçip toleransla karşılaştırın; eksik veya belirsiz okutmayı kaynak dosyadan kontrol edin. Yönetici incelemesi ham PDKS ve puantajı değiştirmez.",
+  "fairness-dialog": "Başlangıç ve bitiş aylarını seçerek raporu hesaplayın; eksik ayları ve kayıtlı uygunluk bağlamını inceleyin. Rapor kayıtlı planı gösterir, fiili çalışmayı doğrulamaz.",
+  "personnel-dialog": "Personeli süzebilir, sütunları düzenleyebilir ve seçilenlere toplu işlem uygulayabilirsiniz. Silme önizlemesini kontrol edin; geçmişi korumak için pasife almayı değerlendirin.",
+  "operations-center": "Ayı ve işlem aracını seçin; önizlemeleri, uyarıları ve kilit durumunu kontrol edin. Araçların kaydetme ve yayınlama işlemleri ayrıdır; görev noktası kapsaması fiili çalışmayı doğrulamaz.",
+  "plan-diff-dialog": "Kayıtlı plan ile son yayını karşılaştırın. Yayınla düğmesi yalnız açık onaydan sonra kayıtlı planı yayınlar ve önceki yayının yerini alır; önce açık taslakları kaydedin.",
+  "approval-dialog": "Adınızı girip sıradaki onay adımını işaretleyin. Sonradan vardiya veya puantaj değişirse onay eskir; onayları sıfırlamak ayrıca doğrulama ister.",
+  "planning-rules-dialog": "Yetkinlik ve bölüm kurallarını veya günlük izin talebi sınırını düzenleyip kaydedin. Sonuçlar dönem kontrolünde uyarıdır; sıfır izin sınırı kontrolü kapatır.",
+  "leave-requests-dialog": "Personeli, izin türünü ve tarih aralığını seçip talebi kaydedin; durumunu listeden değiştirebilirsiniz. Talep onayı vardiya veya puantaj hücresini kendiliğinden değiştirmez.",
+  "duty-board-dialog": "Günü seçip vardiya ve devir görevlerini inceleyin. Tekrarlanan görevlerde isterseniz her tarih için ayrı sorumlu seçin; vardiya bağlantısı varsa her tarih için eşleşme aranır ve biri eksikse seri kaydedilmez. Kontrol şablonu seçilen görevde tüm adımları işaretleyip teslimi teyit edin; teyit açık oturum adına kaydedilir ve personel kimliğini doğrulamaz.",
+  "custom-reports-dialog": "Bir rapor ve dönem seçip çalıştırın; isterseniz görüntülenen sonucu Excel'e aktarın. Filtreler yalnız bu çalıştırma içindir; rapor kayıtlı verileri kullanır, plan saatleri fiili çalışma değildir.",
+  "month-end-dialog": "Dönemi seçip kayıtlı verilerin kontrol sonuçlarını inceleyin; hataları düzeltip yeniden denetleyin. Çıktı almak ve dönemi kilitlemek ayrı işlemlerdir; kilitleme açık onay gerektirir.",
+  "alert-center": "Seçili ayın uyarılarını inceleyin; Git düğmesi bulunan bulgulardan ilgili hücreye veya araca gidin. Uyarıyı gizlemek alttaki kaydı değiştirmez ve sorunu çözmez.",
+  "warning-rules": "Daha önce gizlenmiş uyarıları tek tek veya tümünü geri açabilirsiniz. Bu işlem yalnız uyarının görünürlüğünü değiştirir; vardiya ve puantaj kayıtlarına dokunmaz.",
+  "staffing-windows-dialog": "Bölümü, saat aralığını ve en az kişi sayısını girip Kaydet'e basın. Aynı bölümde aralıklar çakışamaz; eksik kadro uyarısı kaydetmeyi engellemez.",
+  "xl-output-preview": "Kaydedilmiş vardiya veya puantajın Excel şablonuna göre önizlemesini ve yakınlaştırmasını inceleyin. Kaydedilmemiş taslak görünmez; Excel olarak kaydet ayrı bir dosya oluşturur.",
+  "print-wizard": "Çıktı türünü ve sayfa ayarlarını seçip önizlemeyi inceleyin; ardından dosyayı kaydedin. Ekrandaki sayfa tahmini yazıcının gerçek çıktısını garanti etmez.",
+  "health-dialog": "Bütünlük ve yedek uyarılarını inceleyip gerekirse yeniden denetleyin. Onarım öncesi yedek alınır; önceki sürüme dönüş yalnız uyumluluk doğrulanırsa ve ayrıca onaylanırsa başlatılır.",
+  "holidays-dialog": "Yılı seçip hazır tatilleri ve eklenen günleri karşılaştırın; eksik tarihleri güvenilir takvimden doğrulayın. Kaydedilen değişiklikler puantaj ve tatil mesaisi hesaplarına yansır.",
+  "settings-transfer-dialog": "Ayar dosyasını seçip değişecek grupları inceleyin ve uygulanacakları seçin. Önce yedek alınır; durdurma yalnız sonraki grupları engeller. Personel ve puantaj verileri aktarılmaz.",
+  "manager-summary-dialog": "Hesaplama tarihini, kaynak dönemleri ve hata veya uyarıları inceleyin. Önceki veya sonraki aya geçebilir, özeti PDF olarak kaydedebilirsiniz; rapor kayıtları değiştirmez.",
+  "payroll-dialog": "SGK günlerini, eksik gün nedenlerini ve mesai alanlarını inceleyin; gerekiyorsa seçtiğiniz bordro aktarım dosyasını oluşturun. Çalışma saati gerçek PDKS süresi değildir; dosyayı kullanmadan önce doğrulayın.",
+  "sick-report-dialog": "Personeli ve rapor tarihlerini seçip belgeyi kaydedin; listedeki puantaj uyuşmazlıklarını kontrol edin. Rapor kaydı puantajdaki R kodlarını kendiliğinden değiştirmez.",
+  "attendance-import-dialog": "Excel dosyasını seçip eşleşen personel ve kodları önizleyin; isterseniz kodları seçip yeniden önizleyin. Açık onaydan önce puantaj değişmez; boş hücreler mevcut kodları korur.",
+  "cost-estimate-dialog": "Personel kartlarındaki aylık brüt ücretlerle hesaplanan tahmini inceleyin; aylık saat değerini değiştirip yeniden hesaplayabilirsiniz. Eksik ücretleri ve hariç tutulan maliyetleri kontrol edin; sonuç bordro değildir.",
+  "absence-pattern-dialog": "Son üç ayın R ve G kodlarına dayanan işaretleri ve ilgili günleri inceleyin. İşaretler bir suçlama veya raporun geçersizliği anlamına gelmez; kayıtları ayrıca değerlendirin.",
+  "users-dialog": "Hesap eklemek veya düzenlemek için kullanıcı adı, parola ve rolü seçip kaydedin. Yönetici tüm yetkilere erişir; tüm hesapları silmek parola korumasını kapatır.",
+  "employee-card-dialog": "Personeli seçip gerekli bilgileri düzenleyin ve kartı kaydedin. Vardiya veya puantaj değişiklikleri ayrı işlemlerdir; geçmiş çalışma süresi bilgisi tek başına mesai hesabını değiştirmez.",
+  "compliance-dialog": "Kontrol raporunda kullanılacak dinlenme, gece ve denkleştirme ayarlarını inceleyip kaydedin. Sıfır seçilen kontrolü kapatır; kuralları işyerinizin koşulları ve mevzuatla ayrıca doğrulayın.",
+  "template-versions-dialog": "Önceki şablon sürümlerini ve farklarını inceleyin. Seçilen sürüme dönüş onay gerektirir; mevcut şablon sürüm geçmişine eklenir ve vardiya verileri değişmez.",
+  "sections-dialog": "Bölümleri ve Excel personel satırı sayılarını düzenleyip kaydedin. Personeli olan bölüm silinemez; dolu satırların altına inilmez ve açık çizelge taslağı önce kaydedilmelidir.",
+  "page-setup-dialog": "Yazdırma alanını ve sayfa ayarlarını seçip kaydedin. Boş alanlarda şablon ayarı kullanılır; gerçek sayfalama yazıcıya ve Excel'e göre değişebilir.",
+  "shift-types-dialog": "Türlerin saat aralıklarını ve renklerini düzenleyip kaydedin. Başlangıç saati tür seçimini etkiler; renk seçimi fiili çalışmayı doğrulamaz.",
+  "phone-view-dialog": "Paylaşımı yalnız güvendiğiniz ağda açın ve adresi yalnız yetkili kişilerle paylaşın. Haftalık vardiya salt okunur gösterilir; bu özellik istasyon dışı güvenli erişim değildir.",
+  "mobile-diagnostics-dialog": "Hizmet, ağ, adres ve sertifika durumlarını ayrı ayrı inceleyin. Bu bilgiler gerçek telefon bağlantısını doğrulamaz; sertifika hatasında güvenliği kapatmayın.",
+  "leave-carry-dialog": "Yılı seçip kalan izinlerin devrini onaylayın; yeni yılda açılışı olan personel atlanır. İşten çıkış ücreti ayrı hesaplanır; eksik bakiye veya ücret sonucu etkiler.",
+  "branches-dialog": "Şubeyi seçin veya listesini düzenleyin. Şube değişikliği yeniden açılış gerektirebilir; listeden kaldırmak veri dosyasını silmez.",
+  "payroll-extras-dialog": "Avans, kesinti açıklaması ve diğer ekleri düzenleyip kaydedin. Telafi bakiyesi kayıtlı puantaj ve seçime dayanır; ücret ve hukuki uygunluğu ayrıca doğrulayın.",
+  "balancing-report-dialog": "Dönem uzunluğunu seçip haftalık plan ve varsa sabit düzen saatlerini inceleyin. Gerçek giriş çıkış ve elle girilen fazla mesai bu hesapta yer almaz; sonuç bordro veya yasal karar değildir.",
+  "access-permissions": "Özel yetkili kullanıcıyı seçin, erişim etkilerini inceleyin ve değişiklikleri kaydedin. Menüde bir aracı gizlemek yetkiyi kaldırmaz.",
+  "access-links": "Aktif personeli ve geçerlilik süresini seçip bağlantı oluşturun. Bağlantıyı güvenli kanaldan paylaşın; telefon hizmeti ayrıca açılmalıdır. İptal yalnız seçilen bağlantıyı kapatır.",
+  "access-requests": "Talepleri inceleyip kabul veya ret seçin. Kabul çizelgeye işlemez; izin kaydı ayrıca oluşturulur ve taleple eşleştirilmez, tekrar oluşturmadan önce kayıtları kontrol edin.",
+  "access-notifications": "Bildirimleri inceleyip okunanları işaretleyin. Okundu işareti yasal tebligat değildir.",
+  "attendance-period-reviews": "Dönemi önizleyin ve kayıtlı bilgileri kontrol ettikten sonra yayımlayın. Personel katılımı isteğe bağlıdır; teyit ve yönetici kararı puantajı değiştirmez.",
+  "draft-schedule-dialog": "Taslağı geri yüklemeden önce başka yerden kaydedilmiş değişiklikler için uyarıyı inceleyin. Geri yükleme kalıcı kayıt değildir; taslağı silmek kurtarma kopyasını kaldırır.",
+  "draft-attendance-dialog": "Taslağı geri yüklemeden önce başka yerden kaydedilmiş değişiklikler için uyarıyı inceleyin. Geri yükleme kalıcı kayıt değildir; taslağı silmek kurtarma kopyasını kaldırır.",
+  "easy-detailed-guide": "Bölümü seçip adımları ve sonucu kontrol edin; ilgili alanı ayrı açabilirsiniz. Rehber ilerlemesi ayarlarda saklanır ve gerçek işlem onayı değildir.",
+  "example-tables-dialog": "Örnek vardiya ve puantaj tablolarını inceleyin. Örnekler gerçek personel veya dönem kayıtlarını değiştirmez.",
+  "easy-usage-metrics": "Bu oturumdaki tıklama sayısını ve ölçülmüş işlem sürelerini inceleyin. Kişi adı ve hücre içeriği kaydedilmez; ölçümler dışarı gönderilmez.",
+  "whats-new-dialog": "Sürümdeki yenilikleri inceleyin; varsa araçları yerinde gösteren turu başlatabilirsiniz. Turun sunduğu yönlendirmeler kayıt yerine geçmez.",
+  "update-dialog": "Güncelleme klasörünü seçin ve adayın şema uyumluluğunu inceleyin. Uygulama güncellemeden önce yedeği doğrular; dosyanın güvenilir kaynaktan geldiğini ayrıca kontrol edin.",
+  "dashboard-dialog": "Bugün ve yarın için kayıtlı planı, dönem uyarılarını ve son yedek durumunu inceleyin. Planlanan vardiya fiili çalışmayı doğrulamaz; eksik veya güncel olmayan kayıtları ayrıca kontrol edin.",
+  "personnel-home-dialog": "Personeli ve dönemi seçip vardiya, izin ve bağlantılı işlemleri inceleyin. Gösterilen bilgiler kayıtlı verilere dayanır; değişiklik yapılacak araç ayrıca açılır.",
+  "month-charts-dialog": "Grafik türünü seçerek kayıtlı puantajdaki çalışma, fazla mesai, kod veya günlük kişi dağılımını inceleyin. Sonuçlar fiili giriş çıkışı ayrıca doğrulamaz.",
+  "borrowed-dialog": "Seçili ayda kendi bölümü dışına planlanan kişileri inceleyin. Personel kartında asıl bölüm yoksa rapor en çok çalışılan bölümü tahmin olarak kullanır.",
+  "search-dialog": "Personel, kayıtlı ay, rapor veya araç arayın ve sonuçtan ilgili görünümü açın. Arama kayıtları değiştirmez; çizelgede açılan kişi filtresi ayrıca temizlenebilir.",
+  "person-program-dialog": "Dönemi ve isterseniz personeli seçip PDF oluşturun. Çıktı kayıtlı programı kullanır; kaydedilmemiş taslakları önce kaydedin.",
+  "personal-card-dialog": "Kişiyi seçip kartı indirin veya paylaşılacak metni kopyalayın. İçerik kayıtlı planı gösterir; paylaşmadan önce alıcıyı ve planın güncelliğini kontrol edin.",
+  "template-library-dialog": "Kayıtlı ve hazır biçim şablonlarını inceleyin; seçtiğiniz şablonu uygulayabilir veya hazır örneği kitaplığa kopyalayabilirsiniz. Bu işlem vardiya verilerini değiştirmez.",
+  "hourly-day-dialog": "Seçilen günün vardiya aralıklarını ve kadro uyarılarını inceleyin; önceki günden taşan vardiyalar da gösterilir. Görünüm planı değiştirmez ve fiili çalışmayı doğrulamaz.",
+  "technical-errors-dialog": "Son teknik hata ve açılış ölçümlerini inceleyin. Ölçüm tüm araçların hazır olduğunu garanti etmez; eksik veya başarısız ölçümü veri kaynağıyla ayrıca kontrol edin.",
+  "app-info-dialog": "Çalışan sürümü, etkin şubeyi ve veritabanı yolunu kontrol edin. Bu ekran yalnız bilgi gösterir; kayıtları ve ayarları değiştirmez.",
+  "problem-report-dialog": "Dosyaları açıp inceleyin ve yalnız uygun bulduğunuz paketi seçtiğiniz konuma kaydedin. Paket otomatik olarak kimseye gönderilmez.",
+  "schedule-sharing-conflicts": "Her satırda kayıtlı veya taslak değeri seçerek yeniden kaydedebilirsiniz. Satır düzeni veya başka dönem de çakışıyorsa taslağı indirip güncel kayıtla karşılaştırın.",
+  "attendance-sharing-conflicts": "Kayıtlı ve taslak kodları karşılaştırın; pencereyi kapatıp taslağınızı düzenleyerek kaydetmeyi yeniden deneyin. Taslak açık kalır.",
+  "schedule-linked-leave-conflicts": "Listelenen kişi ve günleri Bağlantılı izinler aracında inceleyin. Dolu veya çakışan hücreler korunmuştur; eksik izinleri ayrıca değerlendirin.",
+  "easy-bulk-editor": "Seçili hücreler için giriş kaynağını ve değeri belirleyip önizlemeyi açın. Önizlemeden uygulanan değişiklikler taslaktadır; kalıcı kayıt için ayrıca Kaydet gerekir.",
+  "easy-bulk-preview": "Etkilenecek kişi ve hücreleri, eski ve yeni değerleri inceleyin. Uygulama yalnız taslağı değiştirir; gerekirse Geri al kullanın ve kalıcı kayıt için ayrıca Kaydet'e basın.",
+  "grid-bulk-preview-dialog": "Kişi, gün ve değerleri inceleyin; liste ilk 60 hücreyi gösterir. Korunan hücreler veya doğrulanamayan koruma durumu varsa işlem uygulanmaz; onay sonrası değişiklik taslaktadır.",
+  "lock-dialog": "Kilit sahibini kontrol edin. Devralma diğer bilgisayarın kaydetmediği değişiklikleri kaydetmesini engelleyebilir; önce diğer kullanıcıyla görüşün.",
+  "mail-dialog": "Taslak için ekleri ve alıcıları kontrol edin; son gönderimi posta programında onaylayın. Ayrı SMTP planı etkinleştirilirse otomatik gönderim yapılabilir.",
+  "appearance-dialog": "Tema ve görünüm tercihlerini bu bilgisayar için seçin. Görünüm değişikliği vardiya veya puantaj kayıtlarını değiştirmez.",
+  "shortcuts-dialog": "Tablodaki kısayolları inceleyin; düzenleme seçeneği varsa değişiklikleri kaydedin. Bir kısayolun çalışması açık ekrana ve seçili hücreye bağlı olabilir.",
+  "easy-menu-dialog": "Başlıkları ve kısayolları sıralayıp Kaydet'e basın. Menüden gizlemek yetkiyi kaldırmaz; gizlenen araçlara Tüm araçlar menüsünden erişilebilir.",
+  "easy-ring-dialog": "Halkada yer alacak araçları ve boyutu seçip kaydedin. Bu tercihler araçların yetkilerini veya vardiya kayıtlarını değiştirmez.",
+  "easy-changes": "Kaydedilmemiş değişiklikleri inceleyin; kaydetmeyi seçebilir veya açık taslak üzerinde çalışmaya devam edebilirsiniz. Geri alma kayıtlı dönemlere dokunmaz.",
+  "easy-training": "Örnek tablodaki işlemleri deneyin. Bu penceredeki örnekler gerçek personel veya dönem kayıtlarına yazılmaz.",
+  "easy-workspaces": "Geçerli ekran düzenini adlandırıp saklayabilir veya kayıtlı düzeni uygulayabilirsiniz. Düzen uygulamak çizelge verilerini değiştirmez.",
+  "easy-task-flows": "Görev ve dönemi seçip adımları inceleyin; ilgili araca geçerek gerçek kaydı ayrıca kontrol edin. Kişisel işaret gerçek onay değildir.",
+  "easy-attendance-actions": "Seçilen günler için kod, izin veya belge aracını açın. İzin kaydı ve belge hazırlama ayrı işlemlerdir; hangi kayıtların değişeceğini ilgili ekranda kontrol edin.",
+};
+
 function extrasDialog(id, title, subtitle = "") {
   let dialog = document.getElementById(id);
   if (!dialog) {
@@ -56,6 +143,8 @@ function extrasDialog(id, title, subtitle = "") {
         dialog.querySelector(".extras-body").hidden = true;
         dialog.querySelector(".extras-actions").hidden = true;
         dialog.querySelector(".dialog-close").hidden = true;
+        const help = dialog.querySelector("[data-extras-help]");
+        if (help) help.hidden = true;
         dialog.querySelector("[data-extras-restore]").focus();
         return;
       }
@@ -66,19 +155,29 @@ function extrasDialog(id, title, subtitle = "") {
         dialog.querySelector(".extras-body").hidden = false;
         dialog.querySelector(".extras-actions").hidden = false;
         dialog.querySelector(".dialog-close").hidden = false;
+        const help = dialog.querySelector("[data-extras-help]");
+        if (help) help.hidden = false;
         const target = dialog._extrasReturnFocus;
         if (target?.isConnected && !target.disabled) target.focus({ preventScroll: true });
         else dialog.querySelector(".extras-body input, .extras-body select, .extras-body textarea, .extras-actions button")?.focus();
       }
     });
     dialog.addEventListener("close", () => {
+      if (dialog.open) return;
       const opener = dialog._extrasOpenerFocus;
       const fallback = dialog._extrasFallbackFocus;
+      const guard = dialog._extrasFocusGuard;
       dialog.classList.remove("extras-dialog-minimized");
       dialog._extrasReturnFocus = null;
       dialog._extrasOpenerFocus = null;
       dialog._extrasFallbackFocus = null;
       setTimeout(() => {
+        if (guard) {
+          document.removeEventListener("pointerdown", guard.observe, true);
+          document.removeEventListener("keydown", guard.observe, true);
+          if (dialog._extrasFocusGuard === guard) dialog._extrasFocusGuard = null;
+          if (guard.moved) return;
+        }
         const target = opener?.closest("dialog:not([open])") ? fallback : opener;
         if (target?.isConnected && !target.disabled) {
           const modals = [...document.querySelectorAll("dialog:modal")];
@@ -92,8 +191,10 @@ function extrasDialog(id, title, subtitle = "") {
     });
   }
   const scope = extrasScopeLabel();
+  const help = extrasContextHelp[id];
   dialog.innerHTML = `<div class="dialog-heading"><div><h2 id="${id}-title">${escapeHtml(title)}</h2>${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ""}
-      ${scope ? `<p class="extras-scope" data-extras-scope role="note" aria-label="Açık görünüm">Görünüm: ${escapeHtml(scope)}</p>` : ""}</div>
+      ${scope ? `<p class="extras-scope" data-extras-scope role="note" aria-label="Açık görünüm">Görünüm: ${escapeHtml(scope)}</p>` : ""}
+      ${help ? `<details data-extras-help><summary>Bu araç nasıl kullanılır?</summary><p>${escapeHtml(help)}</p></details>` : ""}</div>
     <div class="dialog-window-actions">
       <button class="button button-light dialog-minimize" type="button" data-extras-minimize aria-label="İşlem penceresini küçült" title="Tabloyu görmek için küçült">Küçült</button>
       <button class="button button-light dialog-restore" type="button" data-extras-restore aria-label="İşlem penceresini yeniden aç" hidden>Devam et</button>
@@ -108,9 +209,22 @@ function extrasDialog(id, title, subtitle = "") {
 
 function showExtras(dialog, opener = document.activeElement) {
   if (dialog.open) return;
+  const previousGuard = dialog._extrasFocusGuard;
+  if (previousGuard) {
+    previousGuard.moved = true;
+    document.removeEventListener("pointerdown", previousGuard.observe, true);
+    document.removeEventListener("keydown", previousGuard.observe, true);
+  }
   dialog._extrasOpenerFocus = opener;
   dialog._extrasFallbackFocus = opener?.closest("dialog")?._extrasOpenerFocus || null;
   dialog.showModal();
+  const guard = { moved: false };
+  guard.observe = (event) => {
+    if (!dialog.open && !dialog.contains(event.target)) guard.moved = true;
+  };
+  dialog._extrasFocusGuard = guard;
+  document.addEventListener("pointerdown", guard.observe, true);
+  document.addEventListener("keydown", guard.observe, true);
   const firstControl = dialog.querySelector(".extras-body [autofocus]:not([disabled])")
     || dialog.querySelector(".extras-body input:not([disabled]), .extras-body select:not([disabled]), "
       + ".extras-body textarea:not([disabled]), .extras-body button:not([disabled]), "
@@ -126,7 +240,7 @@ async function extrasRun(button, action) {
 
 function extrasPeopleOptions(selected = "", activeOnly = false) {
   return state.people
-    .filter((person) => !activeOnly || person.active)
+    .filter((person) => Number.isSafeInteger(person.id) && person.id > 0 && (!activeOnly || person.active))
     .sort((a, b) => a.name.localeCompare(b.name, "tr"))
     .map((person) => `<option value="${person.id}"${String(person.id) === String(selected) ? " selected" : ""}>${escapeHtml(person.name)}${person.active ? "" : " · pasif"}</option>`)
     .join("");
@@ -307,13 +421,28 @@ async function openPersonnelHome(employeeId = "") {
   const month = extrasActiveMonth();
   const dialog = extrasDialog("personnel-home-dialog", "Personel ana sayfası",
     "Personel özeti, yaklaşan vardiyalar, izinler ve hızlı işlemler.");
+  const opening = {};
+  dialog.personnelHomeOpening = opening;
   const body = dialog.querySelector(".extras-body");
   body.innerHTML = '<p role="status">Personel bilgileri yükleniyor…</p>';
   showExtras(dialog);
-  const peopleResult = await request("/api/personnel-overview");
-  const people = peopleResult.people || [];
+  let peopleResult;
+  try {
+    peopleResult = await request("/api/personnel-overview");
+  } catch (error) {
+    if (dialog.personnelHomeOpening !== opening) return;
+    throw error;
+  }
+  if (dialog.personnelHomeOpening !== opening) return;
+  const allPeople = peopleResult.people || [];
+  let people = allPeople.filter((person) => Number.isSafeInteger(person.id) && person.id > 0);
+  if (employeeId !== "" && (!Number.isSafeInteger(Number(employeeId)) || Number(employeeId) < 1
+      || !people.some((person) => person.id === Number(employeeId)))) {
+    body.innerHTML = '<p class="archive-empty">Personel kimliği güvenle okunamadı veya personel bulunamadı; işlem yapılmadı.</p>';
+    return;
+  }
   if (!people.length) {
-    body.innerHTML = '<p class="archive-empty">Önce personel ekleyin.</p>';
+    body.innerHTML = `<p class="archive-empty">${allPeople.length ? "Güvenle seçilebilen personel yok." : "Önce personel ekleyin."}</p>`;
     return;
   }
   const preferred = Number(employeeId) || people.find((person) => person.active)?.id || people[0].id;
@@ -321,19 +450,32 @@ async function openPersonnelHome(employeeId = "") {
       <label>Personel<select data-personnel-home-person>${people.map((person) =>
         `<option value="${person.id}"${person.id === preferred ? " selected" : ""}>${escapeHtml(person.name)}${person.active ? "" : " · pasif"}</option>`).join("")}</select></label>
       <label>Dönem<input type="month" data-personnel-home-month value="${escapeHtml(month)}"></label>
+      <button class="button button-light" type="button" data-personnel-home-refresh>Bilgileri yenile</button>
     </div><div data-personnel-home-content role="status" aria-live="polite"></div>`;
   const content = body.querySelector("[data-personnel-home-content]");
+  let renderSequence = 0;
   const render = async () => {
+    const sequence = ++renderSequence;
     const id = Number(body.querySelector("[data-personnel-home-person]").value);
     const selectedMonth = body.querySelector("[data-personnel-home-month]").value;
-    if (!id || !/^\d{4}-\d{2}$/.test(selectedMonth)) throw new Error("Personel ve geçerli dönem seçin.");
-    const [schedule, leaveResult, assetResult] = await Promise.all([
-      request(`/api/schedule?month=${encodeURIComponent(selectedMonth)}`),
-      request(`/api/linked-leave/requests?month=${encodeURIComponent(selectedMonth)}`),
-      request(`/api/personnel-assets?employee_id=${encodeURIComponent(id)}`),
-    ]);
+    content.innerHTML = '<p role="status">Personel bilgileri yükleniyor…</p>';
+    if (!Number.isSafeInteger(id) || id < 1 || !/^\d{4}-\d{2}$/.test(selectedMonth)) throw new Error("Personel ve geçerli dönem seçin.");
     const person = people.find((item) => item.id === id);
     if (!person) throw new Error("Personel bulunamadı.");
+    let schedule, leaveResult, assetResult;
+    try {
+      [schedule, leaveResult, assetResult] = await Promise.all([
+        request(`/api/schedule?month=${encodeURIComponent(selectedMonth)}`),
+        request(`/api/linked-leave/requests?month=${encodeURIComponent(selectedMonth)}`),
+        request(`/api/personnel-assets?employee_id=${encodeURIComponent(id)}`),
+      ]);
+    } catch (error) {
+      if (dialog.personnelHomeOpening !== opening || sequence !== renderSequence ||
+          Number(body.querySelector("[data-personnel-home-person]").value) !== id ||
+          body.querySelector("[data-personnel-home-month]").value !== selectedMonth) return;
+      throw error;
+    }
+    if (dialog.personnelHomeOpening !== opening || sequence !== renderSequence) return;
     const today = dateKey(new Date());
     const shifts = schedule.entries
       .filter((entry) => entry.employee_id === id)
@@ -377,7 +519,9 @@ async function openPersonnelHome(employeeId = "") {
       `<tr><td>${escapeHtml(assetCategories[asset.category] || asset.category)} · ${escapeHtml(asset.item)}${asset.note ? `<small>${escapeHtml(asset.note)}</small>` : ""}</td>
         <td>${escapeHtml(asset.issued_at.slice(0, 10))} · ${escapeHtml(asset.issued_by)}</td>
         <td>${asset.returned_at ? `${escapeHtml(asset.returned_at.slice(0, 10))} · ${escapeHtml(asset.returned_by)}` :
-          `<span class="asset-open-label">İade bekliyor</span> <button class="button button-light" type="button" data-personnel-asset-return="${asset.id}">İade al</button>`}</td></tr>`).join("")
+          `<span class="asset-open-label">İade bekliyor</span> ${Number.isSafeInteger(asset.id) && asset.id > 0
+            ? `<button class="button button-light" type="button" data-personnel-asset-return="${asset.id}" data-person="${id}">İade al</button>`
+            : "<small>Zimmet kimliği güvenle okunamadığı için iade edilemez.</small>"}`}</td></tr>`).join("")
       : `<tr><td colspan="3" class="archive-empty">Kayıtlı zimmet yok.</td></tr>`;
     content.innerHTML = `<section class="personnel-home-summary">
         <h3>${escapeHtml(person.name)}${person.title ? ` · ${escapeHtml(person.title)}` : ""}</h3>
@@ -401,7 +545,7 @@ async function openPersonnelHome(employeeId = "") {
       <div class="controls-table-wrap"><table class="archive-table extras-table"><thead><tr><th>Tarih</th><th>Tür</th><th>Durum</th></tr></thead><tbody>${leaveRows}</tbody></table></div>
       <h3>Zimmetler</h3>
       <div class="controls-table-wrap"><table class="archive-table extras-table"><thead><tr><th>Tür ve eşya</th><th>Teslim</th><th>İade</th></tr></thead><tbody>${assetRows}</tbody></table></div>
-      ${person.active ? `<form class="personnel-asset-form" data-personnel-asset-form>
+      ${person.active ? `<form class="personnel-asset-form" data-personnel-asset-form data-person="${id}">
         <label>Tür<select name="category"><option value="key">Anahtar</option><option value="card">Kart</option><option value="clothing">Kıyafet</option><option value="equipment">Ekipman</option><option value="other">Diğer</option></select></label>
         <label>Eşya<input name="item" maxlength="80" required></label>
         <label>Açıklama<input name="note" maxlength="250"></label>
@@ -414,15 +558,65 @@ async function openPersonnelHome(employeeId = "") {
   };
   body.querySelector("[data-personnel-home-person]").addEventListener("change", () => render().catch(reportError));
   body.querySelector("[data-personnel-home-month]").addEventListener("change", () => render().catch(reportError));
+  body.querySelector("[data-personnel-home-refresh]").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    if (content.querySelector("[data-personnel-asset-form] [type=submit]:disabled, [data-personnel-asset-return]:disabled, [data-personnel-home-action=section]:disabled")) {
+      toast("İşlem tamamlanınca bilgileri yenileyin.", true);
+      return;
+    }
+    const form = content.querySelector("[data-personnel-asset-form]");
+    const formValues = (node) => node ? JSON.stringify(Object.fromEntries(new FormData(node))) : "";
+    const draft = formValues(form);
+    if (form && (form.elements.namedItem("item").value.trim() || form.elements.namedItem("note").value.trim() ||
+        form.elements.namedItem("category").value !== "key") &&
+        !window.confirm("Yenileme, kaydedilmemiş zimmet girişini temizler. Devam edilsin mi?")) return;
+    button.disabled = true;
+    try {
+      const result = await request("/api/personnel-overview");
+      if (dialog.personnelHomeOpening !== opening) return;
+      if (content.querySelector("[data-personnel-asset-form]") !== form || formValues(form) !== draft) {
+        toast("Yenileme sırasında giriş değişti; taslak korundu. Yeniden deneyin.", true);
+        return;
+      }
+      const select = body.querySelector("[data-personnel-home-person]");
+      const selectedId = Number(select.value);
+      people = (result.people || []).filter((person) => Number.isSafeInteger(person.id) && person.id > 0);
+      select.innerHTML = people.map((person) =>
+        `<option value="${person.id}"${person.id === selectedId ? " selected" : ""}>${escapeHtml(person.name)}${person.active ? "" : " · pasif"}</option>`).join("");
+      if (!people.some((person) => person.id === selectedId)) {
+        ++renderSequence;
+        select.value = "";
+        content.textContent = people.length
+          ? "Seçili personel artık bulunamıyor. Başka personel seçin."
+          : "Güvenle seçilebilen personel kalmadı.";
+        return;
+      }
+      await render().catch(reportError);
+    } catch (error) {
+      if (dialog.personnelHomeOpening === opening) toast(error.message || "Personel bilgileri yenilenemedi.", true);
+    } finally {
+      button.disabled = false;
+    }
+  });
   body.onclick = async (event) => {
     const button = event.target.closest("[data-personnel-home-action], [data-personnel-home-document], [data-personnel-asset-return]");
     if (!button) return;
+    if (body.querySelector("[data-personnel-home-refresh]").disabled) {
+      toast("Yenileme tamamlanınca işlemi yeniden deneyin.", true);
+      return;
+    }
     const selectedId = Number(button.dataset.person || button.dataset.personnelHomeDocument);
     if (button.dataset.personnelAssetReturn) {
       await extrasRun(button, async () => {
+        const assetId = Number(button.dataset.personnelAssetReturn);
+        if (!Number.isSafeInteger(assetId) || assetId < 1) throw new Error("Zimmet kimliği güvenle okunamadı.");
+        if (!Number.isSafeInteger(selectedId) || selectedId < 1 ||
+            selectedId !== Number(body.querySelector("[data-personnel-home-person]").value)) {
+          throw new Error("Personel seçimi değişti; listeyi yenileyin.");
+        }
         await request("/api/personnel-assets", {
           method: "POST",
-          body: JSON.stringify({ action: "return", asset_id: Number(button.dataset.personnelAssetReturn) }),
+          body: JSON.stringify({ action: "return", asset_id: assetId }),
         });
         toast("Zimmet iadesi kaydedildi.");
         await render();
@@ -431,6 +625,10 @@ async function openPersonnelHome(employeeId = "") {
     }
     const back = () => openPersonnelHome(selectedId).catch((error) => toast(error.message, true));
     try {
+      if (!Number.isSafeInteger(selectedId) || selectedId < 1 || !people.some((person) => person.id === selectedId) ||
+          selectedId !== Number(body.querySelector("[data-personnel-home-person]").value)) {
+        throw new Error("Personel kimliği güvenle okunamadı.");
+      }
       if (button.dataset.personnelHomeAction === "section") {
         await extrasRun(button, async () => {
           await request("/api/employee-profile", {
@@ -464,12 +662,21 @@ async function openPersonnelHome(employeeId = "") {
     const form = event.target.closest("[data-personnel-asset-form]");
     if (!form) return;
     event.preventDefault();
+    if (body.querySelector("[data-personnel-home-refresh]").disabled) {
+      toast("Yenileme tamamlanınca işlemi yeniden deneyin.", true);
+      return;
+    }
     const submit = form.querySelector('[type="submit"]');
     await extrasRun(submit, async () => {
       const fields = Object.fromEntries(new FormData(form));
+      const personId = Number(body.querySelector("[data-personnel-home-person]").value);
+      if (!Number.isSafeInteger(personId) || personId < 1 || !people.some((person) => person.id === personId) ||
+          personId !== Number(form.dataset.person)) {
+        throw new Error("Personel kimliği güvenle okunamadı.");
+      }
       await request("/api/personnel-assets", {
         method: "POST",
-        body: JSON.stringify({ action: "issue", employee_id: Number(body.querySelector("[data-personnel-home-person]").value),
+        body: JSON.stringify({ action: "issue", employee_id: personId,
           category: fields.category, item: fields.item, note: fields.note }),
       });
       toast("Zimmet teslimi kaydedildi.");
@@ -484,15 +691,7 @@ window.personnelHome = { open: openPersonnelHome };
 /* ---------- Hızlı personel arama (Ctrl+K) ---------- */
 
 async function goToEmployee(name, month) {
-  if (state.view !== "schedule") await switchView("schedule");
-  if (state.view !== "schedule") return;
-  if (month && month !== state.scheduleMonth) {
-    const input = el("#schedule-month");
-    input.value = month;
-    input.dispatchEvent(new Event("change"));
-    for (let tries = 0; tries < 40 && state.scheduleMonth !== month; tries += 1) await new Promise((r) => setTimeout(r, 50));
-    await new Promise((r) => setTimeout(r, 200));
-  }
+  if (!(await monthEndGoTo("schedule", month || state.scheduleMonth))) return;
   const search = el("#schedule-search");
   search.value = name;
   search.dispatchEvent(new Event("input"));
@@ -500,43 +699,108 @@ async function goToEmployee(name, month) {
 }
 
 function openSearch() {
-  const dialog = extrasDialog("search-dialog", "Personel ara", "Ad yazın; kişinin vardiya ve puantajına gidin.");
-  dialog.querySelector(".extras-body").innerHTML = `<label class="extras-search"><span>Ad</span>
+  const dialog = extrasDialog("search-dialog", "Genel arama", "Personel, kayıtlı ay, rapor veya araç arayın.");
+  dialog.querySelector(".extras-body").innerHTML = `<label class="extras-search"><span>Arama</span>
     <input type="search" id="extras-search-input" maxlength="60" placeholder="ör. Ayşe" autocomplete="off"></label>
     <div id="extras-search-results" aria-live="polite"></div>`;
   const input = dialog.querySelector("#extras-search-input");
   const results = dialog.querySelector("#extras-search-results");
   let timer = null;
+  let searchGeneration = 0;
+  let peopleRevision = null;
+  const loadPage = async (text, offset, generation) => {
+    try {
+      const suffix = offset ? `&offset=${offset}` : "";
+      const data = await request(`/api/search?q=${encodeURIComponent(text)}${suffix}`);
+      if (generation !== searchGeneration) return;
+      if (typeof data.people_revision !== "string" || !/^[a-f0-9]{64}$/.test(data.people_revision))
+        throw new Error("Arama sonuçlarının sürümü doğrulanamadı; aramayı yeniden başlatın.");
+      if (offset && data.people_revision !== peopleRevision) {
+        const more = results.querySelector("[data-search-more]");
+        const restoreFocus = document.activeElement === more;
+        results.innerHTML = '<p class="reports-warning">Personel listesi veya kayıtlı vardiya ayları değişti; karışık sonuçları önlemek için aramayı yenileyin.</p><button type="button" class="button button-light" data-search-refresh>Aramayı yenile</button>';
+        if (restoreFocus) results.querySelector("[data-search-refresh]").focus();
+        return;
+      }
+      if (!offset) peopleRevision = data.people_revision;
+      const articles = data.results.map((person) => `<article class="search-result">
+        <header><strong>${escapeHtml(person.name)}</strong>${person.active ? "" : " <small>pasif</small>"}</header>
+        <div class="search-actions">
+          <button class="button button-primary" type="button" data-go-schedule="${escapeHtml(person.name)}">Bu ayın vardiyası</button>
+          <button class="button button-light" type="button" data-go-attendance="${escapeHtml(person.name)}">Puantaj</button>
+          ${Number.isSafeInteger(person.id) && person.id > 0
+            ? `<button class="button button-light" type="button" data-go-card="${person.id}">Personel kartı</button>`
+            : '<span class="reports-warning">Personel kimliği güvenle okunamadığı için kart açılamıyor.</span>'}
+        </div>
+        ${person.months.length ? `<p class="search-months">Kayıtlı aylar: ${person.months.map((month) =>
+          `<button class="link-button" type="button" data-go-schedule="${escapeHtml(person.name)}" data-month="${escapeHtml(month)}">${escapeHtml(extrasMonthLabel(month))}</button>`).join(" ")}</p>` : ""}
+        ${person.months_total > person.months.length ? '<p>Son 24 ay gösteriliyor; diğer ayları genel aramada ay adıyla bulabilirsiniz.</p>' : ""}
+      </article>`).join("");
+      if (!offset) results.innerHTML = articles || '<p class="archive-empty">Eşleşen personel yok.</p>';
+      else {
+        const more = results.querySelector("[data-search-more]");
+        const restoreFocus = document.activeElement === more;
+        const previousCount = results.querySelectorAll(".search-result").length;
+        more?.remove();
+        results.insertAdjacentHTML("beforeend", articles || '<p class="archive-empty">Başka eşleşen personel bulunamadı; liste değişmiş olabilir.</p>');
+        if (restoreFocus) {
+          const target = results.querySelectorAll(".search-result")[previousCount]?.querySelector("button");
+          (target || input).focus();
+        }
+      }
+      if (data.next_offset != null) {
+        results.insertAdjacentHTML("beforeend", `<button type="button" class="button button-light" data-search-more="${escapeHtml(data.next_offset)}">Daha fazla personel göster (${escapeHtml(data.next_offset)}/${escapeHtml(data.total)})</button>`);
+      }
+    } catch (error) {
+      if (generation !== searchGeneration) return;
+      if (offset) {
+        const button = results.querySelector("[data-search-more]");
+        if (button) {
+          button.removeAttribute("aria-disabled");
+          button.textContent = button.dataset.searchLabel;
+        }
+        const warning = document.createElement("p");
+        warning.className = "reports-warning";
+        warning.textContent = error.message;
+        results.append(warning);
+      } else {
+        results.innerHTML = `<p class="reports-warning">${escapeHtml(error.message)}</p>`;
+      }
+    }
+  };
   input.addEventListener("input", () => {
     clearTimeout(timer);
-    timer = setTimeout(async () => {
-      const text = input.value.trim();
-      if (!text) { results.innerHTML = ""; return; }
-      try {
-        const data = await request(`/api/search?q=${encodeURIComponent(text)}`);
-        results.innerHTML = data.results.length ? data.results.map((person) => `<article class="search-result">
-          <header><strong>${escapeHtml(person.name)}</strong>${person.active ? "" : " <small>pasif</small>"}</header>
-          <div class="search-actions">
-            <button class="button button-primary" type="button" data-go-schedule="${escapeHtml(person.name)}">Bu ayın vardiyası</button>
-            <button class="button button-light" type="button" data-go-attendance="${escapeHtml(person.name)}">Puantaj</button>
-            <button class="button button-light" type="button" data-go-card="${person.id}">Personel kartı</button>
-          </div>
-          ${person.months.length ? `<p class="search-months">Kayıtlı aylar: ${person.months.map((month) =>
-            `<button class="link-button" type="button" data-go-schedule="${escapeHtml(person.name)}" data-month="${escapeHtml(month)}">${escapeHtml(extrasMonthLabel(month))}</button>`).join(" ")}</p>` : ""}
-        </article>`).join("") : '<p class="archive-empty">Eşleşen personel yok.</p>';
-      } catch (error) { results.innerHTML = `<p class="reports-warning">${escapeHtml(error.message)}</p>`; }
-    }, 180);
+    const generation = ++searchGeneration;
+    peopleRevision = null;
+    const text = input.value.trim();
+    results.innerHTML = text ? '<p class="archive-empty">Personel aranıyor…</p>' : "";
+    if (!text) return;
+    timer = setTimeout(() => loadPage(text, 0, generation), 180);
   });
   results.addEventListener("click", async (event) => {
+    if (event.target.closest("[data-search-refresh]")) {
+      input.dispatchEvent(new Event("input"));
+      return;
+    }
+    const more = event.target.closest("[data-search-more]");
+    if (more) {
+      if (more.getAttribute("aria-disabled") === "true") return;
+      more.dataset.searchLabel = more.textContent;
+      more.setAttribute("aria-disabled", "true");
+      more.textContent = "Personel yükleniyor…";
+      results.querySelectorAll(".reports-warning").forEach((warning) => warning.remove());
+      await loadPage(input.value.trim(), Number(more.dataset.searchMore), searchGeneration);
+      return;
+    }
     const schedule = event.target.closest("[data-go-schedule]");
     const attendance = event.target.closest("[data-go-attendance]");
     const card = event.target.closest("[data-go-card]");
     if (schedule) {
       dialog.close();
-      await goToEmployee(schedule.dataset.goSchedule, schedule.dataset.month);
+      await goToEmployee(schedule.dataset.goSchedule, schedule.dataset.month).catch((error) => toast(error.message, true));
     } else if (attendance) {
       dialog.close();
-      if (state.view !== "attendance") await switchView("attendance");
+      if (state.view !== "attendance" && !(await switchView("attendance"))) return;
       const search = el("#attendance-search");
       if (search) {
         search.value = attendance.dataset.goAttendance;
@@ -560,14 +824,44 @@ async function openEmployeeCard(employeeId = "") {
     <div id="card-content"></div>`;
   const select = body.querySelector("#card-person");
   const content = body.querySelector("#card-content");
+  let loadSequence = 0;
   const load = async () => {
+    const sequence = ++loadSequence;
+    const personId = Number(select.value);
     if (!select.value) { content.innerHTML = '<p class="archive-empty">Kartını görmek için personel seçin.</p>'; return; }
-    const data = await request(`/api/employee-profile?employee_id=${select.value}`);
+    content.innerHTML = '<p role="status">Personel kartı yükleniyor…</p>';
+    if (!Number.isSafeInteger(personId) || personId < 1) {
+      content.textContent = "Personel kimliği güvenle okunamadı.";
+      throw new Error("Personel kimliği güvenle okunamadı.");
+    }
+    let data;
+    try {
+      data = await request(`/api/employee-profile?employee_id=${personId}`);
+    } catch (error) {
+      if (sequence !== loadSequence || Number(select.value) !== personId) return;
+      content.textContent = "Personel kartı yüklenemedi.";
+      throw error;
+    }
+    if (sequence !== loadSequence || Number(select.value) !== personId) return;
     const profile = data.profile;
     const balance = data.balance;
     const entitlement = balance?.entitlement;
+    const datedProfileChanges = [
+      ...(profile.title_history || []).map((item) => ({
+        date: item.effective_date, kind: "Unvan", value: item.title || "Unvan belirtilmemiş",
+      })),
+      ...(profile.fixed_pattern_changes || []).map((item) => ({
+        date: item.effective_date, kind: "Çalışma düzeni",
+        value: item.pattern.map((code) => code || "—").join(" · "),
+      })),
+      ...(profile.weekly_hours_history || []).map((item) => ({
+        date: item.effective_date, kind: "Haftalık çalışma süresi", value: `${item.hours} saat/hafta`,
+      })),
+    ].sort((a, b) => a.date.localeCompare(b.date) || a.kind.localeCompare(b.kind));
+    let weeklyHoursHistory = (profile.weekly_hours_history || []).map((item) => ({ ...item }));
     content.innerHTML = `<form id="card-form" class="forms-fields">
       <label>Pozisyon / görev <input name="title" maxlength="80" value="${escapeHtml(profile.title)}"></label>
+      <label>Unvan yürürlük tarihi <input name="title_effective_date" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${new Date().toISOString().slice(0, 10)}"></label>
       <label>Telefon <input name="phone" maxlength="80" inputmode="tel" value="${escapeHtml(profile.phone)}"></label>
       <label>İşe giriş tarihi <input name="hire_date" type="date" value="${escapeHtml(profile.hire_date)}"></label>
       <label>Doğum tarihi <input name="birth_date" type="date" value="${escapeHtml(profile.birth_date)}"></label>
@@ -628,6 +922,11 @@ async function openEmployeeCard(employeeId = "") {
           </fieldset>
         </div>
       </fieldset>
+      <fieldset class="forms-wide special-status"><legend>Dönemsel haftalık çalışma süresi</legend>
+        <p class="dialog-help">Her kayıt, başlangıç tarihinden itibaren geçerli haftalık süreyi saklar. Bu bilgi bordro veya fazla mesai hesabını tek başına değiştirmez.</p>
+        <div id="weekly-hours-history"></div>
+        <button class="button button-light" type="button" id="weekly-hours-add">+ Süre değişikliği ekle</button>
+      </fieldset>
       <fieldset class="forms-wide special-status"><legend>Kişiye özel fazla mesai kuralı</legend>
         <label>Günlük normal saat <input name="daily_limit_hours" type="number" min="0" max="24" step="0.25" placeholder="Genel kural" value="${profile.daily_limit_hours ? escapeHtml(String(profile.daily_limit_hours)) : ""}"></label>
         <label><input type="checkbox" name="break_exempt" ${profile.break_exempt ? "checked" : ""}> Mola düşülmesin</label>
@@ -663,6 +962,11 @@ async function openEmployeeCard(employeeId = "") {
       <dt>Vardiya döngüsü</dt><dd>${profile.rotation.length ? escapeHtml(profile.rotation.map((key) => quickEntryByKey(key)?.label || "?").join(" → ")) : "Tanımlı değil"}</dd>
       <dt>Kayıtlı aylar</dt><dd>${data.months.length ? data.months.map((month) => escapeHtml(extrasMonthLabel(month))).join(", ") : "—"}</dd>
     </dl>
+      <details class="card-history" data-profile-history${datedProfileChanges.length ? "" : " hidden"}>
+        <summary>Unvan ve çalışma düzeni tarihçesi (${datedProfileChanges.length} kayıt)</summary>
+        ${controlsTable(["Yürürlük tarihi", "Değişiklik", "Değer"], datedProfileChanges.map((item) =>
+          [escapeHtml(item.date), escapeHtml(item.kind), escapeHtml(item.value)]), "Tarihli değişiklik yok.")}
+      </details>
     ${data.swaps.length ? `<h3 class="extras-subtitle">Son vardiya değişimleri</h3><ul class="extras-list">${data.swaps.map((swap) =>
       `<li><span>${escapeHtml(swap.date)} · ${escapeHtml(swap.first_name)} ↔ ${escapeHtml(swap.second_name)}</span><small>${escapeHtml(swap.reason || "")}</small></li>`).join("")}</ul>` : ""}
     <details class="card-history"${(data.history || []).length ? "" : " hidden"}><summary>Kart geçmişi (${(data.history || []).length} kayıt)</summary>
@@ -670,6 +974,33 @@ async function openEmployeeCard(employeeId = "") {
         `<li><span>${escapeHtml(new Date(item.occurred_at).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" }))} · ${escapeHtml(item.summary)}</span><small>${escapeHtml(item.actor || "")}</small></li>`).join("")}</ul>
     </details>`;
     let availabilityRanges = (profile.preferences?.unavailable_ranges || []).map((item) => ({ ...item }));
+    const weeklyHoursList = content.querySelector("#weekly-hours-history");
+    const paintWeeklyHoursHistory = () => {
+      weeklyHoursList.innerHTML = weeklyHoursHistory.length ? weeklyHoursHistory.map((item, index) => `
+        <div class="availability-range">
+          <label>Yürürlük tarihi<input type="date" data-weekly-hours="${index}" data-field="effective_date" required value="${escapeHtml(item.effective_date)}"></label>
+          <label>Saat/hafta<input type="number" min="0.25" max="168" step="0.25" data-weekly-hours="${index}" data-field="hours" required value="${escapeHtml(String(item.hours))}"></label>
+          <button class="button button-light danger-button" type="button" data-weekly-hours-remove="${index}">Sil</button>
+        </div>`).join("") : '<p class="archive-empty">Tarihli haftalık süre değişikliği eklenmemiş.</p>';
+    };
+    paintWeeklyHoursHistory();
+    weeklyHoursList.addEventListener("input", (event) => {
+      const field = event.target.dataset.field;
+      if (field) weeklyHoursHistory[Number(event.target.dataset.weeklyHours)][field] = event.target.value;
+    });
+    weeklyHoursList.addEventListener("click", (event) => {
+      const remove = event.target.closest("[data-weekly-hours-remove]");
+      if (remove) {
+        weeklyHoursHistory.splice(Number(remove.dataset.weeklyHoursRemove), 1);
+        paintWeeklyHoursHistory();
+      }
+    });
+    content.querySelector("#weekly-hours-add").addEventListener("click", () => {
+      if (weeklyHoursHistory.length >= 100) { toast("En fazla 100 tarihli süre değişikliği eklenebilir.", true); return; }
+      weeklyHoursHistory.push({ effective_date: dateKey(new Date()), hours: "" });
+      paintWeeklyHoursHistory();
+      weeklyHoursList.querySelector(`[data-weekly-hours="${weeklyHoursHistory.length - 1}"][data-field="hours"]`)?.focus();
+    });
     const availabilityList = content.querySelector("#availability-ranges");
     const paintAvailabilityRanges = () => {
       availabilityList.innerHTML = availabilityRanges.length ? availabilityRanges.map((item, index) => `
@@ -807,19 +1138,25 @@ async function openEmployeeCard(employeeId = "") {
       event.preventDefault();
       const form = new FormData(event.currentTarget);
       extrasRun(event.currentTarget.querySelector("button[type='submit']"), async () => {
+        if (Number(select.value) !== personId) throw new Error("Personel seçimi değişti; kartı yeniden açın.");
         await request("/api/employee-profile", {
           method: "PUT",
           body: JSON.stringify({
-            employee_id: Number(select.value),
+            employee_id: personId,
             profile: {
               ...Object.fromEntries([...form.entries()].filter(([key]) => !key.startsWith("pref_") &&
-                !["fixed_day", "fixed_exception_enabled", "fixed_exception_start", "fixed_exception_day",
+                !["title_effective_date", "fixed_day", "fixed_exception_enabled", "fixed_exception_start", "fixed_exception_day",
                   "daily_limit_hours", "break_exempt", "duty_required_field"].includes(key))),
+              title_effective_date: form.get("title_effective_date"),
               fixed_pattern: form.getAll("fixed_day"),
               fixed_pattern_exceptions: form.has("fixed_exception_enabled") && form.get("fixed_exception_start")
                 ? [{ start_date: form.get("fixed_exception_start"), pattern: form.getAll("fixed_exception_day") }] : [],
               duty_required_fields: form.getAll("duty_required_field"),
               daily_limit_hours: Number(String(form.get("daily_limit_hours") || "0").replace(",", ".")) || 0,
+              weekly_hours_history: weeklyHoursHistory.map((item) => ({
+                effective_date: item.effective_date,
+                hours: Number(String(item.hours).replace(",", ".")) || 0,
+              })),
               break_exempt: form.has("break_exempt"),
               color_tag: form.get("color_tag") || "", photo, documents,
               monthly_wage: Number(form.get("monthly_wage") || 0), special_status: form.getAll("special_status"), rotation: profile.rotation,
@@ -848,14 +1185,14 @@ function scheduleRowsForPeople() {
   if (!state.schedule) return [];
   const seen = new Set();
   return state.schedule.entries.filter((entry) => {
-    if (!entry.employee_id || seen.has(entry.employee_id)) return false;
+    if (!Number.isSafeInteger(entry.employee_id) || entry.employee_id < 1 || seen.has(entry.employee_id)) return false;
     seen.add(entry.employee_id);
     return true;
   });
 }
 
 async function openRotation() {
-  if (state.view !== "schedule") await switchView("schedule");
+  if (state.view !== "schedule" && !(await switchView("schedule"))) return;
   const rows = scheduleRowsForPeople();
   if (!rows.length) throw new Error("Önce vardiya çizelgesine personel ekleyin.");
   const dialog = extrasDialog("rotation-dialog", "Vardiya döngüsü",
@@ -914,6 +1251,10 @@ async function openRotation() {
       applyButton.disabled = false;
       return;
     }
+    if (!Number.isSafeInteger(Number(chosen)) || Number(chosen) < 1 ||
+        !rows.some((row) => row.employee_id === Number(chosen))) {
+      throw new Error("Personel kimliği güvenle okunamadı.");
+    }
     applyButton.disabled = true;
     try {
       const data = await request(`/api/employee-profile?employee_id=${chosen}`);
@@ -943,9 +1284,12 @@ async function openRotation() {
   dialog.querySelector("#rotation-clear").addEventListener("click", () => { steps = []; draw(); });
   dialog.querySelector("#rotation-save").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
     if (person.selectedOptions.length !== 1 || !anchor.reportValidity()) return;
+    const employeeId = Number(person.value);
+    if (!Number.isSafeInteger(employeeId) || employeeId < 1 ||
+        !rows.some((row) => row.employee_id === employeeId)) throw new Error("Personel kimliği güvenle okunamadı.");
     await request("/api/employee-profile", {
       method: "PUT",
-      body: JSON.stringify({ employee_id: Number(person.value), profile: {
+      body: JSON.stringify({ employee_id: employeeId, profile: {
         rotation: steps, rotation_anchor: anchor.value, rotation_resume_mode: resumeMode.value,
       } }),
     });
@@ -958,8 +1302,10 @@ async function openRotation() {
     if (!anchor.value || !start || !end || start > end || start < monthStart || end > lastDay ||
         start < anchor.value || state.scheduleMonth !== editingMonth) throw new Error("Tarihleri kontrol edin; döngü ilk gününden önce uygulanamaz.");
     const selected = new Set([...person.selectedOptions].map((item) => Number(item.value)));
+    if (!selected.size || [...selected].some((id) => !Number.isSafeInteger(id) || id < 1 ||
+        !rows.some((row) => row.employee_id === id))) throw new Error("Personel kimliği güvenle okunamadı.");
     const emptyOnly = dialog.querySelector("#rotation-empty-only").checked;
-    const cells = [], values = [];
+    const cells = [], values = [], reasons = new Map();
     const leaveDays = new Map();
     if (resumeMode.value === "continue") {
       const leaveKinds = new Set(["annual_leave", "sick_leave", "unpaid_leave", "marriage_leave", "quarantine"]);
@@ -996,7 +1342,15 @@ async function openRotation() {
         const item = scheduleItemForQuickEntry(entry);
         if (!item) continue;
         cells.push({ rowId: row.row_id, employee_id: row.employee_id, section: row.section, date: day });
-        values.push({ ...item, fill_color: entry.color || "#ffffff" });
+        const value = { ...item, fill_color: (entry.color || "#ffffff").toLowerCase() };
+        values.push(value);
+        reasons.set(JSON.stringify([row.employee_id, row.section, day]), {
+          value,
+          text: `${anchor.value} başlangıçlı döngünün ${index % steps.length + 1}/${steps.length}. adımı; ` +
+            (resumeMode.value === "continue"
+              ? `açık ayda önceki ${skipped} izin günü atlandı.`
+              : "takvim sırası kullanıldı."),
+        });
       }
     }
     if (!cells.length) throw new Error("Seçili personel ve aralıkta doldurulacak gün yok.");
@@ -1010,7 +1364,10 @@ async function openRotation() {
       }).join("\n");
       if (!window.confirm(`İzin istisnası önizlemesi\n${affected}\nİzin günleri korunacak; sonraki günler döngünün kaldığı adımından devam edecek. Aşağıdaki çizelge önizlemesinde etkilenen günleri kontrol edin.`)) return;
     }
-    await window.previewWorkbookBulk("schedule", cells, values, applyButton);
+    await window.previewWorkbookBulk("schedule", cells, values, applyButton, {
+      reasons,
+      note: "Personeli siz seçtiniz; adaylar karşılaştırılmadı. İzin atlama hesabı yalnız açık ayın yüklenmiş kayıtlarını kullanır.",
+    });
     dialog.close();
   }));
   await loadSaved();
@@ -1020,7 +1377,7 @@ async function openRotation() {
 /* ---------- Vardiya değişimi (takas) ---------- */
 
 async function openSwap() {
-  if (state.view !== "schedule") await switchView("schedule");
+  if (state.view !== "schedule" && !(await switchView("schedule"))) return;
   const rows = scheduleRowsForPeople();
   if (rows.length < 2) {
     const empty = extrasDialog("swap-dialog", "Vardiya değişimi", "İki personelin aynı gündeki vardiyası yer değiştirir ve kayıt altına alınır.");
@@ -1064,7 +1421,11 @@ async function openSwap() {
   <h3 class="extras-subtitle">Son değişimler</h3><div id="swap-log"></div>`;
   const second = dialog.querySelector("#swap-second");
   if (second.options.length > 1) second.selectedIndex = 1;
-  const rowFor = (id) => state.schedule.entries.find((entry) => entry.employee_id === Number(id));
+  const rowFor = (id) => {
+    const employeeId = Number(id);
+    if (!Number.isSafeInteger(employeeId) || employeeId < 1 || !rows.some((row) => row.employee_id === employeeId)) return null;
+    return state.schedule.entries.find((entry) => entry.employee_id === employeeId);
+  };
   const warningKey = (warning) => JSON.stringify([
     warning.type, warning.employeeId, warning.day, warning.previousDay,
     warning.section, warning.previousSection, [...(warning.sections || [])].sort(),
@@ -1162,15 +1523,54 @@ async function openSwap() {
 
 /* ---------- Tatil takvimi ---------- */
 
+let holidaysOpening = false;
+
 async function openHolidays(year = new Date().getFullYear()) {
-  const data = await request(`/api/holidays?year=${year}`);
+  const existing = document.getElementById("holidays-dialog");
+  if (existing?.open) {
+    existing.querySelector("[data-extras-restore]:not([hidden])")?.click();
+    return;
+  }
+  if (holidaysOpening) return;
+  holidaysOpening = true;
+  let data;
+  try {
+    data = await request(`/api/holidays?year=${year}`);
+  } finally {
+    holidaysOpening = false;
+  }
   const dialog = extrasDialog("holidays-dialog", "Tatil takvimi",
     "Uygulamadaki resmî ve dinî tatiller. Eklediğiniz gün, aynı tarihteki hazır kaydın yerine geçer.");
   const labels = data.labels;
   const kindOptions = (selected) => Object.entries(labels)
     .map(([value, label]) => `<option value="${value}"${value === selected ? " selected" : ""}>${escapeHtml(label)}</option>`).join("");
   let custom = data.custom.map((item) => ({ ...item }));
+  let savedCustom = JSON.stringify(custom);
+  let baseRevision = data.revision;
+  let yearRequest = 0;
+  let saving = false;
   const body = dialog.querySelector(".extras-body");
+  dialog._holidayCloseGuardCleanup?.();
+  const guardClose = (event) => {
+    if (event.type === "click" && !event.target.closest("[data-extras-close]")) return;
+    if (saving || (JSON.stringify(custom) !== savedCustom
+        && !window.confirm("Kaydedilmemiş tatil değişiklikleri silinecek. Pencere kapatılsın mı?"))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (saving) toast("Takvim kaydı tamamlanmadan pencere kapatılamaz.", true);
+    }
+  };
+  dialog.addEventListener("click", guardClose, true);
+  dialog.addEventListener("cancel", guardClose);
+  const cleanupCloseGuard = () => {
+    dialog.removeEventListener("click", guardClose, true);
+    dialog.removeEventListener("cancel", guardClose);
+    dialog.removeEventListener("close", onClose);
+    if (dialog._holidayCloseGuardCleanup === cleanupCloseGuard) dialog._holidayCloseGuardCleanup = null;
+  };
+  const onClose = () => { if (!dialog.open) cleanupCloseGuard(); };
+  dialog._holidayCloseGuardCleanup = cleanupCloseGuard;
+  dialog.addEventListener("close", onClose);
   const draw = () => {
     const overridden = new Set(custom.map((item) => item.date));
     body.innerHTML = `<label class="extras-search"><span>Yıl</span><input id="holiday-year" type="number" min="2000" max="2100" value="${data.year}"></label>
@@ -1195,10 +1595,21 @@ async function openHolidays(year = new Date().getFullYear()) {
     const target = event.target.closest("[data-holiday]");
     if (target) custom[Number(target.dataset.holiday)][target.dataset.field] = target.value;
   });
-  body.addEventListener("change", (event) => {
+  body.addEventListener("change", async (event) => {
     if (event.target.id === "holiday-year") {
       const value = Number(event.target.value);
-      if (value >= 2000 && value <= 2100) openHolidays(value).catch((error) => toast(error.message, true));
+      const requestId = ++yearRequest;
+      if (value < 2000 || value > 2100 || !Number.isInteger(value)) return;
+      try {
+        const next = await request(`/api/holidays?year=${value}`);
+        if (requestId !== yearRequest) return;
+        data = next;
+        draw();
+      } catch (error) {
+        if (requestId !== yearRequest) return;
+        draw();
+        toast(error.message, true);
+      }
     }
   });
   body.addEventListener("click", (event) => {
@@ -1211,11 +1622,35 @@ async function openHolidays(year = new Date().getFullYear()) {
     }
     if (event.target.id === "holiday-save") {
       extrasRun(event.target, async () => {
-        custom = await request("/api/holidays", { method: "PUT", body: JSON.stringify({ holidays: custom }) });
-        custom = custom.custom;
+        if (saving) throw new Error("Tatil takvimi kaydı devam ediyor.");
+        if (typeof baseRevision !== "string" || !/^[a-f0-9]{64}$/.test(baseRevision)) {
+          throw new Error("Tatil takvimi sürümü doğrulanamadı; yeni kayıt yapılmadı. Güncel takvimi kontrol edin.");
+        }
+        const sent = JSON.stringify(custom);
+        let result;
+        saving = true;
+        try {
+          result = await request("/api/holidays", {
+            method: "PUT", body: JSON.stringify({ holidays: custom, expected_revision: baseRevision }),
+          });
+        } catch (error) {
+          if (error.httpStatus !== 400) baseRevision = null;
+          throw error;
+        } finally {
+          saving = false;
+        }
+        if (!result || !Array.isArray(result.custom) || typeof result.revision !== "string" || !/^[a-f0-9]{64}$/.test(result.revision)) {
+          baseRevision = null;
+          throw new Error("Kayıt sonucu doğrulanamadı; güncel takvimi kontrol edin.");
+        }
+        const editedDuringSave = JSON.stringify(custom) !== sent;
+        savedCustom = JSON.stringify(result.custom);
+        if (!editedDuringSave) custom = result.custom;
+        baseRevision = result.revision;
         draw();
         if (state.view === "attendance" && !state.attendanceDirty) await loadAttendance();
-        toast("Tatil takvimi kaydedildi.");
+        toast(editedDuringSave ? "Takvim kaydedildi; işlem sırasında yaptığınız değişiklikleri ayrıca kaydedin."
+          : "Tatil takvimi kaydedildi.");
       });
     }
   });
@@ -1282,7 +1717,7 @@ async function openStaffingWindows() {
 /* ---------- Alternatif vardiya senaryoları ---------- */
 
 async function openScheduleScenarios() {
-  if (state.view !== "schedule") await switchView("schedule");
+  if (state.view !== "schedule" && !(await switchView("schedule"))) return;
   if (!state.schedule) throw new Error("Önce bir vardiya ayı açın.");
   const month = state.scheduleMonth;
   const storageKey = "vardiyaPuantaj.scheduleScenarios";
@@ -1301,10 +1736,16 @@ async function openScheduleScenarios() {
     return data;
   };
   let allScenarios = loadScenarios();
-  let scenarios = Array.isArray(allScenarios[month]) ? allScenarios[month] : [];
-  let selectedId = scenarios[0]?.id || "";
+  const saved = await request(`/api/schedule/scenarios?month=${encodeURIComponent(month)}`);
+  let scenarios = [
+    ...saved.scenarios.map((scenario) => ({ ...scenario, source: "database" })),
+    ...(Array.isArray(allScenarios[month]) ? allScenarios[month] : [])
+      .map((scenario) => ({ ...scenario, source: "browser" })),
+  ];
+  const scenarioKey = (scenario) => `${scenario.source}:${scenario.id}`;
+  let selectedId = scenarios.length ? scenarioKey(scenarios[0]) : "";
   const dialog = extrasDialog("schedule-scenarios-dialog", "Alternatif vardiya senaryoları",
-    "Ana planı değiştirmeden mevcut çizelgenin yerel bir kopyasını saklayın, farklarını karşılaştırın veya taslağa uygulayın.");
+    "Ana planı değiştirmeden çizelgenin bir kopyasını saklayın, farklarını karşılaştırın veya taslağa uygulayın.");
   const body = dialog.querySelector(".extras-body");
   body.innerHTML = `<div class="scenario-create">
       <label>Senaryo adı<input id="scenario-name" maxlength="60" placeholder="Örn. hafta sonu kadrosu"></label>
@@ -1312,9 +1753,22 @@ async function openScheduleScenarios() {
     </div>
     <div id="scenario-list"></div>
     <div id="scenario-diff" class="scenario-diff" aria-live="polite"></div>
-    <p class="dialog-help">Senaryolar bu bilgisayardaki tarayıcıda saklanır, veritabanına veya başka cihazlara eşitlenmez. Uygulamak ana planı yalnızca kaydedilmemiş taslağa kopyalar; geri almak için Ctrl+Z, kalıcılaştırmak için Kaydet kullanın.</p>`;
+    <details id="scenario-objectives">
+      <summary>Kapsama, maliyet ve adil dağılım değerlendirmesi</summary>
+      <p class="dialog-help">Yalnız bu ayın veritabanında saklı alternatifleri karşılaştırır. Pareto kümesi ölçüt ağırlığı uydurmaz; değerlendirme ana planı değiştirmez. Maliyet, seçtiğiniz açık ücret varsayımlarıyla tahmindir.</p>
+      <div class="scenario-create">
+        <label for="scenario-cost-model">Bu ay için kaydedilmiş ücret varsayımı<select id="scenario-cost-model"><option value="">Yükleniyor…</option></select></label>
+        <button class="button button-light" type="button" id="scenario-evaluate">Seçenekleri değerlendir</button>
+      </div>
+      <div id="scenario-objective-result" class="scenario-diff" aria-live="polite"></div>
+    </details>
+    <p class="dialog-help">Yeni senaryolar uygulamanın veritabanında saklanır ve veritabanı yedeğine dahildir. Eski tarayıcı kayıtları kapanışta kaybolabilir; isterseniz kalıcı kopya oluşturun. Uygulamak yalnızca kaydedilmemiş taslağı değiştirir; geri almak için Ctrl+Z, kalıcılaştırmak için Kaydet kullanın.</p>`;
   const list = body.querySelector("#scenario-list");
   const diffNode = body.querySelector("#scenario-diff");
+  const objectivePanel = body.querySelector("#scenario-objectives");
+  const costModel = body.querySelector("#scenario-cost-model");
+  const objectiveResult = body.querySelector("#scenario-objective-result");
+  let costModelsLoaded = false;
   const getDiff = (entries) => {
     const currentRows = new Map(state.schedule.entries.map((row) => [row.row_id, row]));
     const savedRows = new Map(entries.map((row) => [row.row_id, row]));
@@ -1361,15 +1815,16 @@ async function openScheduleScenarios() {
   const name = (id) => state.people.find((person) => person.id === id)?.name || "Bilinmeyen personel";
   const draw = () => {
     list.innerHTML = scenarios.length ? scenarios.map((scenario) => `
-      <div class="scenario-item" data-scenario="${escapeHtml(scenario.id)}">
-        <strong>${escapeHtml(scenario.name)}</strong><small>${escapeHtml(new Date(scenario.created_at).toLocaleString("tr-TR"))}</small>
+      <div class="scenario-item" data-scenario="${escapeHtml(scenarioKey(scenario))}">
+        <strong>${escapeHtml(scenario.name)}</strong><small>${escapeHtml(new Date(scenario.created_at).toLocaleString("tr-TR"))} · ${scenario.source === "browser" ? "Eski tarayıcı kaydı" : "Veritabanı"}</small>
         <div class="scenario-actions">
-          <button class="button button-light" type="button" data-scenario-compare="${escapeHtml(scenario.id)}">Farkları göster</button>
-          <button class="button button-light" type="button" data-scenario-apply="${escapeHtml(scenario.id)}">Taslağa uygula</button>
-          <button class="button button-light danger-button" type="button" data-scenario-delete="${escapeHtml(scenario.id)}">Sil</button>
+          <button class="button button-light" type="button" data-scenario-compare="${escapeHtml(scenarioKey(scenario))}">Farkları göster</button>
+          <button class="button button-light" type="button" data-scenario-apply="${escapeHtml(scenarioKey(scenario))}">Taslağa uygula</button>
+          ${scenario.source === "browser" ? `<button class="button button-light" type="button" data-scenario-copy="${escapeHtml(scenarioKey(scenario))}">Kalıcı kopya oluştur</button>` : ""}
+          <button class="button button-light danger-button" type="button" data-scenario-delete="${escapeHtml(scenarioKey(scenario))}">Sil</button>
         </div>
       </div>`).join("") : '<p class="archive-empty">Bu ay için alternatif senaryo yok.</p>';
-    const selected = scenarios.find((scenario) => scenario.id === selectedId);
+    const selected = scenarios.find((scenario) => scenarioKey(scenario) === selectedId);
     if (selected) showDiff(selected);
     else diffNode.textContent = "";
   };
@@ -1384,37 +1839,99 @@ async function openScheduleScenarios() {
   body.querySelector("#scenario-save").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
     const scenarioName = body.querySelector("#scenario-name").value.trim();
     if (!scenarioName) throw new Error("Senaryo için bir ad girin.");
-    if (scenarios.length >= 20) throw new Error("Bu ay için en fazla 20 senaryo saklanabilir.");
-    const scenario = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      name: scenarioName,
-      created_at: new Date().toISOString(),
-      entries: structuredClone(state.schedule.entries),
-    };
+    if (state.scheduleMonth !== month || state.view !== "schedule") throw new Error("Açık ay değişti; senaryo penceresini yeniden açın.");
+    const result = await request("/api/schedule/scenarios", { method: "POST",
+      body: JSON.stringify({ month, name: scenarioName, entries: state.schedule.entries }) });
+    const scenario = { ...result.scenario, source: "database" };
     scenarios = [...scenarios, scenario];
-    allScenarios[month] = scenarios;
-    localStorage.setItem(storageKey, JSON.stringify(allScenarios));
-    selectedId = scenario.id;
+    selectedId = scenarioKey(scenario);
     body.querySelector("#scenario-name").value = "";
     draw();
-    toast("Alternatif senaryo bu tarayıcıya kaydedildi.");
+    toast("Alternatif senaryo veritabanına kaydedildi.");
+  }));
+  const loadCostModels = async () => {
+    if (costModelsLoaded) return;
+    objectiveResult.textContent = "Kaydedilmiş ücret varsayımları yükleniyor…";
+    const data = await request(`/api/operations/cost?month=${encodeURIComponent(month)}&scenario_month=${encodeURIComponent(month)}`);
+    const models = data.scenarios || [];
+    costModel.innerHTML = models.length
+      ? models.map((model) => `<option value="${escapeHtml(model.id)}">${escapeHtml(model.name)} · ${escapeHtml(model.month)}</option>`).join("")
+      : '<option value="">Bu ay için kaydedilmiş ücret varsayımı yok</option>';
+    costModelsLoaded = true;
+    objectiveResult.textContent = models.length
+      ? "Kapsama, maliyet ve yük farkı ölçütleri daha düşük olduğunda daha iyidir."
+      : "Önce Operasyonlar → Maliyet bölümünde bu ay için varsayımlarınızı kaydedin.";
+  };
+  objectivePanel.addEventListener("toggle", () => {
+    if (objectivePanel.open) loadCostModels().catch((error) => {
+      objectiveResult.textContent = error.message || "Ücret varsayımları yüklenemedi.";
+    });
+  });
+  body.querySelector("#scenario-evaluate").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
+    if (!costModel.value) throw new Error("Değerlendirme için bu ayın kaydedilmiş ücret varsayımını seçin.");
+    if (state.scheduleMonth !== month || state.view !== "schedule") {
+      throw new Error("Açık ay değişti; değerlendirme penceresini yeniden açın.");
+    }
+    objectiveResult.textContent = "Alternatifler hesaplanıyor…";
+    const result = await request(`/api/schedule/scenarios/evaluate?month=${encodeURIComponent(month)}&cost_scenario_id=${encodeURIComponent(costModel.value)}`);
+    const number = (value) => new Intl.NumberFormat("tr-TR", { maximumFractionDigits: 2 }).format(value);
+    const rows = result.candidates.map((item) => `<tr>
+      <th scope="row">${escapeHtml(item.name)}</th>
+      <td>${item.coverage_configured ? number(item.coverage_warnings) : "Kural tanımlı değil"}</td>
+      <td>${item.cost_estimate === null ? `Eksik ücret (${item.missing_rates.length})` : `${number(item.cost_estimate)} ₺`}</td>
+      <td>${item.fairness_spread === null ? "Karşılaştırılamıyor" : number(item.fairness_spread)}</td>
+      <td>${item.pareto === null ? "Sıralanamadı" : item.pareto ? "Pareto seçeneği" : "Daha iyi seçenek var"}</td>
+    </tr>`).join("");
+    const reasons = result.reasons.length
+      ? `<ul>${result.reasons.map((reason) => `<li>${escapeHtml(reason)}</li>`).join("")}</ul>` : "";
+    objectiveResult.innerHTML = `<p><strong>${result.pareto_available ? "Pareto karşılaştırması hazır." : "Bazı seçenekler karşılaştırılamıyor."}</strong> Ücret varsayımı: ${escapeHtml(result.cost_scenario)}.</p>
+      ${reasons}
+      <div class="controls-table-wrap"><table class="archive-table extras-table"><thead><tr><th>Plan</th><th>Kapsama uyarısı</th><th>Tahmini maliyet</th><th>Gece/hafta sonu/tatil yük farkı</th><th>Değerlendirme</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <p class="dialog-help">${escapeHtml(result.notice)}</p>`;
   }));
   list.addEventListener("click", (event) => {
     const compare = event.target.closest("[data-scenario-compare]");
     const apply = event.target.closest("[data-scenario-apply]");
     const remove = event.target.closest("[data-scenario-delete]");
-    const scenarioId = compare?.dataset.scenarioCompare || apply?.dataset.scenarioApply || remove?.dataset.scenarioDelete;
-    const scenario = scenarios.find((item) => item.id === scenarioId);
+    const copy = event.target.closest("[data-scenario-copy]");
+    const scenarioId = compare?.dataset.scenarioCompare || apply?.dataset.scenarioApply
+      || remove?.dataset.scenarioDelete || copy?.dataset.scenarioCopy;
+    const scenario = scenarios.find((item) => scenarioKey(item) === scenarioId);
     if (!scenario) return;
-    selectedId = scenario.id;
+    if (state.scheduleMonth !== month || state.view !== "schedule") {
+      toast("Açık ay değişti; senaryo penceresini yeniden açın.", true);
+      return;
+    }
+    selectedId = scenarioKey(scenario);
     if (compare) { showDiff(scenario); return; }
+    if (copy) {
+      extrasRun(copy, async () => {
+        const result = await request("/api/schedule/scenarios", { method: "POST",
+          body: JSON.stringify({ month, name: scenario.name, entries: scenario.entries }) });
+        const savedScenario = { ...result.scenario, source: "database" };
+        scenarios = [...scenarios, savedScenario];
+        selectedId = scenarioKey(savedScenario);
+        draw();
+        toast("Kalıcı kopya oluşturuldu; eski tarayıcı kaydı korunuyor.");
+      });
+      return;
+    }
     if (remove) {
-      if (!window.confirm(`“${scenario.name}” senaryosu silinsin mi?`)) return;
-      scenarios = scenarios.filter((item) => item.id !== scenario.id);
-      allScenarios[month] = scenarios;
-      localStorage.setItem(storageKey, JSON.stringify(allScenarios));
-      selectedId = scenarios[0]?.id || "";
-      draw();
+      extrasRun(remove, async () => {
+        if (!window.confirm(`“${scenario.name}” senaryosu silinsin mi?`)) return;
+        if (scenario.source === "database") {
+          await request("/api/schedule/scenarios/delete", { method: "POST",
+            body: JSON.stringify({ month, id: scenario.id }) });
+        } else {
+          const remaining = allScenarios[month].filter((item) => item.id !== scenario.id);
+          const updated = { ...allScenarios, [month]: remaining };
+          localStorage.setItem(storageKey, JSON.stringify(updated));
+          allScenarios = updated;
+        }
+        scenarios = scenarios.filter((item) => scenarioKey(item) !== scenarioId);
+        selectedId = scenarios.length ? scenarioKey(scenarios[0]) : "";
+        draw();
+      });
       return;
     }
     if (apply) {
@@ -1451,7 +1968,7 @@ async function installBackupMirror() {
     <button class="button button-light" type="button" id="backup-mirror-local">OneDrive dışı öner</button>
     <button class="button button-light" type="button" id="backup-mirror-suggest">OneDrive öner</button>
     <button class="button button-outline" type="submit">Kaydet</button>
-    <small id="backup-mirror-help">Her yedek bu klasöre de kopyalanır. Boş bırakıp kaydederseniz kapanır.</small>`;
+    <small id="backup-mirror-help">Yedekler bu klasöre de kopyalanmaya çalışılır. Boş bırakıp kaydederseniz kapanır.</small>`;
   anchor.after(form);
   let suggested = "";
   let localSuggested = "";
@@ -1464,8 +1981,8 @@ async function installBackupMirror() {
     form.querySelector("#backup-mirror-suggest").hidden = !suggested || Boolean(data.database_synced);
     form.querySelector("#backup-mirror-local").hidden = !localSuggested;
     form.querySelector("#backup-mirror-help").textContent = data.database_synced
-      ? `Veritabanı zaten OneDrive ile eşitlenen klasörde (${data.database_synced}). Eşitleme çakışmasına karşı yedeklerin ikinci kopyası için OneDrive dışında bir klasör seçin. Boş bırakıp kaydederseniz kapanır.`
-      : "Her yedek bu klasöre de kopyalanır. OneDrive klasörü seçerseniz bilgisayar bozulsa bile yedekler bulutta kalır. Boş bırakıp kaydederseniz kapanır.";
+      ? `Veritabanı OneDrive klasörü olarak algılanan bir konumda (${data.database_synced}). Bulut eşitlemesi doğrulanmadı. Eşitleme çakışmasına karşı yedeklerin ikinci kopyası için OneDrive dışında bir klasör seçin. Boş bırakıp kaydederseniz kapanır.`
+      : "Yedekler bu klasöre de kopyalanmaya çalışılır. OneDrive klasörü seçmek buluta yüklendiğini doğrulamaz; eşitleme durumunu OneDrive'da kontrol edin. Boş bırakıp kaydederseniz kapanır.";
   };
   form.querySelector("#backup-mirror-suggest").addEventListener("click", () => {
     form.querySelector("input").value = suggested;
@@ -1480,7 +1997,11 @@ async function installBackupMirror() {
         method: "PUT", body: JSON.stringify({ folder: form.querySelector("input").value }),
       });
       await refresh();
-      toast(result.folder ? `Yedekler ayrıca “${result.folder}” klasörüne kopyalanacak${result.copied ? ` (${result.copied} yedek kopyalandı)` : ""}.` : "Yedek kopya klasörü kapatıldı.");
+      const failures = result.failed
+         ? ` ${result.failed} yedek kopyalanamadı; disk alanı ve klasör erişimini denetleyin.` : "";
+      toast(result.folder
+         ? `Yedekler ayrıca “${result.folder}” klasörüne kopyalanacak${result.copied ? ` (${result.copied} yedek kopyalandı)` : ""}.${failures}`
+         : "Yedek kopya klasörü kapatıldı.", Boolean(failures));
     });
   });
   await refresh();
@@ -1495,23 +2016,39 @@ function installHistorySearch() {
   form.id = "history-search-form";
   form.className = "history-search";
   form.innerHTML = `<label><span>Ara</span><input id="history-query" type="search" maxlength="80" placeholder="ad, ay veya işlem"></label>
+    <label><span>Kullanıcı</span><input id="history-actor" type="search" maxlength="80"></label>
+    <label><span>Başlangıç</span><input id="history-date-from" type="date"></label>
+    <label><span>Bitiş</span><input id="history-date-to" type="date"></label>
+    <label><span>İşlem ayı</span><input id="history-period" type="month"></label>
     <label><span>Tür</span><select id="history-action"><option value="">Tümü</option>
       <option value="schedule.">Vardiya</option><option value="attendance">Puantaj</option>
       <option value="employee">Personel</option><option value="backup">Yedek</option>
-      <option value="settings">Ayarlar</option><option value="archive">Arşiv</option></select></label>
+      <option value="settings">Ayarlar</option><option value="archive">Arşiv</option>
+      <option value="handover.">Görev ve devir</option><option value="linked_leave.">Bağlı izin</option>
+      <option value="access.">Erişim ve portal</option><option value="operations.">Operasyon ve hedefler</option>
+      <option value="pdks.">PDKS</option></select></label>
     <button class="button button-outline" type="submit">Süz</button>`;
   list.before(form);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     extrasRun(form.querySelector("button"), async () => {
       const query = new URLSearchParams({
-        limit: "200", q: form.querySelector("#history-query").value.trim(), action: form.querySelector("#history-action").value,
+        limit: "200",
+        q: form.querySelector("#history-query").value.trim(),
+        action: form.querySelector("#history-action").value,
+        actor: form.querySelector("#history-actor").value.trim(),
+        date_from: form.querySelector("#history-date-from").value,
+        date_to: form.querySelector("#history-date-to").value,
+        period: form.querySelector("#history-period").value,
       });
-      state.history = (await request(`/api/history?${query}`)).history;
+      const result = await request(`/api/history?${query}`);
+      state.history = result.history;
+      state.historyPermissionLabels = result.permission_labels || {};
       renderHistory();
     });
   });
   form.querySelector("#history-action").addEventListener("change", () => form.requestSubmit());
+  form.querySelector("#history-period").addEventListener("change", () => form.requestSubmit());
 }
 
 /* ---------- Raporlar: kişiye özel program ve ay sonu paketi ---------- */
@@ -1523,7 +2060,7 @@ function installReportBlocks() {
   block.id = "report-program-block";
   block.className = "report-block";
   block.innerHTML = `<h3>Kişiye özel vardiya programı</h3>
-    <p class="reports-note">Her çalışana kendi aylık programını PDF olarak verin (seçilmezse herkes ayrı sayfada).</p>
+    <p class="reports-note">Her çalışana kendi aylık programını PDF olarak verin (seçilmezse herkesin programı ayrıdır; uzun bilgiler devam sayfasına geçebilir).</p>
     <div class="report-actions"><label class="report-person"><span>Personel</span><select id="report-program-person"></select></label>
       <button class="button button-primary" type="button" id="report-program-pdf">Program PDF kaydet</button></div>`;
   const pack = document.createElement("section");
@@ -1695,11 +2232,23 @@ function installCellNotes() {
 
 /* ---------- Uygulama güncelleme ---------- */
 
+function blockUpdateWithUnsavedChanges() {
+  if (state.scheduleDirty || state.attendanceDirty || state.neighborDirty?.size) {
+    toast("Önce kaydedilmemiş değişiklikleri kaydedin.", true);
+    return true;
+  }
+  return false;
+}
+
 async function openUpdate() {
   const dialog = extrasDialog("update-dialog", "Uygulama güncelleme",
     "Yeni EXE’yi bir klasöre koyun; uygulama oradan tek tıkla güncellenir.");
   const body = dialog.querySelector(".extras-body");
   const draw = (info) => {
+    const previewAvailable = Boolean(
+      info.available && info.schema_compatibility?.compatible
+      && info.schema_compatibility?.preview_available
+    );
     if (!info.supported) {
       body.innerHTML = '<p class="archive-empty">Güncelleme yalnız kurulu EXE sürümünde kullanılabilir.</p>';
       return;
@@ -1709,10 +2258,16 @@ async function openUpdate() {
       <form id="update-form" class="user-name-form backup-retention-form"><label for="update-folder">Güncelleme klasörü</label>
         <input id="update-folder" type="text" maxlength="400" value="${escapeHtml(info.folder)}" placeholder="ör. C:\\Users\\...\\OneDrive\\VardiyaGuncelleme">
         <button class="button button-outline" type="submit">Kaydet ve denetle</button></form>
-      <div class="dialog-footer"><button class="button button-primary" type="button" id="update-apply"${info.available && info.schema_compatibility?.compatible ? "" : " disabled"}>Güncelle ve yeniden başlat</button></div>
+      <div class="dialog-footer update-actions">
+        <button class="button button-outline" type="button" id="update-preview"${previewAvailable ? "" : " disabled"}>Veri geçişini önizle</button>
+        <button class="button button-primary" type="button" id="update-apply"${info.available && info.schema_compatibility?.compatible ? "" : " disabled"}>Güncelle ve yeniden başlat</button>
+      </div>
+      <div id="update-preview-result" aria-live="polite"></div>
       <p class="dialog-help">${info.available
         ? (info.schema_compatibility?.compatible
-          ? "EXE’ler veri şemasıyla uyumlu. Güncelleme öncesi yedek doğrulanır; eski EXE “.onceki” uzantısıyla saklanır."
+          ? (previewAvailable
+            ? "Şema önizlemesi isteğe bağlıdır ve kayıtları değiştirmez. Güncelleme öncesi yedek doğrulanır."
+            : "Aday EXE geçiş önizlemesi için şema envanteri içermiyor. Güncelleme öncesi yedek yine doğrulanır.")
           : `Güncelleme durduruldu: ${escapeHtml(info.schema_compatibility?.reason || "Şema uyumluluğu doğrulanamadı.")} EXE değiştirilmeyecek.`)
         : "Klasörde daha yeni bir VardiyaPuantaj.exe yok."}</p>`;
     body.querySelector("#update-form").addEventListener("submit", (event) => {
@@ -1721,8 +2276,38 @@ async function openUpdate() {
         draw(await request("/api/update", { method: "PUT", body: JSON.stringify({ folder: body.querySelector("#update-folder").value }) }));
       });
     });
+    body.querySelector("#update-preview").addEventListener("click", (event) => extrasRun(event.currentTarget, async () => {
+      const preview = await request("/api/update/preview", { method: "POST", body: "{}", vpPreview: true });
+      const items = [];
+      (preview.added_tables || []).forEach((table) => items.push(`Yeni tablo: ${escapeHtml(table)}`));
+      (preview.added_columns || []).forEach((item) => {
+        items.push(`Yeni sütun: ${escapeHtml(item.table)} — ${item.columns.map(escapeHtml).join(", ")}`);
+      });
+      (preview.changed_columns || []).forEach((item) => {
+        items.push(`Tanımı farklı sütun: ${escapeHtml(item.table)} — ${item.columns.map(escapeHtml).join(", ")}`);
+      });
+      (preview.added_objects || []).forEach((item) => {
+        items.push(`Yeni ${escapeHtml(item.type)}: ${escapeHtml(item.name)} (${escapeHtml(item.table)})`);
+      });
+      (preview.changed_objects || []).forEach((item) => {
+        items.push(`Tanımı farklı ${escapeHtml(item.type)}: ${escapeHtml(item.name)}`);
+      });
+      const notInTarget = [];
+      (preview.tables_not_in_target || []).forEach((table) => notInTarget.push(`Mevcut tablo: ${escapeHtml(table)}`));
+      (preview.columns_not_in_target || []).forEach((item) => {
+        notInTarget.push(`Hedef envanterde olmayan sütun: ${escapeHtml(item.table)} — ${item.columns.map(escapeHtml).join(", ")}`);
+      });
+      body.querySelector("#update-preview-result").innerHTML = `
+        <section class="import-review">
+          <h3>Şema ${escapeHtml(String(preview.database_schema))} → ${escapeHtml(String(preview.target_schema))}</h3>
+          <p>${items.length ? "Aday envanterindeki ekleme ve tanım farklılıkları:" : "Aday envanterinde yapısal ekleme görünmüyor."}</p>
+          ${items.length ? `<ul class="extras-list">${items.map((item) => `<li>${item}</li>`).join("")}</ul>` : ""}
+          ${notInTarget.length ? `<p class="dialog-help">Hedef envanterde bulunmayan mevcut nesneler; bu fark tek başına silinecekleri göstermez.</p><ul class="extras-list">${notInTarget.map((item) => `<li>${item}</li>`).join("")}</ul>` : ""}
+          <p class="dialog-help">${escapeHtml(preview.notice)}</p>
+        </section>`;
+    }));
     body.querySelector("#update-apply").addEventListener("click", (event) => {
-      if (state.scheduleDirty || state.attendanceDirty) { toast("Önce kaydedilmemiş değişiklikleri kaydedin.", true); return; }
+      if (blockUpdateWithUnsavedChanges()) return;
       if (!window.confirm("Uygulama kapanıp yeni sürümle yeniden açılacak. Devam edilsin mi?")) return;
       extrasRun(event.currentTarget, async () => {
         await request("/api/update/apply", { method: "POST", body: JSON.stringify({}) });
@@ -1851,6 +2436,7 @@ async function monthEndGoTo(kind, month) {
   if (!(await resolveUnsaved(kind, "Dönem değiştirilmeden"))) return false;
   if (kind === "schedule") {
     state.scheduleMonth = month;
+    state.weekIndex = 0;
     el("#schedule-month").value = month;
     await loadSchedule();
   } else {
@@ -1985,12 +2571,12 @@ const EXTRAS_MENU = [
   ["Alternatif senaryolar", openScheduleScenarios],
   ["Eksik / hatalı gün kontrolü", async () => {
     const kind = state.view === "attendance" ? "attendance" : "schedule";
-    if (state.view !== kind) await switchView(kind);
+    if (state.view !== kind && !(await switchView(kind))) return;
     el(`#open-${kind}-check`).click();
   }],
   ["Yazdırma önizlemesi", async () => {
     const kind = state.view === "attendance" ? "attendance" : "schedule";
-    if (state.view !== kind) await switchView(kind);
+    if (state.view !== kind && !(await switchView(kind))) return;
     el(`#${kind}-view [data-output-kind="${kind}"]`).click();
   }],
   ["-"],
@@ -2001,7 +2587,7 @@ const EXTRAS_MENU = [
   ["Asgari kadro saatleri", openStaffingWindows],
   ["Bölümler ve satırlar", () => openSectionsDialog()],
   ["Bulut yedeği ayarı", async () => {
-    if (state.view !== "archive") await switchView("archive");
+    if (state.view !== "archive" && !(await switchView("archive"))) return;
     el("#backup-mirror-input")?.focus();
     el("#backup-mirror-form")?.scrollIntoView({ behavior: "smooth", block: "center" });
   }],

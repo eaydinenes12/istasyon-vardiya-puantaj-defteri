@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from PIL import Image, ImageDraw, ImageFont
+from pypdf import PdfReader, PdfWriter
 
 import scheduling
 
@@ -114,6 +116,8 @@ def payroll_xlsx(month: str, attendance: dict[str, Any]) -> bytes:
     for column in range(1, len(PAYROLL_HEADERS) + 1):
         sheet.column_dimensions[get_column_letter(column)].width = 28 if column == 2 else 12
     sheet.freeze_panes = "C4"
+    sheet.print_title_rows = "1:3"
+    sheet.print_title_cols = "A:B"
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
@@ -173,6 +177,8 @@ def yearly_xlsx(year: int, months: list[tuple[str, dict[str, Any]]]) -> bytes:
         for column in range(1, len(headers) + 1):
             sheet.column_dimensions[get_column_letter(column)].width = name_width if column == 2 else 10
         sheet.freeze_panes = "C4"
+        sheet.print_title_rows = "1:3"
+        sheet.print_title_cols = "A:B"
 
     labels = dict(PAYROLL_CODES)
     total_rows = []
@@ -360,6 +366,25 @@ def _font(size: int, bold: bool = False):
     return ImageFont.load_default(size)
 
 
+def _fit_font(draw, text: str, width: int, size: int, bold: bool = True):
+    font = _font(size, bold)
+    if draw.textlength(text, font=font) <= width:
+        return font
+    low, high = 1, size - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if draw.textlength(text, font=_font(middle, bold)) <= width:
+            low = middle
+        else:
+            high = middle - 1
+    return _font(low, bold)
+
+
+def _pdf_number(value):
+    text = format(Decimal(str(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
 CODE_COLORS = {
     "X": "#DCEFD9", "G.Ç": "#D7E8F7", "H": "#FFF1C2", "S": "#FAD9C8", "R": "#F6D0D6",
     "Ü": "#E6DDF3", "G": "#F4B6B6", "İST.": "#D9D9D9",
@@ -373,9 +398,10 @@ def _person_page(month: str, row: dict[str, Any], dates: list[str], balance: dic
     year, month_number = map(int, month.split("-"))
     title, heading, body, small = _font(40, True), _font(30, True), _font(24), _font(20)
     margin = 80
+    name_font = _fit_font(draw, row["name"], width - 2 * margin, 34)
     draw.text((margin, 70), "PERSONEL AYLIK PUANTAJ ÖZETİ", font=title, fill="#1F2A37")
     draw.text((margin, 128), f"{scheduling.MONTH_NAMES[month_number - 1]} {year}", font=heading, fill="#3B4A5A")
-    draw.text((margin, 175), row["name"], font=_font(34, True), fill="#0B5394")
+    draw.text((margin, 175), row["name"], font=name_font, fill="#0B5394")
     draw.line((margin, 230, width - margin, 230), fill="#9AA5B1", width=2)
 
     cell_w = (width - 2 * margin) // 7
@@ -388,6 +414,7 @@ def _person_page(month: str, row: dict[str, Any], dates: list[str], balance: dic
     top += 44
     first = date.fromisoformat(dates[0])
     offset = first.weekday()
+    code_fonts = {}
     for index, day_text in enumerate(dates):
         slot = offset + index
         x = margin + (slot % 7) * cell_w
@@ -404,68 +431,112 @@ def _person_page(month: str, row: dict[str, Any], dates: list[str], balance: dic
         if code:
             badge = CODE_COLORS.get(code, "#E2E8F0")
             draw.rounded_rectangle((x + 22, y + 46, x + cell_w - 22, y + cell_h - 14), radius=10, fill=badge)
-            draw.text((x + cell_w / 2, y + 46 + (cell_h - 60) / 2), code, font=_font(32, True), fill="#1F2A37", anchor="mm")
+            if code not in code_fonts:
+                code_fonts[code] = _fit_font(draw, code, cell_w - 54, 32)
+            draw.text((x + cell_w / 2, y + 46 + (cell_h - 60) / 2), code, font=code_fonts[code], fill="#1F2A37", anchor="mm")
     weeks = (offset + len(dates) + 6) // 7
     y = top + weeks * cell_h + 50
 
     counts = defaultdict(int)
     for day_text in dates:
         code = row["codes"].get(day_text, "")
-        counts[code or "Boş"] += 1
-    draw.text((margin, y), "Gün dağılımı", font=heading, fill="#1F2A37")
-    y += 50
+        counts[code] += 1
     labels = dict(PAYROLL_CODES)
     order = {code: index for index, (code, _) in enumerate(PAYROLL_CODES)}
     items = [
-        (labels.get(code, "Boş gün" if code == "Boş" else "Özel kod"), code, value)
+        (labels.get(code, "Boş gün" if not code else "Özel kod"), code or "Boş", value)
         for code, value in sorted(counts.items(), key=lambda item: (order.get(item[0], 99), item[0]))
     ]
+    facts = [
+        ("Toplam çalışma saati", _pdf_number(row.get("worked_hours", 0))),
+        ("Resmi tatil çalışma saati", _pdf_number(row.get("holiday_hours") or 0)),
+        ("Fazla mesai saati", _pdf_number(row["overtime_hours"])),
+        ("Kesinti tutarı", _pdf_number(row.get("deduction_amount") or 0)),
+        ("Gece çalışma saati", _pdf_number(row.get("night_hours") or 0)),
+    ]
+    if balance:
+        facts += [
+            ("Yıllık izin devri (gün)", _pdf_number(balance["annual_leave_opening_days"])),
+            ("Yıl içinde kullanılan izin", _pdf_number(balance["annual_leave_used_days"])),
+            ("Kalan yıllık izin", _pdf_number(balance["annual_leave_remaining_days"])),
+            ("Yıl içi rapor günü", _pdf_number(balance["sick_days"])),
+            ("Yıl içi ücretsiz izin", _pdf_number(balance["unpaid_leave_days"])),
+        ]
+    stats_end = y + 50 + ((len(items) + 1) // 2) * 38 + 30 + 50 + ((len(facts) + 1) // 2) * 38 + 30
+    sign_y = height - 220
+    continuation = None
+    calendar_draw = draw
+    if max(stats_end, height - 330) + 28 > sign_y + 60:
+        draw.text((margin, y), "Gün dağılımı, saatler ve bakiyeler devam sayfasındadır.", font=body, fill="#3B4A5A")
+        continuation = Image.new("RGB", (width, height), "white")
+        draw = ImageDraw.Draw(continuation)
+        draw.text((margin, 70), "PERSONEL AYLIK PUANTAJ ÖZETİ · DEVAM", font=title, fill="#1F2A37")
+        draw.text((margin, 128), f"{scheduling.MONTH_NAMES[month_number - 1]} {year}", font=heading, fill="#3B4A5A")
+        draw.text((margin, 175), row["name"], font=name_font, fill="#0B5394")
+        draw.line((margin, 230, width - margin, 230), fill="#9AA5B1", width=2)
+        y = 260
+    draw.text((margin, y), "Gün dağılımı", font=heading, fill="#1F2A37")
+    y += 50
     column_width = (width - 2 * margin) // 2
+    value_width = 190
+    label_width = column_width - 40 - value_width - 12
     for index, (label, code, value) in enumerate(items):
         x = margin + (index % 2) * column_width
         row_y = y + (index // 2) * 38
-        draw.text((x, row_y), f"{label} ({code})", font=body, fill="#3B4A5A")
-        draw.text((x + column_width - 40, row_y), str(value), font=_font(24, True), fill="#1F2A37", anchor="ra")
+        text = f"{label} ({code})"
+        draw.text((x, row_y), text, font=_fit_font(draw, text, label_width, 24, False), fill="#3B4A5A")
+        value_text = str(value)
+        draw.text((x + column_width - 40, row_y), value_text,
+                  font=_fit_font(draw, value_text, value_width, 24), fill="#1F2A37", anchor="ra")
     y += ((len(items) + 1) // 2) * 38 + 30
 
     draw.text((margin, y), "Saatler ve bakiyeler", font=heading, fill="#1F2A37")
     y += 50
-    facts = [("Toplam çalışma saati", f"{row.get('worked_hours', 0):g}")]
-    if row.get("holiday_hours"):
-        facts.append(("Resmi tatil çalışma saati", f"{row['holiday_hours']:g}"))
-    facts += [
-        ("Fazla mesai saati", f"{row['overtime_hours']:g}"),
-        ("Kesinti tutarı", f"{row.get('deduction_amount') or 0:g}"),
-    ]
-    if balance:
-        facts += [
-            ("Yıllık izin devri (gün)", f"{balance['annual_leave_opening_days']:g}"),
-            ("Yıl içinde kullanılan izin", f"{balance['annual_leave_used_days']:g}"),
-            ("Kalan yıllık izin", f"{balance['annual_leave_remaining_days']:g}"),
-            ("Yıl içi rapor günü", f"{balance['sick_days']:g}"),
-            ("Yıl içi ücretsiz izin", f"{balance['unpaid_leave_days']:g}"),
-        ]
     for index, (label, value) in enumerate(facts):
         x = margin + (index % 2) * column_width
         row_y = y + (index // 2) * 38
         color = "#B42318" if label == "Kalan yıllık izin" and value.startswith("-") else "#1F2A37"
-        draw.text((x, row_y), label, font=body, fill="#3B4A5A")
-        draw.text((x + column_width - 40, row_y), value, font=_font(24, True), fill=color, anchor="ra")
+        draw.text((x, row_y), label, font=_fit_font(draw, label, label_width, 24, False), fill="#3B4A5A")
+        draw.text((x + column_width - 40, row_y), value,
+                  font=_fit_font(draw, value, value_width, 24), fill=color, anchor="ra")
     y += ((len(facts) + 1) // 2) * 38 + 30
 
+    if continuation is not None:
+        draw.text((margin, height - 70), f"Oluşturma: {datetime.now().strftime('%d.%m.%Y %H:%M')} · Vardiya Puantaj", font=small, fill="#6B7785")
+        draw = calendar_draw
+        y = height - 330
     legend_y = max(y, height - 330)
     x = margin
     for category, label in (("weekday", "İş günü"), ("weekend", "Hafta sonu"), ("official", "Resmî tatil (R)"), ("religious", "Dinî bayram (D)")):
         draw.rectangle((x, legend_y, x + 28, legend_y + 28), fill=scheduling.ATTENDANCE_CATEGORY_COLORS[category], outline="#9AA5B1")
         draw.text((x + 38, legend_y + 2), label, font=small, fill="#3B4A5A")
         x += 250
-    sign_y = height - 220
     for index, label in enumerate(("Personel imza", "Yetkili imza")):
         x = margin + index * column_width
         draw.line((x, sign_y + 60, x + column_width - 80, sign_y + 60), fill="#1F2A37", width=2)
         draw.text((x, sign_y + 72), label, font=body, fill="#3B4A5A")
     draw.text((margin, height - 70), f"Oluşturma: {datetime.now().strftime('%d.%m.%Y %H:%M')} · Vardiya Puantaj", font=small, fill="#6B7785")
-    return page
+    return [page, continuation] if continuation is not None else [page]
+
+
+def _image_pages_pdf(page_groups) -> bytes:
+    writer = PdfWriter()
+    try:
+        for pages in page_groups:
+            try:
+                with BytesIO() as partial:
+                    pages[0].save(partial, "PDF", save_all=True, append_images=pages[1:], resolution=150)
+                    partial.seek(0)
+                    for page in PdfReader(partial).pages:
+                        writer.add_page(page)
+            finally:
+                for page in pages:
+                    page.close()
+        buffer = BytesIO()
+        writer.write(buffer)
+        return buffer.getvalue()
+    finally:
+        writer.close()
 
 
 def person_summary_pdf(
@@ -479,10 +550,9 @@ def person_summary_pdf(
     if not rows:
         raise ValueError("Bu ay için puantajda personel yok.")
     by_id = {int(item["employee_id"]): item for item in balances.get("people", [])}
-    pages = [_person_page(month, row, attendance["dates"], by_id.get(int(row["employee_id"]))) for row in rows]
-    buffer = BytesIO()
-    pages[0].save(buffer, "PDF", save_all=True, append_images=pages[1:], resolution=150)
-    return buffer.getvalue()
+    return _image_pages_pdf(
+        _person_page(month, row, attendance["dates"], by_id.get(int(row["employee_id"]))) for row in rows
+    )
 
 
 WEEKLY_LEGAL_LIMIT_HOURS = 45
@@ -625,38 +695,91 @@ def program_days(month: str, entries, employee_id: int) -> list[dict[str, str]]:
     return result
 
 
-def _program_page(month: str, name: str, days: list[dict[str, str]]):
+def _wrapped_pdf_lines(draw, value: str, font, width: int) -> list[str]:
+    lines = []
+    for paragraph in value.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not paragraph:
+            lines.append("")
+        while paragraph:
+            if draw.textlength(paragraph, font=font) <= width:
+                lines.append(paragraph)
+                break
+            low, high = 1, len(paragraph)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if draw.textlength(paragraph[:middle], font=font) <= width:
+                    low = middle
+                else:
+                    high = middle - 1
+            space = paragraph.rfind(" ", 0, low)
+            if space > 0:
+                low = space + 1
+            lines.append(paragraph[:low])
+            paragraph = paragraph[low:]
+    return lines
+
+
+def _program_pages(month: str, name: str, days: list[dict[str, str]]):
     width, height = 1240, 1754
-    page = Image.new("RGB", (width, height), "white")
-    draw = ImageDraw.Draw(page)
     year, month_number = map(int, month.split("-"))
     margin = 80
-    draw.text((margin, 60), "KİŞİSEL VARDİYA PROGRAMI", font=_font(38, True), fill="#1F2A37")
-    draw.text((margin, 112), f"{scheduling.MONTH_NAMES[month_number - 1]} {year}", font=_font(28, True), fill="#3B4A5A")
-    draw.text((margin, 156), name, font=_font(32, True), fill="#0B5394")
-    top, row_h = 215, 44
+    top, min_row_h, line_h = 215, 44, 26
     widths = (110, 190, 520, width - 2 * margin - 820)
     headers = ("Tarih", "Gün", "Vardiya", "Not")
-    x = margin
-    for header, column in zip(headers, widths):
-        draw.rectangle((x, top, x + column, top + row_h), fill="#DDEBF7", outline="#9AA5B1")
-        draw.text((x + 10, top + row_h / 2), header, font=_font(22, True), fill="#1F2A37", anchor="lm")
-        x += column
     body = _font(21)
-    for index, item in enumerate(days):
-        y = top + row_h * (index + 1)
-        fill = scheduling.ATTENDANCE_CATEGORY_COLORS[item["category"]]
-        values = (item["date"][8:] + "." + item["date"][5:7], item["weekday"], item["text"] or "—", item["note"])
+
+    def new_page(continued):
+        image = Image.new("RGB", (width, height), "white")
+        painter = ImageDraw.Draw(image)
+        title = "KİŞİSEL VARDİYA PROGRAMI" + (" · DEVAM" if continued else "")
+        painter.text((margin, 60), title, font=_font(38, True), fill="#1F2A37")
+        painter.text((margin, 112), f"{scheduling.MONTH_NAMES[month_number - 1]} {year}",
+                     font=_font(28, True), fill="#3B4A5A")
+        painter.text((margin, 156), name, font=_fit_font(painter, name, width - 2 * margin, 32), fill="#0B5394")
         x = margin
-        for value, column in zip(values, widths):
-            draw.rectangle((x, y, x + column, y + row_h), fill=fill, outline="#C3CCD5")
-            text = value
-            while text and draw.textlength(text, font=body) > column - 16:
-                text = text[:-2] + "…"
-            draw.text((x + 8, y + row_h / 2), text, font=body, fill="#1F2A37", anchor="lm")
+        for header, column in zip(headers, widths):
+            painter.rectangle((x, top, x + column, top + min_row_h), fill="#DDEBF7", outline="#9AA5B1")
+            painter.text((x + 10, top + min_row_h / 2), header, font=_font(22, True), fill="#1F2A37", anchor="lm")
             x += column
-    draw.text((margin, height - 70), f"Oluşturma: {datetime.now().strftime('%d.%m.%Y %H:%M')} · Vardiya Puantaj", font=_font(20), fill="#6B7785")
-    return page
+        painter.text((margin, height - 70), f"Oluşturma: {datetime.now().strftime('%d.%m.%Y %H:%M')} · Vardiya Puantaj",
+                     font=_font(20), fill="#6B7785")
+        return image, painter
+
+    page, draw = new_page(False)
+    y = top + min_row_h
+    bottom = height - 130
+    for item in days:
+        fill = scheduling.ATTENDANCE_CATEGORY_COLORS[item["category"]]
+        day = item["date"][8:] + "." + item["date"][5:7]
+        shift_lines = _wrapped_pdf_lines(draw, item["text"] or "—", body, widths[2] - 16)
+        note_lines = _wrapped_pdf_lines(draw, item["note"], body, widths[3] - 16)
+        lines = max(len(shift_lines), len(note_lines))
+        offset = 0
+        required = max(min_row_h, lines * line_h + 10) if lines > 1 else min_row_h
+        if required <= bottom - (top + min_row_h) and required > bottom - y:
+            yield page
+            page, draw = new_page(True)
+            y = top + min_row_h
+        while offset < lines:
+            available = bottom - y
+            if available < min_row_h:
+                yield page
+                page, draw = new_page(True)
+                y = top + min_row_h
+                available = bottom - y
+            count = min(lines - offset, max(1, (available - 10) // line_h))
+            row_h = max(min_row_h, count * line_h + 10) if count > 1 else min_row_h
+            x = margin
+            values = ([day], [item["weekday"]], shift_lines[offset:offset + count], note_lines[offset:offset + count])
+            for parts, column in zip(values, widths):
+                draw.rectangle((x, y, x + column, y + row_h), fill=fill, outline="#C3CCD5")
+                for index, text in enumerate(parts):
+                    center = y + row_h / 2 if len(parts) == 1 else y + 5 + line_h * (index + 0.5)
+                    draw.text((x + 8, center), text, font=body, fill="#1F2A37", anchor="lm")
+                x += column
+            y += row_h
+            offset += count
+    yield page
 
 
 def person_program_pdf(month: str, entries, staff: list[dict[str, Any]], employee_id: int | None = None) -> bytes:
@@ -665,7 +788,7 @@ def person_program_pdf(month: str, entries, staff: list[dict[str, Any]], employe
     people = [person for person in people if int(person["id"]) in planned]
     if not people:
         raise ValueError("Bu ay için vardiya planında seçilen personel yok.")
-    pages = [_program_page(month, person["name"], program_days(month, entries, int(person["id"]))) for person in people]
-    buffer = BytesIO()
-    pages[0].save(buffer, "PDF", save_all=True, append_images=pages[1:], resolution=150)
-    return buffer.getvalue()
+    return _image_pages_pdf(
+        [page] for person in people
+        for page in _program_pages(month, person["name"], program_days(month, entries, int(person["id"])))
+    )

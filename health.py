@@ -12,7 +12,7 @@ CLOUD_SYNC_ENV = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
 
 
 def cloud_sync_root(path: Any) -> str:
-    """Return the OneDrive root that contains ``path``, or "" when it is not synced."""
+    """Return a detected OneDrive root containing ``path``, without checking sync status."""
     try:
         target = Path(path).resolve()
     except (OSError, TypeError, ValueError):
@@ -66,6 +66,153 @@ def _orphan_rows(connection, table: str) -> int:
     ).fetchone()[0])
 
 
+def _integration_health(store) -> list[dict[str, Any]]:
+    connection = store.connection
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    results: list[dict[str, Any]] = []
+
+    mail_settings = None
+    mail_history: list[Any] = []
+    if "mail_delivery_settings" in tables:
+        mail_settings = connection.execute(
+            "SELECT enabled FROM mail_delivery_settings WHERE id=1"
+        ).fetchone()
+    if "mail_delivery_history" in tables:
+        mail_history = connection.execute(
+            "SELECT attempted_at,status FROM mail_delivery_history ORDER BY id DESC LIMIT 200"
+        ).fetchall()
+    last_mail_success = next(
+        (row["attempted_at"] for row in mail_history if row["status"] == "sent"), None
+    )
+    latest_mail = mail_history[0] if mail_history else None
+    mail_failures = sum(1 for row in mail_history if row["status"] != "sent")
+    if mail_settings is None:
+        mail_status = "unknown"
+        mail_message = "E-posta ayar kaydı bulunamadı; sağlayıcı bağlantısı doğrulanmadı."
+    elif not mail_settings["enabled"]:
+        mail_status = "info"
+        mail_message = "E-posta gönderimi kapalı; canlı bağlantı denetimi yapılmadı."
+    elif latest_mail is None:
+        mail_status = "unknown"
+        mail_message = "Kayıtlı teslim denemesi yok; SMTP bağlantısı doğrulanmadı."
+    elif latest_mail["status"] == "sent":
+        mail_status = "ok"
+        mail_message = "Son kayıtlı gönderim denemesi başarılı; alıcıya teslim doğrulanmış değildir."
+    else:
+        mail_status = "error" if latest_mail["status"] in {"failed", "partial"} else "warning"
+        mail_message = "Son kayıtlı gönderim denemesi tamamlanmadı; hata ayrıntısı gizlilik için gösterilmez."
+    results.append({
+        "id": "email-delivery",
+        "name": "E-posta gönderim kayıtları",
+        "status": mail_status,
+        "message": mail_message,
+        "last_attempt_at": latest_mail["attempted_at"] if latest_mail else None,
+        "last_success_at": last_mail_success,
+        "non_successful_attempts_in_last_200": mail_failures,
+        "history_limit": 200,
+        "latency_measured": False,
+    })
+
+    try:
+        saved_pdks = store._setting("pdks_records", {})
+    except (TypeError, json.JSONDecodeError):
+        saved_pdks = None
+    pdks_sources = []
+    malformed_pdks = not isinstance(saved_pdks, dict)
+    if isinstance(saved_pdks, dict):
+        for month, item in saved_pdks.items():
+            if not isinstance(item, dict):
+                malformed_pdks = True
+                continue
+            records = item.get("records")
+            source_health = item.get("source_health")
+            counts = source_health.get("counts", {}) if isinstance(source_health, dict) else {}
+            counts = counts if isinstance(counts, dict) else {}
+            clean_counts = {
+                key: value for key, value in counts.items()
+                if key in {"duplicate", "missing", "midnight"}
+                and isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            }
+            imported_at = item.get("imported_at") if isinstance(item.get("imported_at"), str) else ""
+            try:
+                imported_timestamp = datetime.fromisoformat(imported_at).timestamp()
+            except (ValueError, OSError, OverflowError):
+                imported_timestamp = None
+            pdks_sources.append({
+                "month": str(month),
+                "imported_at": imported_at,
+                "imported_timestamp": imported_timestamp,
+                "record_count": len(records) if isinstance(records, list) else None,
+                "findings": clean_counts,
+                "health_complete": isinstance(records, list) and set(clean_counts) == {"duplicate", "missing", "midnight"},
+            })
+    latest_pdks = max(
+        pdks_sources, key=lambda item: (item["imported_timestamp"] is not None,
+                                       item["imported_timestamp"] or 0, item["month"]), default=None
+    )
+    unknown_pdks_order = malformed_pdks or any(item["imported_timestamp"] is None for item in pdks_sources)
+    unknown_time_findings = any(
+        item["imported_timestamp"] is None and any(item["findings"].values())
+        for item in pdks_sources
+    )
+    pdks_findings = sum(latest_pdks["findings"].values()) if latest_pdks else 0
+    results.append({
+        "id": "pdks-file-import",
+        "name": "PDKS dosya aktarımları",
+        "status": ("unknown" if latest_pdks is None else "warning" if pdks_findings or unknown_time_findings else
+                   "ok" if latest_pdks["health_complete"] and not unknown_pdks_order else "unknown"),
+        "message": (
+            "PDKS kayıtları okunamıyor; aktarım sağlığı doğrulanmadı."
+            if latest_pdks is None and malformed_pdks else
+            "Kayıtlı PDKS aktarımı yok; cihaz bağlantısı ve aktarım sağlığı doğrulanmadı."
+            if latest_pdks is None else
+            "Zamanı okunamayan bir aktarımda kaynak uyarıları var; en son aktarım doğrulanmadı."
+            if unknown_time_findings else
+            "Seçilen aktarımda kaynak uyarıları var." if pdks_findings else
+            "Bazı aktarım kayıtları veya zamanları okunamadı; en son aktarım doğrulanmadı."
+            if unknown_pdks_order else
+            "Son aktarımın kaynak inceleme bilgileri eksik; aktarım sağlığı doğrulanmadı."
+            if not latest_pdks["health_complete"] else
+            "Son kayıtlı dosya aktarımında kaynak uyarısı görünmüyor; cihaz bağlantısı doğrulanmış değildir."
+        ),
+        "last_attempt_at": latest_pdks["imported_at"] or None if latest_pdks else None,
+        "last_success_at": (latest_pdks["imported_at"] or None
+                            if latest_pdks and latest_pdks["health_complete"]
+                            and not pdks_findings and not unknown_pdks_order else None),
+        "month": latest_pdks["month"] if latest_pdks else None,
+        "record_count": latest_pdks["record_count"] if latest_pdks else None,
+        "findings": latest_pdks["findings"] if latest_pdks else {},
+        "latency_measured": False,
+    })
+
+    if "late_pdks_imports" in tables:
+        queue = connection.execute(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending, "
+            "MAX(imported_at) AS latest FROM late_pdks_imports"
+        ).fetchone()
+        total, pending = int(queue["total"] or 0), int(queue["pending"] or 0)
+        results.append({
+            "id": "pdks-late-review",
+            "name": "PDKS geç aktarım incelemesi",
+            "status": "warning" if pending else ("ok" if total else "info"),
+            "message": (
+                f"Yönetici incelemesi bekleyen {pending} kayıt var."
+                if pending else "Bekleyen inceleme yok." if total else
+                "Henüz geç aktarım inceleme kaydı yok."
+            ),
+            "last_attempt_at": queue["latest"],
+            "last_success_at": None,
+            "pending_count": pending,
+            "latency_measured": False,
+        })
+    return results
+
+
 def check(store) -> dict[str, Any]:
     connection = store.connection
     issues: list[dict[str, Any]] = []
@@ -92,6 +239,7 @@ def check(store) -> dict[str, Any]:
     if duplicates:
         issues.append(_issue("duplicate-names", "warning", f"Aynı adı taşıyan personel kayıtları: {', '.join(duplicates[:5])}. Birini yeniden adlandırın veya silin.", len(duplicates)))
     backups = store.backups()
+    mirror = store.backup_mirror_folder()
     if not backups:
         issues.append(_issue("no-backup", "warning", "Henüz hiç yedek alınmamış. Arşiv › Yedekler bölümünden yedek alın.", 1, True))
     else:
@@ -99,8 +247,32 @@ def check(store) -> dict[str, Any]:
         age = (datetime.now(timezone.utc) - latest).days
         if age > 7:
             issues.append(_issue("old-backup", "warning", f"Son yedek {age} gün önce alınmış.", 1, True))
+        if mirror:
+            mirror_backup = Path(mirror) / backups[0]["id"]
+            try:
+                mirror_valid = mirror_backup.is_file() and (
+                    mirror_backup.stat().st_size == backups[0]["size_bytes"]
+                )
+                if mirror_valid and backups[0]["template_count"] is not None:
+                    mirror_templates = store._template_backup_path(mirror_backup)
+                    mirror_valid = mirror_templates.is_dir() and sum(
+                        1 for item in mirror_templates.iterdir()
+                        if item.is_file() and item.suffix.lower() == ".xlsx"
+                    ) == backups[0]["template_count"]
+            except OSError:
+                mirror_valid = False
+            if not mirror_valid:
+                issues.append(_issue(
+                    "backup-mirror", "warning",
+                    "En son yerel yedeğin kopyası eksik veya güncel değil.",
+                ))
+            else:
+                issues.append(_issue(
+                    "backup-mirror-unverified", "info",
+                    "Yedek kopyasında yalnız dosya boyutu ve varsa şablon sayısı kontrol edildi; "
+                    "içerik veya bulut eşitlemesi doğrulanmadı. İçerik için Yedekler'de Kopyayı karşılaştır'ı kullanın.",
+                ))
     synced = cloud_sync_root(store.path)
-    mirror = store.backup_mirror_folder()
     if synced:
         # Inspect names only; a similar filename is not proof of a sync conflict.
         stem = store.path.stem.casefold()
@@ -117,7 +289,7 @@ def check(store) -> dict[str, Any]:
     if synced and (not mirror or cloud_sync_root(mirror)):
         issues.append(_issue(
             "cloud-sync", "info",
-            f"Veritabanı OneDrive ile eşitlenen klasörde ({synced}). Uygulama açıkken OneDrive dosyayı eşitlerse "
+            f"Veritabanı OneDrive klasörü olarak algılanan konumda ({synced}); bulut eşitlemesi doğrulanmadı. Uygulama açıkken OneDrive dosyayı eşitlerse "
             "çakışma kopyaları oluşabilir. Arşiv › Yedekler › Yedek kopya klasörü bölümünden OneDrive dışında "
             "bir klasör seçerek yedeklerin ikinci kopyasını alın. Veritabanı kilidi tek başına eşitleme "
             "hatası anlamına gelmez; aynı veriyi başka bir açık uygulamanın kullanıp kullanmadığını kontrol edin.",
@@ -127,9 +299,11 @@ def check(store) -> dict[str, Any]:
     return {
         "status": level,
         "issues": issues,
+        "last_backup": backups[0] if backups else None,
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "people": len(names),
         "size_bytes": store.path.stat().st_size if store.path.exists() else 0,
+        "integrations": _integration_health(store),
     }
 
 

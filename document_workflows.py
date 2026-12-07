@@ -413,7 +413,7 @@ def _neutral_status_form(person_name, day, code, description, title="", event_ti
     return output.getvalue()
 
 
-def create_documents_batch_result(handler, store, payload):
+def create_documents_batch_result(handler, store, payload, progress_callback=None):
     if not _admin_required(handler, store):
         return None
     if not isinstance(payload, dict) or not {"cells", "templates", "section", "description"} <= set(payload) <= {
@@ -455,7 +455,7 @@ def create_documents_batch_result(handler, store, payload):
     prepared = []
     total_bytes = 0
     failures = []
-    for cell in cells:
+    for index, cell in enumerate(cells, 1):
         employee_id, day, code = cell["employee_id"], cell["date"], cell["code"]
         try:
             if employee_id not in people:
@@ -505,6 +505,8 @@ def create_documents_batch_result(handler, store, payload):
                 "code": code,
                 "reason": str(exc),
             })
+            if progress_callback is not None:
+                progress_callback(index, len(cells))
             continue
         total_bytes += len(content)
         prepared.append({
@@ -523,7 +525,10 @@ def create_documents_batch_result(handler, store, payload):
             "internal_note": internal_note,
             "revisions": _fingerprints(handler, store, [day]),
         })
+        if progress_callback is not None:
+            progress_callback(index, len(cells))
     if prepared:
+        batch_id = secrets.token_hex(16)
         now = _now()
         _snapshot_before_change(store)
         with store.connection:
@@ -553,7 +558,7 @@ def create_documents_batch_result(handler, store, payload):
                     f"Form taslağı oluşturuldu: {item['employee']['name']} · {item['day']}",
                     {
                         "document_id": item["id"], "employee_id": item["employee"]["id"],
-                        "date": item["day"], "code": item["code"],
+                        "date": item["day"], "code": item["code"], "batch_id": batch_id,
                     },
                 )
         rows = store.connection.execute(
@@ -568,6 +573,33 @@ def create_documents_batch_result(handler, store, payload):
     else:
         documents = []
     return {"documents": documents, "failures": failures}
+
+
+def stream_documents_batch_result(handler, store, payload):
+    if not _admin_required(handler, store):
+        return
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+
+    def emit(event):
+        handler.wfile.write(json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n")
+        handler.wfile.flush()
+
+    try:
+        result = create_documents_batch_result(
+            handler, store, payload,
+            progress_callback=lambda completed, total: emit({
+                "type": "progress", "completed": completed, "total": total,
+            }),
+        )
+    except ValueError as exc:
+        emit({"type": "error", "error": str(exc)})
+        return
+    emit({"type": "result", "result": result})
 
 
 def create_documents_batch(handler, store, payload):
@@ -719,6 +751,30 @@ def _advance_status(current, requested):
     return requested
 
 
+def _document_status(row, requested):
+    if row is None:
+        raise ValueError("Belge bulunamadı.")
+    if requested == "signed" and any(
+        signer["status"] != "signed" for signer in json.loads(row["signers"])
+    ):
+        raise ValueError("Belgenin tamamlanması için tüm imzacıların imzası tamamlanmalıdır.")
+    return _advance_status(row["status"], requested)
+
+
+def _document_signer(row, payload):
+    if row is None:
+        raise ValueError("Belge bulunamadı.")
+    if row["status"] == "draft":
+        raise ValueError("İmzacı imzaları yalnız belge yazdırıldı olarak işaretlendikten sonra kaydedilebilir.")
+    signers = json.loads(row["signers"])
+    signer = next((item for item in signers if item["id"] == payload["signer_id"]), None)
+    if signer is None:
+        raise ValueError("İmzacı bulunamadı.")
+    if row["status"] == "signed" and payload["status"] != signer["status"]:
+        raise ValueError("Tamamlanan belgenin imzacı durumu değiştirilemez.")
+    return signers, signer
+
+
 def _safe_filename(value):
     if not isinstance(value, str) or len(value) > 120 or Path(value).name != value \
             or "/" in value or "\\" in value:
@@ -816,6 +872,8 @@ def _calendar_row_key(entry, legacy_counts):
 
 
 def _share_snapshot(store, employee_id, month, published, *, calendar=False):
+    if type(employee_id) is not int or not 1 <= employee_id < 2**53:
+        raise ValueError("Personel kimliği güvenle okunamıyor; işlem yapılmadı.")
     if not isinstance(published, dict) or not isinstance(published.get("entries"), list):
         raise ValueError("Bu ay için yayımlanmış vardiya planı bulunamadı.")
     person = next((item for item in store.people() if item["id"] == employee_id), None)
@@ -1037,6 +1095,11 @@ def create_share(handler, store, payload):
                 json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
                 expires.isoformat(), now.isoformat(),
             ),
+        )
+        store.record_change(
+            "document.share_created", "Vardiya paylaşımı oluşturuldu",
+            {"share_id": share_id, "employee_id": employee_id, "month": month,
+             "previous_status": None, "status": "not_revoked"},
         )
     return {
         "id": share_id,
@@ -1613,6 +1676,11 @@ def handle_get(handler, path, query):
             kind = query.get("kind", [None])[0]
             handler._json({"inspection": _inspect_backup(store, backup_id, month, kind)})
             return True
+        if path == prefix + "backup-rehearsal-history":
+            if not _admin_required(handler, store):
+                return True
+            handler._json({"history": backup_rehearsal_history(store)})
+            return True
         if path == prefix + "templates":
             handler._json({"forms": forms.list_templates(store.connection)})
             return True
@@ -1661,8 +1729,26 @@ def handle_get(handler, path, query):
     return False
 
 
+def backup_rehearsal_history(store):
+    history = store._setting("backup_rehearsal_history", [])
+    if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
+        raise ValueError("Yedek prova geçmişi geçersiz; mevcut kayıt korunuyor.")
+    return history
+
+
+def save_backup_rehearsal_history(store, result):
+    sample = {key: result[key] for key in (
+        "backup_id", "checks", "templates_restored", "started_at", "completed_at",
+        "recovery_time_seconds", "backup_age_seconds",
+    )}
+    with store.connection:
+        store.connection.execute("BEGIN IMMEDIATE")
+        history = backup_rehearsal_history(store)
+        store._write_setting("backup_rehearsal_history", (history + [sample])[-20:])
+
+
 def rehearse_backup(store, backup_id, export, *, periods=None):
-    from storage import Store
+    from storage import Store, ensure_disk_space
 
     if periods is None:
         periods = {}
@@ -1672,16 +1758,28 @@ def rehearse_backup(store, backup_id, export, *, periods=None):
     original = store._backup_path(backup_id)
     if not original.is_file() or original.stat().st_size > 500_000_000:
         raise ValueError("Yedek bulunamadı veya 500 MB sınırını aşıyor.")
+    templates = store._template_backup_path(original)
+    template_bytes = sum(item.stat().st_size for item in templates.iterdir() if item.is_file()) \
+        if templates.is_dir() else 0
+    ensure_disk_space(
+        tempfile.gettempdir(),
+        original.stat().st_size + template_bytes + 1024 * 1024,
+        "Yedek provası",
+    )
+    started_at = datetime.now(timezone.utc)
+    backup_created_at = datetime.fromisoformat(store._backup_metadata(original)["created_at"])
+    elapsed_since_mtime = (started_at - backup_created_at).total_seconds()
+    backup_age_seconds = round(elapsed_since_mtime, 3) if elapsed_since_mtime >= 0 else None
+    started_monotonic = time.monotonic()
+    checks = {}
     with tempfile.TemporaryDirectory(prefix="vp-restore-rehearsal-") as directory:
         with Store(Path(directory) / "rehearsal.sqlite3") as isolated:
             isolated.backup_directory.mkdir(exist_ok=True)
             staged = isolated._backup_path(backup_id)
             shutil.copyfile(original, staged)
-            templates = store._template_backup_path(original)
             if templates.is_dir():
                 isolated._copy_templates(templates, isolated._template_backup_path(staged))
             isolated.restore_backup(backup_id)
-            checks = {}
             with scheduling.restored_workbook_settings(
                 isolated.template_directory, isolated.schedule_sections(), isolated.custom_holidays(),
             ):
@@ -1721,7 +1819,15 @@ def rehearse_backup(store, backup_id, export, *, periods=None):
                         checks[kind] = {"month": month, "records": records, "sheets": len(workbook.sheetnames)}
                     finally:
                         workbook.close()
-            return {"backup_id": backup_id, "checks": checks, "templates_restored": templates.is_dir()}
+    return {
+        "backup_id": backup_id,
+        "checks": checks,
+        "templates_restored": templates.is_dir(),
+        "started_at": started_at.isoformat(timespec="seconds"),
+        "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "recovery_time_seconds": round(time.monotonic() - started_monotonic, 3),
+        "backup_age_seconds": backup_age_seconds,
+    }
 
 
 def handle_write(handler, method, path):
@@ -1732,14 +1838,26 @@ def handle_write(handler, method, path):
         from storage import Store
 
         payload = handler._read_json(8192)
-        if (not isinstance(payload, dict) or set(payload) not in ({"id"}, {"id", "periods"})
-                or ("periods" in payload and not isinstance(payload["periods"], dict))):
+        if (not isinstance(payload, dict) or "id" not in payload
+                or set(payload) - {"id", "periods", "record_history"}
+                or ("periods" in payload and not isinstance(payload["periods"], dict))
+                or ("record_history" in payload and type(payload["record_history"]) is not bool)):
             raise ValueError("Yedek provası seçimi geçersiz.")
         with Store(handler.server.data_path) as store:
             if _admin_required(handler, store):
-                handler._json({"rehearsal": rehearse_backup(
+                result = rehearse_backup(
                     store, payload["id"], handler._export_workbook, periods=payload.get("periods"),
-                )})
+                )
+                if payload.get("record_history"):
+                    try:
+                        save_backup_rehearsal_history(store, result)
+                    except (sqlite3.Error, OSError, ValueError, TypeError):
+                        result["history_error"] = (
+                            "Prova tamamlandı ancak geçmiş kaydedilemedi. Kayıt ve disk durumunu kontrol edin."
+                        )
+                    else:
+                        result["history_saved"] = True
+                handler._json({"rehearsal": result})
         return True
     with handler._store() as store:
         if method == "PUT" and path == prefix + "retention":
@@ -1753,30 +1871,38 @@ def handle_write(handler, method, path):
                 type(retention_days) is not int or not 1 <= retention_days <= MAX_RETENTION_DAYS
             ):
                 raise ValueError(f"Saklama süresi 1-{MAX_RETENTION_DAYS} gün arasında olmalı veya kaldırılmalıdır.")
-            previous = store.connection.execute(
-                "SELECT retention_days FROM workflow_retention_policy WHERE id=1"
-            ).fetchone()
-            previous_days = previous["retention_days"] if previous is not None else None
+            with store.connection:
+                store.connection.execute("BEGIN IMMEDIATE")
+                previous = store.connection.execute(
+                    "SELECT retention_days FROM workflow_retention_policy WHERE id=1"
+                ).fetchone()
+                previous_days = previous["retention_days"] if previous is not None else None
             if previous_days != retention_days:
                 _snapshot_before_change(store)
-                now = _now()
                 with store.connection:
-                    if retention_days is None:
-                        store.connection.execute("DELETE FROM workflow_retention_policy WHERE id=1")
-                        summary = "Belge saklama süresi kaldırıldı; kayıtlar korundu."
-                    else:
-                        store.connection.execute(
-                            """INSERT INTO workflow_retention_policy (id,retention_days,updated_at)
-                               VALUES (1,?,?)
-                               ON CONFLICT(id) DO UPDATE SET
-                                   retention_days=excluded.retention_days,
-                                   updated_at=excluded.updated_at""",
-                            (retention_days, now),
-                        )
-                        summary = f"Belge saklama süresi {retention_days} gün olarak belirlendi."
-                    store.record_change("document.retention_policy_changed", summary, {
-                        "retention_days": retention_days,
-                    })
+                    store.connection.execute("BEGIN IMMEDIATE")
+                    previous = store.connection.execute(
+                        "SELECT retention_days FROM workflow_retention_policy WHERE id=1"
+                    ).fetchone()
+                    previous_days = previous["retention_days"] if previous is not None else None
+                    if previous_days != retention_days:
+                        if retention_days is None:
+                            store.connection.execute("DELETE FROM workflow_retention_policy WHERE id=1")
+                            summary = "Belge saklama süresi kaldırıldı; kayıtlar korundu."
+                        else:
+                            store.connection.execute(
+                                """INSERT INTO workflow_retention_policy (id,retention_days,updated_at)
+                                   VALUES (1,?,?)
+                                   ON CONFLICT(id) DO UPDATE SET
+                                       retention_days=excluded.retention_days,
+                                       updated_at=excluded.updated_at""",
+                                (retention_days, _now()),
+                            )
+                            summary = f"Belge saklama süresi {retention_days} gün olarak belirlendi."
+                        store.record_change("document.retention_policy_changed", summary, {
+                            "previous_retention_days": previous_days,
+                            "retention_days": retention_days,
+                        })
             handler._json(_retention_review(store))
             return True
         if method == "POST" and path == prefix + "calendar/save":
@@ -1803,6 +1929,9 @@ def handle_write(handler, method, path):
             result = create_documents_batch_result(handler, store, handler._read_json(2_000_000))
             if result is not None:
                 handler._json(result, 201)
+            return True
+        if method == "POST" and path == prefix + "documents/batch-progress":
+            stream_documents_batch_result(handler, store, handler._read_json(2_000_000))
             return True
         match = re.fullmatch(re.escape(prefix) + r"documents/([A-Za-z0-9_-]{1,64})/save", path)
         if method == "POST" and match:
@@ -1835,19 +1964,13 @@ def handle_write(handler, method, path):
             payload = handler._read_json()
             if set(payload) != {"status"}:
                 raise ValueError("Belge durumu geçersiz.")
-            row = store.connection.execute(
-                "SELECT status,signers,employee_id,person_name,exact_dates FROM workflow_documents WHERE id=?",
-                (match.group(1),),
-            ).fetchone()
-            if row is None:
-                raise ValueError("Belge bulunamadı.")
-            if payload["status"] == "signed" and any(
-                signer["status"] != "signed" for signer in json.loads(row["signers"])
-            ):
-                raise ValueError("Belgenin tamamlanması için tüm imzacıların imzası tamamlanmalıdır.")
-            status = _advance_status(row["status"], payload["status"])
+            query = "SELECT status,signers,employee_id,person_name,exact_dates FROM workflow_documents WHERE id=?"
+            _document_status(store.connection.execute(query, (match.group(1),)).fetchone(), payload["status"])
             _snapshot_before_change(store)
             with store.connection:
+                store.connection.execute("BEGIN IMMEDIATE")
+                row = store.connection.execute(query, (match.group(1),)).fetchone()
+                status = _document_status(row, payload["status"])
                 store.connection.execute(
                     "UPDATE workflow_documents SET status=?,updated_at=? WHERE id=?",
                     (status, _now(), match.group(1)),
@@ -1855,7 +1978,8 @@ def handle_write(handler, method, path):
                 store.record_change(
                     f"document.{status}",
                     f"Belge durumu: {row['person_name']} · {json.loads(row['exact_dates'])[0]} · {STATUS_LABELS[status]}",
-                    {"document_id": match.group(1), "employee_id": row["employee_id"]},
+                    {"document_id": match.group(1), "employee_id": row["employee_id"],
+                     "previous_status": row["status"], "status": status},
                 )
             handler._json({"id": match.group(1), "status": status, "status_label": STATUS_LABELS[status]})
             return True
@@ -1868,24 +1992,26 @@ def handle_write(handler, method, path):
                     or not isinstance(payload["signer_id"], str) \
                     or payload["status"] not in ("pending", "signed"):
                 raise ValueError("İmzacı durumu geçersiz.")
-            row = store.connection.execute(
-                "SELECT status,signers,employee_id,person_name,exact_dates FROM workflow_documents WHERE id=?",
-                (match.group(1),),
-            ).fetchone()
-            if row is None:
-                raise ValueError("Belge bulunamadı.")
-            if row["status"] == "draft":
-                raise ValueError("İmzacı imzaları yalnız belge yazdırıldı olarak işaretlendikten sonra kaydedilebilir.")
-            signers = json.loads(row["signers"])
-            signer = next((item for item in signers if item["id"] == payload["signer_id"]), None)
-            if signer is None:
-                raise ValueError("İmzacı bulunamadı.")
-            if row["status"] == "signed" and payload["status"] != signer["status"]:
-                raise ValueError("Tamamlanan belgenin imzacı durumu değiştirilemez.")
-            if signer["status"] != payload["status"]:
-                signer["status"] = payload["status"]
-                _snapshot_before_change(store)
+            query = "SELECT status,signers,employee_id,person_name,exact_dates FROM workflow_documents WHERE id=?"
+            signers, signer = _document_signer(
+                store.connection.execute(query, (match.group(1),)).fetchone(), payload
+            )
+            if signer["status"] == payload["status"]:
                 with store.connection:
+                    store.connection.execute("BEGIN IMMEDIATE")
+                    row = store.connection.execute(query, (match.group(1),)).fetchone()
+                    signers, signer = _document_signer(row, payload)
+                if signer["status"] == payload["status"]:
+                    handler._json({"id": match.group(1), "signers": signers})
+                    return True
+            _snapshot_before_change(store)
+            with store.connection:
+                store.connection.execute("BEGIN IMMEDIATE")
+                row = store.connection.execute(query, (match.group(1),)).fetchone()
+                signers, signer = _document_signer(row, payload)
+                if signer["status"] != payload["status"]:
+                    previous_status = signer["status"]
+                    signer["status"] = payload["status"]
                     store.connection.execute(
                         "UPDATE workflow_documents SET signers=?,updated_at=? WHERE id=?",
                         (json.dumps(signers, ensure_ascii=False), _now(), match.group(1)),
@@ -1893,7 +2019,9 @@ def handle_write(handler, method, path):
                     store.record_change(
                         "document.signer_signed" if payload["status"] == "signed" else "document.signer_reopened",
                         f"İmzacı durumu: {signer['name']} · {json.loads(row['exact_dates'])[0]}",
-                        {"document_id": match.group(1), "employee_id": row["employee_id"]},
+                        {"document_id": match.group(1), "employee_id": row["employee_id"],
+                         "signer_id": payload["signer_id"], "previous_status": previous_status,
+                         "status": payload["status"]},
                     )
             handler._json({"id": match.group(1), "signers": signers})
             return True
@@ -1911,17 +2039,31 @@ def handle_write(handler, method, path):
             if set(payload) != {"status"}:
                 raise ValueError("Ek dosya durumu geçersiz.")
             row = store.connection.execute(
-                "SELECT status FROM workflow_attachments WHERE id=?", (match.group(1),)
+                "SELECT status,document_id FROM workflow_attachments WHERE id=?", (match.group(1),)
             ).fetchone()
             if row is None:
                 raise ValueError("Ek dosyası bulunamadı.")
-            status = _advance_status(row["status"], payload["status"])
+            _advance_status(row["status"], payload["status"])
             _snapshot_before_change(store)
             with store.connection:
+                store.connection.execute("BEGIN IMMEDIATE")
+                row = store.connection.execute(
+                    "SELECT status,document_id FROM workflow_attachments WHERE id=?", (match.group(1),)
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Ek dosyası bulunamadı.")
+                status = _advance_status(row["status"], payload["status"])
                 store.connection.execute(
                     "UPDATE workflow_attachments SET status=?,updated_at=? WHERE id=?",
                     (status, _now(), match.group(1)),
                 )
+                if status != row["status"]:
+                    store.record_change(
+                        "document.attachment_status",
+                        f"Belge eki durumu: {STATUS_LABELS[status]}",
+                        {"document_id": row["document_id"], "attachment_id": match.group(1),
+                         "previous_status": row["status"], "status": status},
+                    )
             handler._json({"id": match.group(1), "status": status, "status_label": STATUS_LABELS[status]})
             return True
         match = re.fullmatch(re.escape(prefix) + r"shares/([A-Za-z0-9_-]{1,64})/revoke", path)
@@ -1939,6 +2081,14 @@ def handle_write(handler, method, path):
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("Etkin paylaşım bulunamadı.")
+                row = store.connection.execute(
+                    "SELECT employee_id,month FROM workflow_shares WHERE id=?", (match.group(1),)
+                ).fetchone()
+                store.record_change(
+                    "document.share_revoked", "Vardiya paylaşımı iptal edildi",
+                    {"share_id": match.group(1), "employee_id": row["employee_id"], "month": row["month"],
+                     "previous_status": "not_revoked", "status": "revoked"},
+                )
             handler._json({"id": match.group(1), "revoked_at": now})
             return True
     return False

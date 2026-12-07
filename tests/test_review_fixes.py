@@ -120,6 +120,124 @@ class LocalApiGuardTests(unittest.TestCase):
             "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}, {"name": "X"})
         self.assertEqual(status, 403)
 
+    def test_rejection_waits_for_delayed_body_without_accepting_request(self):
+        import http.client
+        import json
+        import threading
+
+        checked, responding = threading.Event(), threading.Event()
+        original = self.server.RequestHandlerClass
+
+        class ObservedHandler(original):
+            def _request_origin_error(self, method, path):
+                result = super()._request_origin_error(method, path)
+                checked.set()
+                return result
+
+            def _send(self, *args, **kwargs):
+                responding.set()
+                return super()._send(*args, **kwargs)
+
+        self.server.RequestHandlerClass = ObservedHandler
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        body = b'{"name":"Rejected"}'
+        try:
+            connection.putrequest("POST", "/api/people")
+            connection.putheader("Origin", "http://evil.example")
+            connection.putheader("Content-Type", "application/json")
+            connection.putheader("Content-Length", str(len(body)))
+            connection.endheaders()
+            self.assertTrue(checked.wait(2))
+            self.assertFalse(responding.wait(0.1), "Response started before the delayed body arrived")
+            connection.send(body)
+            response = connection.getresponse()
+            self.assertEqual(response.status, 403)
+            response.read()
+        finally:
+            connection.close()
+        status, content = self.send("GET", "/api/people", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content)["people"], [])
+
+    def test_read_only_rejection_waits_for_delayed_body_without_writing(self):
+        import http.client
+        import json
+        import threading
+        from unittest.mock import patch
+
+        checked, responding = threading.Event(), threading.Event()
+        original = self.server.RequestHandlerClass
+
+        class ObservedHandler(original):
+            def _send(self, *args, **kwargs):
+                responding.set()
+                return super()._send(*args, **kwargs)
+
+        def lock_status():
+            checked.set()
+            return {"read_only": True, "holder": {"user": "Test", "host": "Test"}}
+
+        self.server.RequestHandlerClass = ObservedHandler
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        body = b'{"name":"Rejected"}'
+        try:
+            with patch.object(self.server.lock, "status", side_effect=lock_status):
+                connection.putrequest("POST", "/api/people")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(body)))
+                connection.endheaders()
+                self.assertTrue(checked.wait(2))
+                self.assertFalse(responding.wait(0.1), "Response started before the delayed body arrived")
+                connection.send(body)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 423)
+                response.read()
+        finally:
+            connection.close()
+        status, content = self.send("GET", "/api/people", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content)["people"], [])
+
+    def test_read_only_rejection_with_incomplete_body_has_bounded_wait(self):
+        import http.client
+        import time
+        from unittest.mock import patch
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        try:
+            with patch.object(self.server.lock, "status", return_value={
+                "read_only": True, "holder": {"user": "Test", "host": "Test"},
+            }):
+                connection.putrequest("POST", "/api/people")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", "2")
+                started = time.monotonic()
+                connection.endheaders()
+                response = connection.getresponse()
+                self.assertEqual(response.status, 423)
+                self.assertLess(time.monotonic() - started, 3)
+                response.read()
+        finally:
+            connection.close()
+
+    def test_rejected_missing_body_has_bounded_wait(self):
+        import http.client
+        import time
+
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        try:
+            connection.putrequest("POST", "/api/people")
+            connection.putheader("Origin", "http://evil.example")
+            connection.putheader("Content-Length", "2")
+            started = time.monotonic()
+            connection.endheaders()
+            response = connection.getresponse()
+            self.assertEqual(response.status, 403)
+            self.assertLess(time.monotonic() - started, 3)
+            response.read()
+        finally:
+            connection.close()
+
     def test_browser_form_post_is_rejected(self):
         status, _ = self.send("POST", "/api/people", {
             "Content-Type": "text/plain", "Origin": f"http://localhost:{self.port}"}, b'{"name": "X"}')
@@ -219,6 +337,7 @@ class CloudSyncNoticeTests(unittest.TestCase):
                 notice = [item for item in result["issues"] if item["code"] == "cloud-sync"]
                 self.assertEqual([item["level"] for item in notice], ["info"])
                 self.assertFalse(notice[0]["repairable"])
+                self.assertIn("bulut eşitlemesi doğrulanmadı", notice[0]["message"])
                 self.assertEqual(result["status"], "warning")  # no-backup warning only
                 store.save_backup_mirror_folder(str(synced / "Yedek"))
                 self.assertTrue(any(item["code"] == "cloud-sync" for item in health.check(store)["issues"]))

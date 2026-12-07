@@ -235,27 +235,47 @@ function weekStarts(month) {
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
-  const contentType = response.headers.get("content-type") || "";
-  const result = contentType.includes("application/json") ? await response.json() : await response.blob();
-  if (!response.ok) {
-    const message = result.error || `İstek başarısız (${response.status}).`;
-    const correction = errorCorrection(message);
-    const trace = result.operation_id ? ` (Hata kodu ${result.error_code}; işlem ${result.operation_id})` : "";
-    const error = new Error(`${message}${trace}${correction ? ` Düzeltme önerisi: ${correction}` : ""}`);
-    error.errorCode = result.error_code || "";
-    error.operationId = result.operation_id || "";
-    if (response.status === 409 && Array.isArray(result.schedule_conflicts)) {
-      error.scheduleConflicts = result.schedule_conflicts;
-    }
-    if (response.status === 409 && Array.isArray(result.attendance_conflicts)) {
-      error.attendanceConflicts = result.attendance_conflicts;
+  let response, result;
+  try {
+    response = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+      vpAwaitResponseBody: true,
+    });
+    const contentType = response.headers.get("content-type") || "";
+    result = contentType.includes("application/json") ? await response.json() : await response.blob();
+  } catch (error) {
+    const method = String(options.method || "GET").toUpperCase();
+    if (!options.vpPreview && (error instanceof TypeError || error instanceof SyntaxError)
+        && ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+        && (!response || response.ok || response.status >= 500)) {
+      throw new Error("Sunucu yanıtı alınamadı; işlem gerçekleşmiş olabilir. Veri durumu doğrulanamadı; yeniden denemeden önce ilgili kaydı kontrol edin.", { cause: error });
     }
     throw error;
   }
+  if (!response.ok) {
+    const errorData = result && typeof result === "object" && !Array.isArray(result) ? result : {};
+    const message = errorData.error || `İstek başarısız (${response.status}).`;
+    const uncertain = !options.vpPreview && response.status >= 500 &&
+      ["POST", "PUT", "PATCH", "DELETE"].includes(String(options.method || "GET").toUpperCase());
+    const correction = uncertain ? "" : errorCorrection(message);
+    const traceParts = [];
+    if (errorData.operation) traceParts.push(`İşlem: ${errorData.operation}`);
+    if (errorData.operation_id) traceParts.push(`Hata kodu ${errorData.error_code}; işlem ${errorData.operation_id}`);
+    const trace = traceParts.length ? ` (${traceParts.join("; ")})` : "";
+    const error = new Error(`${message}${trace}${uncertain ? " İşlem gerçekleşmiş olabilir. Veri durumu doğrulanamadı; yeniden denemeden önce ilgili kaydı kontrol edin." : ""}${correction ? ` Düzeltme önerisi: ${correction}` : ""}`);
+    error.httpStatus = response.status;
+    error.errorCode = errorData.error_code || "";
+    error.operationId = errorData.operation_id || "";
+    if (response.status === 409 && Array.isArray(errorData.schedule_conflicts)) {
+      error.scheduleConflicts = errorData.schedule_conflicts;
+    }
+    if (response.status === 409 && Array.isArray(errorData.attendance_conflicts)) {
+      error.attendanceConflicts = errorData.attendance_conflicts;
+    }
+    throw error;
+  }
+  response.vpShowSaved?.();
   return result;
 }
 
@@ -380,6 +400,72 @@ function setAttendanceDirty(dirty = true) {
   setButtonDisabled(el("#save-attendance"), !dirty, "Kaydetmek için henüz değişiklik yok.");
   el("#attendance-count").textContent = dirty ? "Kaydedilmemiş puantaj değişikliği" : `${state.attendance?.rows.length || 0} personel`;
   updateSaveState(dirty);
+}
+
+function initializeEditingPresence() {
+  const nodes = { schedule: el("#schedule-presence"), attendance: el("#attendance-presence") };
+  if (!nodes.schedule || !nodes.attendance) return;
+  if (!window.crypto?.getRandomValues) {
+    for (const node of Object.values(nodes)) {
+      node.hidden = false;
+      node.textContent = "Düzenleme bildirimi bu pencerede kullanılamıyor.";
+    }
+    return;
+  }
+  const client = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (value) => value.toString(16).padStart(2, "0")).join("");
+  let busy = false;
+  let lastContext = null;
+  async function refresh() {
+    if (busy) return;
+    const active = state.view === "schedule" || state.view === "attendance" ? state.view : null;
+    if (typeof accessState === "undefined" || !accessState.ready) {
+      Object.values(nodes).forEach((node) => { node.hidden = true; });
+      return;
+    }
+    if (!accessState.enabled || !accessState.user) {
+      Object.values(nodes).forEach((node) => {
+        node.hidden = false;
+        node.textContent = "Düzenleme bildirimi için kullanıcı oturumu gereklidir.";
+      });
+      return;
+    }
+    const canRead = (kind) => accessState.user.role === "viewer" || accessCan(`${kind}.read`);
+    const kind = active && canRead(active) ? active : lastContext?.kind;
+    if (!kind || !canRead(kind)) return;
+    const visible = active === kind && !document.hidden;
+    const month = visible ? (kind === "schedule" ? state.scheduleMonth : state.attendanceMonth) : lastContext?.month;
+    if (!month) return;
+    const editing = visible && accessCan(`${kind}.write`)
+      && (kind === "schedule" ? state.scheduleDirty : state.attendanceDirty);
+    busy = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const result = await request(`/api/${kind}/presence`, {
+        method: "POST", body: JSON.stringify({ client, month, editing }), signal: controller.signal,
+      });
+      lastContext = visible ? { kind, month } : null;
+      if (state.view !== kind || document.hidden
+          || month !== (kind === "schedule" ? state.scheduleMonth : state.attendanceMonth)) return;
+      const node = nodes[kind];
+      node.hidden = false;
+      node.textContent = !result.available ? "Düzenleme bildirimi kullanılamıyor."
+        : result.count ? `${month}: Bu sunucuda başka taslak bildirimi: ${result.names.length ? result.names.join(", ") : `${result.count} kullanıcı`}. Son 45 saniyelik bildirimler eksik olabilir.`
+          : `${month}: Bu sunucuda başka taslak bildirimi yok. Son 45 saniyelik bildirimler eksik olabilir.`;
+    } catch (error) {
+      if (state.view === kind && !document.hidden) {
+        nodes[kind].hidden = false;
+        nodes[kind].textContent = "Düzenleme bilgisi alınamadı; diğer kullanıcıların durumu bilinmiyor.";
+      }
+    } finally {
+      clearTimeout(timeout);
+      busy = false;
+    }
+  }
+  setInterval(refresh, 10000);
+  document.addEventListener("visibilitychange", refresh);
+  refresh();
 }
 
 function editSnapshot(kind) {
@@ -616,9 +702,10 @@ async function loadPeople() {
 function renderPersonSelectors() {
   const select = el("#existing-person");
   const selected = Number(select.value) || 0;
-  const active = state.people.filter((person) => person.active);
-  const passive = state.people.filter((person) => !person.active);
-  select.innerHTML = `<option value="">Personel seçin</option>${active.map((person) =>
+  const active = state.people.filter((person) => person.active && Number.isSafeInteger(person.id) && person.id > 0);
+  const passive = state.people.filter((person) => !person.active && Number.isSafeInteger(person.id) && person.id > 0);
+  const unsafe = state.people.some((person) => !Number.isSafeInteger(person.id) || person.id < 1);
+  select.innerHTML = `<option value="">Personel seçin</option>${unsafe ? '<option disabled>Bazı personel kimlikleri güvenle okunamıyor</option>' : ""}${active.map((person) =>
     `<option value="${person.id}">${escapeHtml(person.name)}</option>`).join("")}${passive.length
     ? `<optgroup label="Pasif personel (arşiv)">${passive.map((person) =>
       `<option value="${person.id}">${escapeHtml(person.name)}</option>`).join("")}</optgroup>` : ""}`;
@@ -626,43 +713,78 @@ function renderPersonSelectors() {
   updatePersonActions();
 }
 
+const personDeletionPending = new Set();
+const personDeletionUncertain = new Set();
+
 function updatePersonActions() {
-  const person = state.people.find((item) => item.id === Number(el("#existing-person").value));
+  const id = Number(el("#existing-person").value);
+  const person = Number.isSafeInteger(id) && id > 0 ? state.people.find((item) => item.id === id) : null;
   el("#deactivate-person").hidden = Boolean(person && !person.active);
   el("#deactivate-person").disabled = !person;
   el("#activate-person").hidden = !person || person.active;
-  el("#delete-person").disabled = !person;
+  el("#delete-person").disabled = !person || personDeletionPending.has(person.id) || personDeletionUncertain.has(person.id);
+}
+
+async function personDeletionRequest(personId, payload) {
+  const uncertain = "Silme sonucu doğrulanamadı; işlem gerçekleşmiş olabilir. Tekrarlamadan önce personel kaydını kontrol edip açık taslakları koruyarak ekranı yenileyin.";
+  let response, body;
+  try {
+    response = await fetch(`/api/people/${personId}/delete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      vpAwaitResponseBody: true,
+    });
+    body = await response.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)
+        || (response.ok && body.deleted !== personId)) throw new Error("Geçersiz silme yanıtı.");
+  } catch (cause) {
+    const error = new Error(uncertain, { cause });
+    error.resultUncertain = true;
+    throw error;
+  }
+  if (response.status >= 500) {
+    const error = new Error(`${body.error || "Silme isteği tamamlanamadı."} ${uncertain}`);
+    error.resultUncertain = true;
+    throw error;
+  }
+  return { response, body };
 }
 
 async function deleteSelectedPerson() {
   const personId = Number(el("#existing-person").value);
+  if (!Number.isSafeInteger(personId) || personId < 1) {
+    toast("Personel kimliği güvenle okunamadı; işlem yapılmadı.", true);
+    return;
+  }
   const person = state.people.find((item) => item.id === personId);
   if (!person) {
     toast("Önce silinecek personeli seçin.", true);
     return;
   }
+  if (personDeletionPending.has(personId) || personDeletionUncertain.has(personId)) {
+    toast("Personelin silme sonucu kontrol edilmeden işlem tekrarlanamaz.", true);
+    return;
+  }
   if (!window.confirm(`${person.name} kalıcı olarak silinsin mi? Bu işlem geri alınamaz.`)) return;
+  personDeletionPending.add(personId);
+  updatePersonActions();
   try {
-    let response = await fetch(`/api/people/${personId}/delete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force: false }),
-    });
-    let body = await response.json().catch(() => ({}));
+    let { response, body } = await personDeletionRequest(personId, { force: false });
     if (response.status === 409 && body.has_records) {
+      if (typeof body.name !== "string" || !body.records || typeof body.records !== "object"
+          || Array.isArray(body.records) || typeof body.confirmation !== "string" || !body.confirmation) {
+        throw new Error("Silme önizlemesi okunamadı; personel kaydını yenileyin.");
+      }
       const records = body.records || {};
       const labels = { schedule_months: "Vardiya ayı", attendance_months: "Puantaj ayı", events: "İzin/devamsızlık kaydı", openings: "Devir bakiyesi" };
       const details = Object.entries(records).filter(([, count]) => count)
         .map(([name, count]) => `• ${labels[name] || name}: ${count}`).join("\n");
-      if (!window.confirm(`${person.name} için kayıtlı veriler var:\n${details}\n\nPersonel ve bu kayıtları silinsin mi? Geçmiş ayların puantajı değişebilir. Kayıtları korumak için “Vazgeç” deyip “Pasife al”ı kullanın.`)) return;
-      response = await fetch(`/api/people/${personId}/delete`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ force: true }),
-      });
-      body = await response.json().catch(() => ({}));
+      if (!window.confirm(`${body.name} için kayıtlı veriler var:\n${details}\n\nPersonel ve bu kayıtları silinsin mi? Geçmiş ayların puantajı değişebilir. Kayıtları korumak için “Vazgeç” deyip “Pasife al”ı kullanın.`)) return;
+      ({ response, body } = await personDeletionRequest(personId, { force: true, confirmation: body.confirmation }));
     }
     if (!response.ok) throw new Error(body.error || "Personel silinemedi.");
+    response.vpShowSaved?.();
     state.people = state.people.filter((item) => item.id !== personId);
     el("#existing-person").value = "";
     renderPersonSelectors();
@@ -671,7 +793,11 @@ async function deleteSelectedPerson() {
     else if (state.schedule && !state.scheduleDirty) await loadSchedule();
     else renderSchedule();
   } catch (error) {
+    if (error.resultUncertain) personDeletionUncertain.add(personId);
     toast(error.message, true);
+  } finally {
+    personDeletionPending.delete(personId);
+    updatePersonActions();
   }
 }
 
@@ -912,8 +1038,7 @@ async function togglePresetHidden(id) {
   try {
     await persistQuickEntries(entries, base.hidden ? `“${preset.label}” paletten gizlendi.` : `“${preset.label}” yeniden gösteriliyor.`);
   } catch (error) {
-    const label = view === "attendance" ? "Puantaj" : view === "schedule" ? "Vardiya" : "Sayfa";
-    toast(`${label} yüklenemedi. ${friendlyErrorText(error.message)}`, true);
+    toast(`Hızlı giriş ayarı: ${error.message}`, true);
   }
 }
 
@@ -1403,13 +1528,22 @@ function copyPreviousMonth() {
   toast(`${filled} hücre önceki aydan dolduruldu${additions.length ? `, ${additions.length} satır eklendi` : ""}${skipped ? `; ${skipped} kişi için bölümde yer yok` : ""}. Kaydetmeyi unutmayın.`);
 }
 
-function suggestionFor(row, day) {
+function suggestionOptionsFor(row, day) {
+  const options = [];
+  const seen = new Set();
+  const add = (item) => {
+    if (!item || !PATTERN_KINDS.has(item.kind)) return;
+    const key = JSON.stringify(item);
+    if (seen.has(key)) return;
+    seen.add(key);
+    options.push(structuredClone(item));
+  };
   for (const offset of [-7, -14, -21, -28]) {
     const from = shiftDateKey(day, offset);
     const owner = from.startsWith(state.scheduleMonth) ? row : (state.neighborSchedules[from.slice(0, 7)]?.entries || [])
       .find((entry) => entry.employee_id === row.employee_id && entry.section === row.section);
     const item = owner?.days?.[from];
-    if (item && PATTERN_KINDS.has(item.kind)) return structuredClone(item);
+    add(item);
   }
   const counts = new Map();
   for (const [day, item] of Object.entries(row.days || {})) {
@@ -1417,26 +1551,124 @@ function suggestionFor(row, day) {
     const key = JSON.stringify(item);
     counts.set(key, (counts.get(key) || 0) + 1);
   }
-  const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
-  return best ? JSON.parse(best[0]) : null;
+  for (const [key] of [...counts.entries()].sort((a, b) => b[1] - a[1])) add(JSON.parse(key));
+  return options;
+}
+
+function suggestionPatternSource(row, day, item) {
+  const key = JSON.stringify(item);
+  const matches = [];
+  for (const offset of [-7, -14, -21, -28]) {
+    const from = shiftDateKey(day, offset);
+    const owner = from.startsWith(state.scheduleMonth) ? row : (state.neighborSchedules[from.slice(0, 7)]?.entries || [])
+      .find((entry) => entry.employee_id === row.employee_id && entry.section === row.section);
+    if (JSON.stringify(owner?.days?.[from]) === key) matches.push(from);
+  }
+  if (matches.length) return `önceki aynı gün kayıtlarında ${matches.length} eşleşme; en yakını ${matches[0]}`;
+  const monthMatches = Object.entries(row.days || {})
+    .filter(([entryDay, entry]) => entryDay.startsWith(state.scheduleMonth) && JSON.stringify(entry) === key)
+    .length;
+  return `seçili ay kayıtlarında ${monthMatches} eşleşme`;
+}
+
+function preferenceViolations(item, day, preferences) {
+  if (item.kind !== "work") return 0;
+  const startMinutes = timeMinutes(item.start);
+  const rawEndMinutes = timeMinutes(item.end);
+  const overnight = rawEndMinutes <= startMinutes;
+  const endMinutes = rawEndMinutes + (overnight ? 1440 : 0);
+  const shiftDays = [day];
+  if (overnight && rawEndMinutes > 0) shiftDays.push(shiftDateKey(day, 1));
+  const nightMinutes = Math.max(0, Math.min(endMinutes, 360) - Math.max(startMinutes, -240))
+    + Math.max(0, Math.min(endMinutes, 1800) - Math.max(startMinutes, 1200));
+  const unavailableWeekdays = Array.isArray(preferences.unavailable_weekdays)
+    ? preferences.unavailable_weekdays : [];
+  const unavailableRanges = Array.isArray(preferences.unavailable_ranges)
+    ? preferences.unavailable_ranges : [];
+  let violations = 0;
+  if (shiftDays.some((shiftDay) =>
+    unavailableWeekdays.includes((new Date(`${shiftDay}T12:00:00`).getDay() + 6) % 7))) violations += 1;
+  if (unavailableRanges.some((range) =>
+    shiftDays.some((shiftDay) => shiftDay >= range.start && shiftDay <= range.end))) violations += 1;
+  if (preferences.no_night && nightMinutes >= 180) violations += 1;
+  if (preferences.no_weekend && shiftDays.some((shiftDay) =>
+    new Date(`${shiftDay}T12:00:00`).getDay() === 0 || new Date(`${shiftDay}T12:00:00`).getDay() === 6)) {
+    violations += 1;
+  }
+  return violations;
 }
 
 async function suggestWeek() {
   if (!state.schedule) return;
   const monday = weekStarts(state.scheduleMonth)[state.weekIndex];
-  const days = Array.from({ length: 7 }, (_, offset) =>
-    dateKey(localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)))
-    .filter((day) => day.startsWith(state.scheduleMonth));
-  const candidates = [];
-  for (const row of state.schedule.entries) {
+  const defaultDates = Array.from({ length: 7 }, (_, offset) =>
+    localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset))
+    .filter((day) => dateKey(day).startsWith(state.scheduleMonth));
+  const defaultDays = defaultDates.map((day) => String(day.getDate()));
+  const requestedDays = window.prompt(
+    `Yeniden planlanacak gün numaralarını virgülle ayırın (1-${new Date(
+      Number(state.scheduleMonth.slice(0, 4)), Number(state.scheduleMonth.slice(5, 7)), 0,
+    ).getDate()}). Boş bırakırsanız seçili hafta kullanılır.`,
+    defaultDays.join(", "),
+  );
+  if (requestedDays === null) return;
+  const dayTokens = requestedDays.trim() ? requestedDays.split(/[,\s;]+/) : defaultDays;
+  const monthDayCount = new Date(
+    Number(state.scheduleMonth.slice(0, 4)), Number(state.scheduleMonth.slice(5, 7)), 0,
+  ).getDate();
+  if (!dayTokens.length || dayTokens.some((token) => !/^\d{1,2}$/.test(token))) {
+    toast("Gün seçimi yalnızca 1-31 arasındaki gün numaralarından oluşmalıdır.", true);
+    return;
+  }
+  const dayNumbers = [...new Set(dayTokens.map(Number))].sort((a, b) => a - b);
+  if (dayNumbers.some((day) => day < 1 || day > monthDayCount)) {
+    toast(`Bu ayda yalnızca 1-${monthDayCount} arasındaki günler seçilebilir.`, true);
+    return;
+  }
+  const [year, monthNumber] = state.scheduleMonth.split("-").map(Number);
+  const selectedDates = dayNumbers.map((day) => localDate(year, monthNumber - 1, day));
+  const days = selectedDates.map(dateKey);
+  const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
+  const selectedRows = state.schedule.entries.filter((row) =>
+    activeEmployeeIds.has(row.employee_id) && scheduleEntryMatchesFilters(row, selectedDates));
+  const isProtected = (row, day) => Boolean(
+    state.scheduleProtections[`${day.slice(0, 7)}|${row.row_id}|${day}`],
+  );
+  let protectedCount = 0;
+  let occupiedCount = 0;
+  for (const row of selectedRows) {
     for (const day of days) {
-      if (row.days[day]) continue;
-      const item = suggestionFor(row, day);
-      if (item) candidates.push([row, day, item]);
+      if (isProtected(row, day)) protectedCount += 1;
+      else if (row.days?.[day]) occupiedCount += 1;
+    }
+  }
+  const replaceExisting = occupiedCount > 0 && window.confirm(
+    `${occupiedCount} dolu hücre seçildi. Tamam: bunları da yeniden hesaplama önerisine kat; İptal: dolu hücreleri koru, yalnızca boşları öner.`,
+  );
+  const candidates = [];
+  let missingPatternCount = 0;
+  let unchangedCount = 0;
+  for (const row of selectedRows) {
+    for (const day of days) {
+      if (isProtected(row, day)) continue;
+      const current = row.days?.[day];
+      if (current && !replaceExisting) continue;
+      const options = suggestionOptionsFor(row, day);
+      if (!options.length) {
+        missingPatternCount += 1;
+        continue;
+      }
+      candidates.push([row, day, options, Boolean(current)]);
     }
   }
   if (!candidates.length) {
-    toast("Bu haftada öneri yapılabilecek boş hücre yok.", true);
+    const skipped = [
+      protectedCount && `${protectedCount} korumalı`,
+      occupiedCount && !replaceExisting && `${occupiedCount} dolu hücre korundu`,
+      missingPatternCount && `${missingPatternCount} örüntüsü olmayan`,
+      unchangedCount && `${unchangedCount} zaten aynı`,
+    ].filter(Boolean).join(", ");
+    toast(`Seçilen tarihlerde ve geçerli personel/bölüm filtrelerinde değişecek öneri yok.${skipped ? ` Atlanan: ${skipped}.` : ""}`, true);
     return;
   }
   const employeeIds = [...new Set(candidates.map(([row]) => row.employee_id))];
@@ -1449,8 +1681,37 @@ async function suggestWeek() {
     request("/api/compliance-settings"),
   ]);
   const profileById = new Map(profiles);
+  const rankedCandidates = [];
+  for (const [row, day, options] of candidates) {
+    const preferences = profileById.get(row.employee_id)?.preferences || {};
+    const ranked = options.map((item, index) => ({
+      item,
+      index,
+      violations: preferenceViolations(item, day, preferences),
+    })).sort((left, right) => left.violations - right.violations || left.index - right.index);
+    const item = ranked[0].item;
+    if (row.days?.[day] && JSON.stringify(row.days[day]) === JSON.stringify(item)) {
+      unchangedCount += 1;
+      continue;
+    }
+    rankedCandidates.push([row, day, ranked]);
+  }
+  if (!rankedCandidates.length) {
+    const skipped = [
+      protectedCount && `${protectedCount} korumalı`,
+      occupiedCount && !replaceExisting && `${occupiedCount} dolu hücre korundu`,
+      missingPatternCount && `${missingPatternCount} örüntüsü olmayan`,
+      unchangedCount && `${unchangedCount} zaten aynı`,
+    ].filter(Boolean).join(", ");
+    toast(`Seçilen tarihlerde ve geçerli personel/bölüm filtrelerinde değişecek öneri yok.${skipped ? ` Atlanan: ${skipped}.` : ""}`, true);
+    return;
+  }
   const approvedRequests = leaveCalendar.requests.filter((item) => item.status === "approved");
   const rejected = new Map();
+  if (protectedCount) rejected.set("korumalı hücre", protectedCount);
+  if (occupiedCount && !replaceExisting) rejected.set("dolu hücre korundu", occupiedCount);
+  if (missingPatternCount) rejected.set("örüntü bulunamadı", missingPatternCount);
+  if (unchangedCount) rejected.set("öneri zaten aynı", unchangedCount);
   const accepted = [];
   const candidateSchedule = structuredClone(state.schedule);
   const baselineWarnings = scheduleValidationWarnings(candidateSchedule, complianceSettings.legal_rest_hours);
@@ -1460,83 +1721,117 @@ async function suggestWeek() {
   ]);
   const baselineKeys = new Set(baselineWarnings.map(warningKey));
   const reject = (reason) => rejected.set(reason, (rejected.get(reason) || 0) + 1);
-  for (const [row, day, item] of candidates) {
+  const rejectionExamples = new Map();
+  const rejectWithContext = (reason, row, day) => {
+    reject(reason);
+    const examples = rejectionExamples.get(reason) || [];
+    if (row && day && examples.length < 3) {
+      const person = state.people.find((item) => item.id === row.employee_id)?.name || "Bilinmeyen personel";
+      examples.push(`${person} · ${day}`);
+      rejectionExamples.set(reason, examples);
+    }
+  };
+  for (const [row, day, ranked] of rankedCandidates) {
     const candidateRow = candidateSchedule.entries.find((entry) => entry.row_id === row.row_id);
     if (!candidateRow) {
-      reject("çizelge satırı değişti");
+      rejectWithContext("çizelge satırı değişti", row, day);
       continue;
     }
-    if (item.kind !== "work") {
-      candidateRow.days[day] = item;
-      accepted.push([row, day, item]);
-      continue;
-    }
-    const profile = profileById.get(row.employee_id) || {};
-    const preferences = profile.preferences || {};
-    const shiftDate = new Date(`${day}T12:00:00`);
-    const startMinutes = timeMinutes(item.start);
-    const rawEndMinutes = timeMinutes(item.end);
-    const overnight = rawEndMinutes <= startMinutes;
-    const endMinutes = rawEndMinutes + (overnight ? 1440 : 0);
-    const shiftDays = [day];
-    if (overnight && rawEndMinutes > 0) shiftDays.push(shiftDateKey(day, 1));
-    const nightMinutes = Math.max(0, Math.min(endMinutes, 360) - Math.max(startMinutes, -240))
-      + Math.max(0, Math.min(endMinutes, 1800) - Math.max(startMinutes, 1200));
-    let reason = "";
-    if (shiftDays.some((shiftDay) =>
-      (preferences.unavailable_weekdays || []).includes((new Date(`${shiftDay}T12:00:00`).getDay() + 6) % 7))) {
-      reason = "çalışılamayan haftalık tercih";
-    }
-    if (!reason && (preferences.unavailable_ranges || []).some((range) =>
-      shiftDays.some((shiftDay) => shiftDay >= range.start && shiftDay <= range.end))) {
-      reason = "çalışılamayan tarih aralığı";
-    }
-    if (!reason && preferences.no_night && nightMinutes >= 180) reason = "gece vardiyası tercihi";
-    if (!reason && preferences.no_weekend && shiftDays.some((shiftDay) =>
-      new Date(`${shiftDay}T12:00:00`).getDay() === 0 || new Date(`${shiftDay}T12:00:00`).getDay() === 6)) {
-      reason = "hafta sonu tercihi";
-    }
-    if (!reason && approvedRequests.some((requestItem) =>
+    if (approvedRequests.some((requestItem) =>
       requestItem.employee_id === row.employee_id
-      && shiftDays.some((shiftDay) => shiftDay >= requestItem.start && shiftDay <= requestItem.end))) {
-      reason = "onaylı izin talebi";
-    }
-    if (reason) {
-      reject(reason);
+      && day >= requestItem.start && day <= requestItem.end)) {
+      rejectWithContext("onaylı izin talebi", row, day);
       continue;
     }
-    candidateRow.days[day] = item;
-    const warning = scheduleValidationWarnings(candidateSchedule, complianceSettings.legal_rest_hours)
-      .find((entry) => entry.employeeId === row.employee_id
-        && ["overlap", "rest"].includes(entry.type)
-        && !baselineKeys.has(warningKey(entry)));
-    if (warning) {
-      delete candidateRow.days[day];
-      reject(warning.type === "overlap" ? "vardiya çakışması" : "yetersiz dinlenme");
+    const originalItem = candidateRow.days[day];
+    let selectedItem = null;
+    let selectedPreferenceConflicts = 0;
+    let blockedReason = "";
+    const blockedOptions = [];
+    for (const {item, violations} of ranked) {
+      if (item.kind !== "work") {
+        candidateRow.days[day] = item;
+        selectedItem = item;
+        selectedPreferenceConflicts = violations;
+        break;
+      }
+      const startMinutes = timeMinutes(item.start);
+      const rawEndMinutes = timeMinutes(item.end);
+      const overnight = rawEndMinutes <= startMinutes;
+      const shiftDays = [day];
+      if (overnight && rawEndMinutes > 0) shiftDays.push(shiftDateKey(day, 1));
+      if (approvedRequests.some((requestItem) =>
+        requestItem.employee_id === row.employee_id
+        && shiftDays.some((shiftDay) => shiftDay >= requestItem.start && shiftDay <= requestItem.end))) {
+        blockedReason = "onaylı izin talebi";
+        blockedOptions.push(blockedReason);
+        continue;
+      }
+      candidateRow.days[day] = item;
+      const warning = scheduleValidationWarnings(candidateSchedule, complianceSettings.legal_rest_hours)
+        .find((entry) => entry.employeeId === row.employee_id
+          && ["overlap", "rest"].includes(entry.type)
+          && !baselineKeys.has(warningKey(entry)));
+      if (warning) {
+        blockedReason = warning.type === "overlap" ? "vardiya çakışması" : "yetersiz dinlenme";
+        blockedOptions.push(blockedReason);
+        if (originalItem) candidateRow.days[day] = originalItem;
+        else delete candidateRow.days[day];
+        continue;
+      }
+      selectedItem = item;
+      selectedPreferenceConflicts = violations;
+      break;
+    }
+    if (!selectedItem) {
+      rejectWithContext(blockedReason || "geçerli örüntü bulunamadı", row, day);
       continue;
     }
-    accepted.push([row, day, item]);
+    accepted.push([row, day, selectedItem, Boolean(row.days?.[day]), {
+      source: suggestionPatternSource(row, day, selectedItem),
+      preferenceConflicts: selectedPreferenceConflicts,
+      blockedOptions: [...new Set(blockedOptions)],
+    }]);
   }
   if (!accepted.length) {
-    toast(`Kısıtlarla uyumlu öneri bulunamadı. ${[...rejected.entries()].map(([reason, count]) => `${count} ${reason}`).join(", ")}.`, true);
+    const blockers = [...rejected.entries()].map(([reason, count]) => {
+      const examples = rejectionExamples.get(reason) || [];
+      return `${count} ${reason}${examples.length ? ` (${examples.join("; ")})` : ""}`;
+    }).join(", ");
+    toast(`Seçilen örüntülerle uyumlu öneri oluşturulamadı. Engeller: ${blockers}. Onaylı izin, korumalı hücre ve yasal dinlenme/çakışma kuralları otomatik aşılmadı; ilgili kayıtları ve vardiya örüntülerini gözden geçirip yeniden deneyin.`, true);
     return;
   }
   const people = new Set(accepted.map(([row]) => row.employee_id)).size;
+  const replacedCount = accepted.filter(([, , , existing]) => existing).length;
+  const emptyCount = accepted.length - replacedCount;
+  const rationaleLines = accepted.slice(0, 20).map(([row, day, item, , rationale]) => {
+    const person = state.people.find((entry) => entry.id === row.employee_id)?.name || "Bilinmeyen personel";
+    const pattern = item.kind === "work" ? `${item.start}–${item.end}` : item.kind;
+    const blocked = rationale.blockedOptions.length
+      ? `; önceki örüntüler ${rationale.blockedOptions.join(", ")} nedeniyle atlandı`
+      : "";
+    return `${person} · ${day} → ${pattern}: ${rationale.source}; tercih çatışması ${rationale.preferenceConflicts}${blocked}`;
+  });
+  const omittedRationales = accepted.length > rationaleLines.length
+    ? `\nİlk ${rationaleLines.length} örnek gösteriliyor; ${accepted.length - rationaleLines.length} hücre daha önerildi.`
+    : "";
   const skipped = [...rejected.entries()].map(([reason, count]) => `${count} ${reason}`).join(", ");
   const planCheck = await request("/api/schedule/suggestion-check", {
     method: "POST",
     body: JSON.stringify({ month: state.scheduleMonth, entries: candidateSchedule.entries }),
   });
-  const prompt = `${people} personelin ${accepted.length} boş hücresi önceki haftaların aynı gününe (yoksa kişinin en sık vardiyasına) göre önerilecek. Tercihler, onaylı izinler ve yasal dinlenme/çakışma denetlenir.\nSaatlik kadro uyarıları: ${planCheck.baseline.staffing} → ${planCheck.proposed.staffing}; yetkinlik kapsamı uyarıları: ${planCheck.baseline.skill_coverage} → ${planCheck.proposed.skill_coverage}.${skipped ? `\nAtlanan: ${skipped}.` : ""}\nDevam edilsin mi?`;
+  const prompt = `${people} personelin ${accepted.length} hücresi (${emptyCount} boş doldurulacak, ${replacedCount} mevcut hücre yeniden hesaplanacak), ${days.length} seçili tarih (${days.join(", ")}) ve geçerli personel/bölüm filtrelerinde önceki haftaların aynı günündeki veya kişinin sık kullandığı örüntülerden önerilecek. Personel satırları mevcut çizelgeden gelir; sistem çalışan seçmez. Kayıtlı tercihleri mümkün olduğunca karşılayan (tercih çatışması en az olan) örüntüler önce denenir; tercihler karşılanamasa da öneri engellenmez. Onaylı izin ve yasal dinlenme/çakışma kuralları korunur.\nÖneri gerekçeleri (personel · tarih → örüntü; kaynak ve tercih çatışması):\n${rationaleLines.join("\n")}${omittedRationales}\nSaatlik kadro uyarıları: ${planCheck.baseline.staffing} → ${planCheck.proposed.staffing}; yetkinlik kapsamı uyarıları: ${planCheck.baseline.skill_coverage} → ${planCheck.proposed.skill_coverage}; tercih uyarıları: ${planCheck.baseline.preferences} → ${planCheck.proposed.preferences}.${skipped ? `\nAtlanan: ${skipped}.` : ""}\nDevam edilsin mi?`;
   if (!window.confirm(prompt)) return;
   for (const [row, day, item] of accepted) row.days[day] = item;
   setScheduleDirty();
   renderSchedule();
-  toast(`${accepted.length} hücre önerildi. Kontrol edip kaydedin; geri almak için Ctrl+Z.`);
+  toast(`${accepted.length} hücre için öneri uygulandı${replacedCount ? ` (${replacedCount} dolu hücre değiştirildi)` : ""}. Kontrol edip kaydedin; geri almak için Ctrl+Z.`);
 }
 
 function copyPreviousWeek() {
   if (!state.schedule || state.weekIndex === 0) return;
+  const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
+  const activeRows = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id));
   const weeks = weekStarts(state.scheduleMonth);
   const sourceMonday = weeks[state.weekIndex - 1];
   const targetMonday = weeks[state.weekIndex];
@@ -1545,18 +1840,18 @@ function copyPreviousWeek() {
     const target = dateKey(localDate(targetMonday.getFullYear(), targetMonday.getMonth(), targetMonday.getDate() + offset));
     return [source, target];
   });
-  const sourceHasData = state.schedule.entries.some((entry) =>
+  const sourceHasData = activeRows.some((entry) =>
     daysToCopy.some(([source]) => scheduleRowForDay(entry, source, false)?.days[source]));
   if (!sourceHasData) {
     toast("Önceki haftada kopyalanacak vardiya veya durum yok.", true);
     return;
   }
-  const targetHasData = state.schedule.entries.some((entry) =>
+  const targetHasData = activeRows.some((entry) =>
     daysToCopy.some(([, target]) => scheduleRowForDay(entry, target, false)?.days[target]));
   if (targetHasData && !window.confirm("Önceki haftadaki kayıtlar seçili haftanın aynı günlerine kopyalanacak. Hedefteki bu günlerin mevcut kayıtları değiştirilsin mi?")) return;
   for (const [period, data] of Object.entries(state.neighborSchedules)) {
     for (const section of SECTIONS) {
-      const missing = state.schedule.entries.filter((entry) => entry.section === section
+      const missing = activeRows.filter((entry) => entry.section === section
         && !data.entries.some((item) => item.employee_id === entry.employee_id && item.section === section)
         && daysToCopy.some(([source, target]) => target.startsWith(`${period}-`)
           && scheduleRowForDay(entry, source, false)?.days[source])).length;
@@ -1566,7 +1861,7 @@ function copyPreviousWeek() {
       }
     }
   }
-  for (const entry of state.schedule.entries) {
+  for (const entry of activeRows) {
     for (const [source, target] of daysToCopy) {
       const sourceItem = scheduleRowForDay(entry, source, false)?.days[source];
       const owner = scheduleRowForDay(entry, target, Boolean(sourceItem));
@@ -1609,7 +1904,8 @@ async function saveScheduleTemplate(event) {
   const monday = weeks[state.weekIndex];
   const days = Array.from({ length: 7 }, (_, offset) =>
     dateKey(localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)));
-  const entries = state.schedule.entries.map((entry) => {
+  const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
+  const entries = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id)).map((entry) => {
     const shifts = {};
     days.forEach((day, offset) => {
       const owner = scheduleRowForDay(entry, day, false);
@@ -1651,7 +1947,13 @@ function applyScheduleTemplate() {
     (item) => item.id === el("#schedule-template-select").value,
   );
   if (!template || !state.schedule) return;
-  const missingEmployees = template.entries.filter((saved) =>
+  const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
+  const entries = template.entries.filter((saved) => activeEmployeeIds.has(saved.employee_id));
+  if (!entries.length) {
+    toast("Şablonda planlanabilecek aktif personel bulunmuyor.", true);
+    return;
+  }
+  const missingEmployees = entries.filter((saved) =>
     !state.schedule.entries.some((entry) =>
       entry.employee_id === saved.employee_id && entry.section === saved.section));
   const currentCounts = Object.fromEntries(SECTIONS.map((section) => [
@@ -1677,7 +1979,7 @@ function applyScheduleTemplate() {
   const monday = weeks[state.weekIndex];
   const targetDays = Array.from({ length: 7 }, (_, offset) =>
     dateKey(localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)));
-  const targetHasData = template.entries.some((saved) => {
+  const targetHasData = entries.some((saved) => {
     const entry = state.schedule.entries.find((item) =>
       item.employee_id === saved.employee_id && item.section === saved.section);
     return entry && targetDays.some((day) => scheduleRowForDay(entry, day, false)?.days[day]);
@@ -1687,7 +1989,7 @@ function applyScheduleTemplate() {
   )) return;
 
   const neighborNeeded = {};
-  for (const saved of template.entries) {
+  for (const saved of entries) {
     for (let offset = 0; offset < targetDays.length; offset += 1) {
       const day = targetDays[offset];
       if (day.slice(0, 7) === state.scheduleMonth || !saved.days[String(offset)]) continue;
@@ -1736,7 +2038,7 @@ function applyScheduleTemplate() {
     });
   }
 
-  for (const saved of template.entries) {
+  for (const saved of entries) {
     const row = state.schedule.entries.find((entry) =>
       entry.employee_id === saved.employee_id && entry.section === saved.section);
     for (let offset = 0; offset < targetDays.length; offset += 1) {
@@ -2265,8 +2567,23 @@ function renderWorkbookTable(
   const headers = `<thead><tr class="excel-column-headers"><th class="excel-corner"></th>${template.columns.map((_, index) =>
     `<th scope="col" data-format-column="${index + 1}" data-layout-column="${colPositions[index] ?? ""}"${colInsertionIndexes[index] === null ? "" : ` data-insert-operation-index="${colInsertionIndexes[index]}"`}>${excelColumnName(index + 1)}</th>`).join("")}</tr></thead>`;
   let hiddenRun = 0;
-  const body = template.cells.map((row, rowIndex) => {
-    const rowNumber = rowIndex + 1;
+  const rowMeta = template.cells.map((row, rowIndex) => {
+    const sourceRow = rowOrigins[rowIndex];
+    const visible = sourceRow ? rowVisible(sourceRow) : true;
+    const hidden = (kind === "schedule" && sourceRow && !visible)
+      || (template.rows[rowIndex].hidden && !(sourceRow && visible))
+      || (settings.hide_notes && sourceRow && sourceRow >= noteStart(kind));
+    const hiddenBefore = hiddenRun;
+    if (hidden) hiddenRun += 1;
+    else hiddenRun = 0;
+    return {
+      row, rowNumber: rowIndex + 1, sourceRow, hidden, hiddenBefore,
+      height: Math.round(template.rows[rowIndex].height * 96 / 72),
+    };
+  });
+  const foregrounds = new Map();
+  const renderRow = (rowIndex, virtualIndex = null) => {
+    const { row, rowNumber, sourceRow, hidden, hiddenBefore, height } = rowMeta[rowIndex];
     const cells = [];
     const dynamicCovered = new Set();
     for (let columnIndex = 0; columnIndex < row.length; columnIndex += 1) {
@@ -2291,8 +2608,13 @@ function renderWorkbookTable(
       let style = rendered.style ?? (sourceRow && sourceCol ? styleForCell(sourceRow, sourceCol, cell) : null) ?? template.styles[String(cell.style)] ?? "";
       const custom = settings.cells[`${rowNumber}:${columnNumber}`] || {};
       const color = custom.color || rendered.fillColor || "#ffffff";
+      let foreground = custom.font_color;
+      if (!foreground) {
+        if (!foregrounds.has(color)) foregrounds.set(color, readableColor(color));
+        foreground = foregrounds.get(color);
+      }
       style = style.replace(/(^|;)(background-color|color):[^;]*/g, "$1")
-        + `;background-color:${color};color:${custom.font_color || readableColor(color)}`
+        + `;background-color:${color};color:${foreground}`
         + (custom.font_size ? `;font-size:${custom.font_size}pt` : "")
         + (custom.font_name ? `;font-family:${custom.font_name}` : "")
         + (custom.font_bold !== undefined ? `;font-weight:${custom.font_bold ? "bold" : "normal"}` : "")
@@ -2310,7 +2632,7 @@ function renderWorkbookTable(
         ? `${rendered.shiftRow ? ` data-shift-row="${escapeHtml(rendered.shiftRow)}"` : ""} data-shift-day="${escapeHtml(rendered.shiftDay)}" data-shift-section="${escapeHtml(rendered.shiftSection)}" data-shift-slot="${escapeHtml(rendered.shiftSlot)}"`
         : "";
       const shiftFocus = rendered.shiftDay && rendered.shiftSection && rendered.shiftSlot && !state.formatMode
-        ? ` tabindex="0" aria-label="${escapeHtml(`${rendered.shiftSection} ${rendered.shiftSlot}. sıra ${rendered.shiftDay} vardiya hücresi`)}"`
+        ? ` tabindex="0" aria-label="${escapeHtml(rendered.shiftLabel || `${rendered.shiftSection} ${rendered.shiftSlot}. sıra ${rendered.shiftDay} vardiya hücresi`)}"`
         : "";
       const html = Object.prototype.hasOwnProperty.call(custom, "text") ? escapeHtml(custom.text) : rendered.html;
       const content = custom.text_rotation && html
@@ -2324,29 +2646,152 @@ function renderWorkbookTable(
         : "";
       cells.push(`<td${className}${mergeAttr}${titleAttr}${ariaLabelAttr}${custom.horizontal ? ' data-custom-align="true"' : ""}${custom.shrink_to_fit ? ' data-shrink-to-fit="true"' : ""} data-cell-row="${rowNumber}" data-cell-col="${columnNumber}" data-source-row="${sourceRow || 0}" data-source-col="${sourceCol || 0}"${state.formatMode ? ` tabindex="0" aria-label="${excelColumnName(columnNumber)}${rowNumber}"` : shiftFocus}${shiftData}${rowSpan > 1 ? ` rowspan="${rowSpan}"` : ""}${columnSpan > 1 ? ` colspan="${columnSpan}"` : ""} style="${escapeHtml(style)}">${content}</td>`);
     }
-    const height = Math.round(template.rows[rowIndex].height * 96 / 72);
-    const sourceRow = rowOrigins[rowIndex];
-    const visible = sourceRow ? rowVisible(sourceRow) : true;
-    const hidden = (kind === "schedule" && sourceRow && !visible)
-      || (template.rows[rowIndex].hidden && !(sourceRow && visible))
-      || (settings.hide_notes && sourceRow && sourceRow >= noteStart(kind));
     // Excel keeps row numbers when rows are hidden; mark the jump so the gap is explained.
     let rowHeaderExtra = "";
-    if (hidden) hiddenRun += 1;
-    else if (hiddenRun) {
+    if (hiddenBefore) {
       const tip = kind === "schedule"
-        ? `Üstte ${hiddenRun} boş satır gizli. Göstermek için "Boş satırları gizle" seçeneğini kapatın.`
-        : `Üstte ${hiddenRun} satır gizli.`;
-      rowHeaderExtra = ` data-hidden-before="${hiddenRun}" title="${escapeHtml(tip)}"`;
-      hiddenRun = 0;
+        ? `Üstte ${hiddenBefore} boş satır gizli. Göstermek için "Boş satırları gizle" seçeneğini kapatın.`
+        : `Üstte ${hiddenBefore} satır gizli.`;
+      rowHeaderExtra = ` data-hidden-before="${hiddenBefore}" title="${escapeHtml(tip)}"`;
     }
-    return `<tr style="height:${height}px"${hidden ? " hidden" : ""} data-layout-row="${rowPositions[rowIndex] ?? ""}"${rowInsertionIndexes[rowIndex] === null ? "" : ` data-insert-operation-index="${rowInsertionIndexes[rowIndex]}"`}><th class="excel-row-header" scope="row" data-format-row="${rowNumber}"${rowHeaderExtra}>${rowNumber}</th>${cells.join("")}</tr>`;
-  }).join("");
+    const virtualAttr = virtualIndex === null ? "" : ` data-virtual-index="${virtualIndex}"`;
+    return `<tr style="height:${height}px"${hidden ? " hidden" : ""} data-layout-row="${rowPositions[rowIndex] ?? ""}" aria-rowindex="${rowNumber + 1}"${virtualAttr}${rowInsertionIndexes[rowIndex] === null ? "" : ` data-insert-operation-index="${rowInsertionIndexes[rowIndex]}"`}><th class="excel-row-header" scope="row" data-format-row="${rowNumber}"${rowHeaderExtra}>${rowNumber}</th>${cells.join("")}</tr>`;
+  };
+  const extraRowIndexes = ["schedule", "attendance"].includes(kind) && !state.formatMode
+    ? rowOrigins.map((sourceRow, index) => sourceRow < 0 ? index : -1).filter((index) => index >= 0)
+    : [];
+  const virtualRowIndexes = extraRowIndexes.length
+    ? Array.from(
+      { length: extraRowIndexes.at(-1) - extraRowIndexes[0] + 1 },
+      (_, index) => extraRowIndexes[0] + index,
+    )
+    : [];
+  const virtualized = virtualRowIndexes.length > 80;
+  const frame = table.closest(".table-frame");
+  const savedScrollTop = frame?.scrollTop ?? 0;
+  const zoomScale = Number(settings.zoom) / 100 || 1;
+  const virtualPositionByRow = new Map(virtualRowIndexes.map((rowIndex, index) => [rowIndex, index]));
+  const virtualPrefix = [0];
+  virtualRowIndexes.forEach((rowIndex) => {
+    virtualPrefix.push(virtualPrefix.at(-1) + (rowMeta[rowIndex].hidden ? 0 : rowMeta[rowIndex].height));
+  });
+  const firstVirtualRow = virtualRowIndexes[0] ?? rowMeta.length;
+  const lastVirtualRow = virtualRowIndexes.at(-1) ?? -1;
+  const beforeVirtualHeight = rowMeta.slice(0, firstVirtualRow)
+    .reduce((total, item) => total + (item.hidden ? 0 : item.height), 0);
+  table.__layoutRowBySource = new Map(rowOrigins
+    .map((sourceRow, index) => [sourceRow, index])
+    .filter(([sourceRow]) => sourceRow !== null));
+  table.__layoutVisibleBySource = new Set(rowMeta
+    .filter((item) => item.sourceRow !== null && !item.hidden)
+    .map((item) => item.sourceRow));
+  const spacer = (height) => height > 0
+    ? `<tr class="workbook-virtual-spacer" aria-hidden="true"><td colspan="${template.columns.length + 1}" style="height:${height}px;padding:0;border:0;line-height:0;font-size:0;"></td></tr>`
+    : "";
   table.style.zoom = String(settings.zoom / 100);
   table.style.width = `${tableWidth}px`;
   table.dataset.realRows = String(realRowCount);
   table.dataset.realCols = String(realColCount);
-  table.innerHTML = `<colgroup>${columns}</colgroup>${headers}<tbody>${body}</tbody>`;
+  table.dataset.layoutRows = String(rowMeta.length);
+  table.dataset.virtualized = String(virtualized);
+  table.setAttribute("aria-rowcount", String(realRowCount + 1));
+  if (!virtualized) table.dataset.virtualFull = "false";
+  const renderVirtualWindow = (scrollTopOverride) => {
+    let dynamicIndexes = virtualRowIndexes.map((_, index) => index);
+    if (virtualized && table.dataset.virtualFull !== "true" && frame) {
+      const frameRect = frame.getBoundingClientRect();
+      const tableTop = table.getBoundingClientRect().top - frameRect.top + frame.scrollTop;
+      const headerHeight = table.tHead?.getBoundingClientRect().height || 0;
+      const dynamicTop = tableTop + headerHeight + beforeVirtualHeight * zoomScale;
+      const scrollTop = scrollTopOverride ?? frame.scrollTop;
+      const offset = (scrollTop - dynamicTop) / zoomScale;
+      const viewportEnd = offset + frame.clientHeight / zoomScale;
+      let start = 0;
+      while (start < virtualRowIndexes.length && virtualPrefix[start + 1] < Math.max(0, offset)) start += 1;
+      let end = start;
+      while (end < virtualRowIndexes.length && virtualPrefix[end] <= viewportEnd) end += 1;
+      start = Math.max(0, start - 8);
+      end = Math.min(virtualRowIndexes.length, Math.max(end + 8, start + 1));
+      dynamicIndexes = Array.from({ length: Math.max(0, end - start) }, (_, index) => start + index);
+      const activeIndex = Number(document.activeElement?.closest?.("tr[data-virtual-index]")?.dataset.virtualIndex);
+      if (Number.isInteger(activeIndex) && activeIndex >= 0
+        && activeIndex < virtualRowIndexes.length && !dynamicIndexes.includes(activeIndex)) {
+        dynamicIndexes.push(activeIndex);
+        dynamicIndexes.sort((left, right) => left - right);
+      }
+    }
+
+    const parts = [];
+    if (!virtualized) {
+      rowMeta.forEach((_, rowIndex) => parts.push(renderRow(rowIndex)));
+    } else {
+      for (let index = 0; index < firstVirtualRow; index += 1) parts.push(renderRow(index));
+      const firstIndex = dynamicIndexes[0] ?? 0;
+      const lastIndex = dynamicIndexes.at(-1) ?? -1;
+      parts.push(spacer(virtualPrefix[firstIndex] || 0));
+      dynamicIndexes.forEach((virtualIndex, position) => {
+        if (position) {
+          const previous = dynamicIndexes[position - 1];
+          parts.push(spacer(virtualPrefix[virtualIndex] - virtualPrefix[previous + 1]));
+        }
+        parts.push(renderRow(virtualRowIndexes[virtualIndex], virtualIndex));
+      });
+      parts.push(spacer(virtualPrefix.at(-1) - (lastIndex >= 0 ? virtualPrefix[lastIndex + 1] : 0)));
+      for (let index = lastVirtualRow + 1; index < rowMeta.length; index += 1) parts.push(renderRow(index));
+    }
+
+    const active = table.contains(document.activeElement) ? document.activeElement : null;
+    const activePerson = active?.dataset?.person;
+    const activeDay = active?.dataset?.day;
+    const activeSelection = active && "selectionStart" in active
+      ? [active.selectionStart, active.selectionEnd, active.selectionDirection]
+      : null;
+    table.tBodies[0].innerHTML = parts.join("");
+    if (activePerson && activeDay) {
+      const replacement = table.querySelector(
+        `input[data-action="attendance-code"][data-person="${CSS.escape(activePerson)}"][data-day="${CSS.escape(activeDay)}"]`,
+      );
+      if (replacement) {
+        replacement.focus({ preventScroll: true });
+        if (activeSelection) replacement.setSelectionRange(...activeSelection);
+      }
+    }
+    if (scrollTopOverride !== undefined && frame) frame.scrollTop = scrollTopOverride;
+    table.dataset.virtualStart = String(dynamicIndexes[0] ?? 0);
+    table.dataset.virtualEnd = String(dynamicIndexes.at(-1) ?? -1);
+    if (typeof gridDecorate === "function") gridDecorate();
+    if (typeof gridPaint === "function") gridPaint();
+  };
+  table.__renderVirtualWindow = renderVirtualWindow;
+  table.__setVirtualFull = (full) => {
+    if (!virtualized) return;
+    table.dataset.virtualFull = String(Boolean(full));
+    renderVirtualWindow();
+  };
+  table.__ensureVirtualRowIndex = (rowIndex) => {
+    const virtualIndex = virtualPositionByRow.get(rowIndex);
+    if (!virtualized || virtualIndex === undefined || !frame) return;
+    const frameRect = frame.getBoundingClientRect();
+    const tableTop = table.getBoundingClientRect().top - frameRect.top + frame.scrollTop;
+    const headerHeight = table.tHead?.getBoundingClientRect().height || 0;
+    frame.scrollTop = tableTop + headerHeight
+      + (beforeVirtualHeight + virtualPrefix[virtualIndex]) * zoomScale;
+    renderVirtualWindow();
+  };
+  if (virtualized && frame && !table.__virtualScrollHandler) {
+    let pending = false;
+    table.__virtualScrollHandler = () => {
+      if (pending) return;
+      pending = true;
+      requestAnimationFrame(() => {
+        pending = false;
+        table.__renderVirtualWindow?.();
+      });
+    };
+    frame.addEventListener("scroll", table.__virtualScrollHandler, { passive: true });
+  }
+  table.innerHTML = `<colgroup>${columns}</colgroup>${headers}<tbody></tbody>`;
+  renderVirtualWindow(savedScrollTop);
   renderTemplateGuides(kind);
   const context = document.createElement("canvas").getContext("2d");
   if (context) table.querySelectorAll("td[data-shrink-to-fit]").forEach((cell) => {
@@ -2398,6 +2843,61 @@ function scheduleRowsByTemplate() {
     }
   }
   return assigned;
+}
+
+function scheduleAssignmentIndex(entries) {
+  const sections = new Map();
+  for (const entry of entries) {
+    if (!sections.has(entry.section)) sections.set(entry.section, new Map());
+    const people = sections.get(entry.section);
+    if (!people.has(entry.employee_id)) people.set(entry.employee_id, new Set());
+    people.get(entry.employee_id).add(entry.row_id);
+  }
+  return sections;
+}
+
+function schedulePersonAssigned(index, section, employeeId, rowId) {
+  const rows = index.get(section)?.get(employeeId);
+  return Boolean(rows && (rows.size > 1 || !rows.has(rowId)));
+}
+
+function schedulePersonOption(person, section, rowId, selectedId, assignmentIndex) {
+  const alreadyAssigned = schedulePersonAssigned(assignmentIndex, section, person.id, rowId);
+  const disabled = (!person.active && person.id !== selectedId) || alreadyAssigned;
+  const suffix = !person.active ? " · pasif" : alreadyAssigned ? " · çizelgede" : "";
+  return `<option value="${person.id}" ${person.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(person.name + suffix)}</option>`;
+}
+
+function schedulePersonOptions(select, selectedId) {
+  const assignmentIndex = scheduleAssignmentIndex(state.schedule?.entries || []);
+  return state.people
+    .filter((person) => person.active || person.id === selectedId)
+    .map((person) => schedulePersonOption(
+      person, select.dataset.section, select.dataset.row || "", selectedId, assignmentIndex,
+    )).join("");
+}
+
+function hydrateSchedulePersonSelect(select) {
+  if (select.dataset.optionsHydrated === "true") return;
+  const selectedId = Number(select.value) || 0;
+  const placeholder = select.options[0]?.cloneNode(true);
+  if (!placeholder) return;
+  select.replaceChildren(placeholder);
+  select.insertAdjacentHTML("beforeend", schedulePersonOptions(select, selectedId));
+  select.value = selectedId ? String(selectedId) : "";
+  select.dataset.optionsHydrated = "true";
+}
+
+function dehydrateSchedulePersonSelect(select) {
+  if (select.dataset.optionsHydrated !== "true") return;
+  const selectedId = Number(select.value) || 0;
+  const placeholder = select.options[0]?.cloneNode(true);
+  const selected = [...select.options].find((option) => option.value === String(selectedId));
+  if (!placeholder) return;
+  select.replaceChildren(placeholder);
+  if (selectedId && selected) select.append(selected.cloneNode(true));
+  select.value = selectedId ? String(selectedId) : "";
+  select.dataset.optionsHydrated = "false";
 }
 
 function sectionTemplateRows(section) {
@@ -2641,6 +3141,16 @@ function scheduleKindLabel(item) {
   return labels[item.kind] || "Hızlı giriş seç";
 }
 
+function currentViewHelp(view = state.view) {
+  const summaries = {
+    schedule: "Vardiya: personeli satıra seçin, günlere saat veya durum girin; uyarıları kontrol edip kaydedin.",
+    attendance: "Puantaj: vardiyadan hesaplanan kodları ve uyarıları kontrol edin; gereken düzeltmeleri girip kaydedin.",
+    archive: "Kayıtlı aylar: dönemi açabilir veya yedeği inceleyebilirsiniz. Geri yükleme canlı kayıtları değiştirebilir.",
+    templates: "Tablo şablonları: çıktı yerleşimini inceleyin; şablon değiştirmeden önce mevcut dosyayı koruyun.",
+  };
+  return summaries[view] || "";
+}
+
 function scheduleValidationWarnings(
   scheduleData = state.schedule,
   thresholdHours = state.scheduleValidationSettings.minimum_rest_hours,
@@ -2726,6 +3236,56 @@ function scheduleValidationWarnings(
   return warnings;
 }
 
+function scheduleWarningTypes(warnings) {
+  const cells = new Map();
+  const mark = (employeeId, section, day, type) => {
+    const key = `${employeeId}:${section}:${day}`;
+    if (!cells.has(key)) cells.set(key, new Set());
+    cells.get(key).add(type);
+  };
+  for (const warning of warnings) {
+    if (warning.type === "duplicate") {
+      warning.sections.forEach((section) => mark(warning.employeeId, section, warning.day, warning.type));
+    } else {
+      mark(warning.employeeId, warning.previousSection, warning.previousDay, warning.type);
+      mark(warning.employeeId, warning.section, warning.day, warning.type);
+    }
+  }
+  return cells;
+}
+
+function scheduleAccessibleLabel(entry, section, day, warningTypes, peopleById) {
+  const item = entry ? scheduleRowForDay(entry, day, false)?.days[day] : null;
+  const personName = entry ? (peopleById.get(entry.employee_id) || "Bilinmeyen personel") : "Personel seçilmemiş";
+  const shiftValue = !entry ? "Önce personel seçin" : !item ? "Vardiya girilmemiş"
+    : item.kind === "work" ? `Çalışma ${displayTime(item.start || "09:00")}–${displayTime(item.end || "18:00", true)}`
+      : scheduleKindLabel(item);
+  const labels = { overlap: "Vardiyalar çakışıyor", rest: "Dinlenme süresi yetersiz",
+    duplicate: "Aynı gün birden fazla bölümde kayıt var" };
+  const warnings = entry ? [...(warningTypes.get(`${entry.employee_id}:${section}:${day}`) || [])]
+    .map((type) => labels[type]).join("; ") : "";
+  const protection = entry && state.scheduleProtections[`${day.slice(0, 7)}|${entry.row_id}|${day}`];
+  const protectionLabel = protection
+    ? `Vardiya korumalı. Gerekçe: ${protection.reason || "Eski kayıtta belirtilmemiş"}. Korumayı ekleyen: ${protection.protected_by || "Bilinmiyor"}.`
+    : "";
+  return `${personName} · ${section} · ${day} · ${shiftValue}`
+    + (warnings ? ` · Uyarı: ${warnings}` : "") + (protectionLabel ? ` · ${protectionLabel}` : "");
+}
+
+function refreshScheduleAccessibleLabels() {
+  const warningTypes = scheduleWarningTypes(scheduleValidationWarnings());
+  const peopleById = new Map(state.people.map((person) => [person.id, person.name]));
+  const entries = new Map(state.schedule.entries.map((entry) => [entry.row_id, entry]));
+  el("#schedule-table").querySelectorAll("td[data-shift-day]").forEach((cell) => {
+    const label = scheduleAccessibleLabel(entries.get(cell.dataset.shiftRow), cell.dataset.shiftSection,
+      cell.dataset.shiftDay, warningTypes, peopleById);
+    if (cell.hasAttribute("tabindex")) cell.setAttribute("aria-label", label);
+    cell.querySelector('[data-time="start"]')?.setAttribute("aria-label", `${label} · giriş saati`);
+    cell.querySelector('[data-time="end"]')?.setAttribute("aria-label", `${label} · çıkış saati`);
+    cell.querySelector(".quick-entry-open")?.setAttribute("aria-label", `${label} · hızlı girişleri aç`);
+  });
+}
+
 function renderSchedule() {
   if (!state.schedule) return;
   const weeks = weekStarts(state.scheduleMonth);
@@ -2738,6 +3298,8 @@ function renderSchedule() {
     localDate(week.getFullYear(), week.getMonth(), week.getDate() + index));
   const validationWarnings = scheduleValidationWarnings();
   const warningCells = new Map();
+  const warningTypes = scheduleWarningTypes(validationWarnings);
+  const peopleById = new Map(state.people.map((person) => [person.id, person.name]));
   const warningPriority = { duplicate: 1, rest: 2, overlap: 3 };
   const markWarningCell = (employeeId, section, day, type) => {
     const key = `${employeeId}:${section}:${day}`;
@@ -2775,6 +3337,7 @@ function renderSchedule() {
   const viewAssignments = scheduleAssignmentsForView(scheduleRowsByTemplate());
   const assignments = viewAssignments.assignments;
   const slotDefinitions = viewAssignments.slotDefinitions;
+  const assignmentIndex = scheduleAssignmentIndex(state.schedule.entries);
   state.displayScheduleAssignments = assignments;
   const weekKeys = new Set(weekDays.map(dateKey));
   const entries = state.schedule.entries.map((entry) => ({
@@ -2838,19 +3401,16 @@ function renderSchedule() {
       const selectedId = slot?.entry.employee_id || 0;
       const emptyLabel = rowNumber < 0 && templateSlot.slot > (SECTION_ROW_COUNTS[templateSlot.section] ?? 0)
         ? `${templateSlot.section} · Ek personel seçin` : "Personel seçin";
-      const options = `<option value="" ${selectedId ? "" : "selected"}>${escapeHtml(emptyLabel)}</option>${state.people.filter((option) => option.active || option.id === selectedId).map((option) => {
-        const alreadyAssigned = state.schedule.entries.some((entry) =>
-          entry.section === templateSlot.section
-          && entry.employee_id === option.id
-          && entry.row_id !== slot?.entry.row_id);
-        const disabled = (!option.active && option.id !== selectedId) || alreadyAssigned;
-        const suffix = !option.active ? " · pasif" : alreadyAssigned ? " · çizelgede" : "";
-        return `<option value="${option.id}" ${option.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(option.name + suffix)}</option>`;
-      }).join("")}`;
+      const selectedPerson = state.people.find((person) => person.id === selectedId);
+      const options = `<option value="" ${selectedId ? "" : "selected"}>${escapeHtml(emptyLabel)}</option>${selectedPerson
+        ? schedulePersonOption(
+          selectedPerson, templateSlot.section, slot?.entry.row_id || "", selectedId, assignmentIndex,
+        )
+        : ""}`;
       return {
         html: slot
-          ? `<div class="employee-cell-wrap"><select class="workbook-cell-editor employee-name-editor" aria-label="${templateSlot.section} personel" title="${templateSlot.section}" data-action="person" data-row="${escapeHtml(slot.entry.row_id)}" data-section="${templateSlot.section}" data-slot="${templateSlot.slot}">${options}</select><button class="row-action workbook-row-action" type="button" aria-label="Personeli çizelgeden çıkar" title="Satırı kaldır" data-action="remove-row" data-row="${escapeHtml(slot.entry.row_id)}">×</button></div>`
-          : `<select class="workbook-cell-editor employee-name-editor" aria-label="${templateSlot.section} boş satırda personel seçin" title="${templateSlot.section}" data-action="person-slot" data-section="${templateSlot.section}" data-slot="${templateSlot.slot}">${options}</select>`,
+          ? `<div class="employee-cell-wrap"><select class="workbook-cell-editor employee-name-editor" aria-label="${templateSlot.section} personel" title="${templateSlot.section}" data-action="person" data-row="${escapeHtml(slot.entry.row_id)}" data-section="${templateSlot.section}" data-slot="${templateSlot.slot}" data-options-hydrated="false">${options}</select><button class="row-action workbook-row-action" type="button" aria-label="Personeli çizelgeden çıkar" title="Satırı kaldır" data-action="remove-row" data-row="${escapeHtml(slot.entry.row_id)}">×</button></div>`
+          : `<select class="workbook-cell-editor employee-name-editor" aria-label="${templateSlot.section} boş satırda personel seçin" title="${templateSlot.section}" data-action="person-slot" data-section="${templateSlot.section}" data-slot="${templateSlot.slot}" data-options-hydrated="false">${options}</select>`,
       };
     }
 
@@ -2873,11 +3433,13 @@ function renderSchedule() {
         ? " schedule-overlap-cell"
         : warningType === "rest" ? " schedule-rest-cell"
           : warningType === "duplicate" ? " schedule-duplicate-cell" : "";
+      const cellLabel = scheduleAccessibleLabel(slot?.entry, templateSlot.section, day, warningTypes, peopleById);
       const shiftTarget = {
         shiftRow: slot?.entry.row_id,
         shiftDay: day,
         shiftSection: templateSlot.section,
         shiftSlot: templateSlot.slot,
+        shiftLabel: cellLabel,
         fillColor: item?.fill_color,
       };
       if (slot && item?.kind === "work") {
@@ -2886,7 +3448,7 @@ function renderSchedule() {
           title: protectionLabel,
           ...shiftTarget,
           columnSpan: 2,
-          html: `<div class="work-pair">${protectionBadge}<input class="workbook-cell-editor" type="text" inputmode="numeric" maxlength="5" autocomplete="off" data-time="start" aria-label="${day} giriş saati" value="${escapeHtml(displayTime(item.start || "09:00"))}" data-action="shift-time" data-field="start" data-row="${escapeHtml(slot.entry.row_id)}" data-day="${day}"><span class="time-separator" aria-hidden="true">–</span><input class="workbook-cell-editor" type="text" inputmode="numeric" maxlength="5" autocomplete="off" data-time="end" aria-label="${day} çıkış saati" value="${escapeHtml(displayTime(item.end || "18:00", true))}" data-action="shift-time" data-field="end" data-row="${escapeHtml(slot.entry.row_id)}" data-day="${day}"><button class="quick-entry-open" type="button" aria-label="${day} hızlı girişleri aç" title="Hızlı girişleri seç">⋯</button></div>`,
+          html: `<div class="work-pair">${protectionBadge}<input class="workbook-cell-editor" type="text" inputmode="numeric" maxlength="5" autocomplete="off" data-time="start" aria-label="${escapeHtml(cellLabel)} · giriş saati" value="${escapeHtml(displayTime(item.start || "09:00"))}" data-action="shift-time" data-field="start" data-row="${escapeHtml(slot.entry.row_id)}" data-day="${day}"><span class="time-separator" aria-hidden="true">–</span><input class="workbook-cell-editor" type="text" inputmode="numeric" maxlength="5" autocomplete="off" data-time="end" aria-label="${escapeHtml(cellLabel)} · çıkış saati" value="${escapeHtml(displayTime(item.end || "18:00", true))}" data-action="shift-time" data-field="end" data-row="${escapeHtml(slot.entry.row_id)}" data-day="${day}"><button class="quick-entry-open" type="button" aria-label="${escapeHtml(cellLabel)} · hızlı girişleri aç" title="Hızlı girişleri seç">⋯</button></div>`,
         };
       }
       if (columnNumber % 2 === 0
@@ -2894,7 +3456,7 @@ function renderSchedule() {
         return {
           className: `shift-slot-cell${missing ? " missing-shift-cell" : ""}${warningClass}`,
           title: protectionLabel,
-          html: `<div class="special-entry-wrap">${protectionBadge}<span class="shift-slot-label${!missing && !slot ? " empty-row-hint" : ""}"${missing ? ' title="Bu personel-gün hücresinde vardiya veya durum girilmemiş."' : ""}>${escapeHtml(missing ? "Vardiya eksik" : slot ? scheduleKindLabel(item) : "Önce personel seçin")}</span><button class="quick-entry-open" type="button" aria-label="${day} hızlı girişleri aç" title="Hızlı girişleri seç">⋯</button></div>`,
+          html: `<div class="special-entry-wrap">${protectionBadge}<span class="shift-slot-label${!missing && !slot ? " empty-row-hint" : ""}"${missing ? ' title="Bu personel-gün hücresinde vardiya veya durum girilmemiş."' : ""}>${escapeHtml(missing ? "Vardiya eksik" : slot ? scheduleKindLabel(item) : "Önce personel seçin")}</span><button class="quick-entry-open" type="button" aria-label="${escapeHtml(cellLabel)} · hızlı girişleri aç" title="Hızlı girişleri seç">⋯</button></div>`,
           ...shiftTarget,
           columnSpan: 2,
         };
@@ -2972,7 +3534,19 @@ function renderSchedule() {
     undefined,
     extraSlots,
   );
-  el("#schedule-table").classList.toggle("compact-rows", Boolean(addRows));
+  const scheduleTable = el("#schedule-table");
+  scheduleTable.__scheduleCellNavigation = [];
+  for (const [sourceRow, rowIndex] of scheduleTable.__layoutRowBySource) {
+    if (!scheduleTable.__layoutVisibleBySource.has(sourceRow) || customHeaderForRow(sourceRow)) continue;
+    const slot = slotDefinitions.get(sourceRow) || scheduleSlotForRow(sourceRow);
+    if (!slot) continue;
+    weekDays.forEach((day, dayIndex) => {
+      scheduleTable.__scheduleCellNavigation.push({
+        day: dateKey(day), dayIndex, section: slot.section, slot: slot.slot, rowIndex,
+      });
+    });
+  }
+  scheduleTable.classList.toggle("compact-rows", Boolean(addRows));
 }
 
 function populateScheduleComparisonOptions() {
@@ -3198,6 +3772,7 @@ function handleScheduleChange(event) {
     } else item[field] = control.value;
     if (control.dataset.day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(control.dataset.day.slice(0, 7));
     setScheduleDirty();
+    refreshScheduleAccessibleLabels();
   } else if (action === "person") {
     const row = state.schedule.entries.find((entry) => entry.row_id === rowId);
     const employeeId = Number(control.value);
@@ -3543,6 +4118,35 @@ function moveWorkbookFocus(event, selector) {
   };
   const direction = directions[event.key];
   if (!direction) return false;
+  const [horizontal, vertical] = direction;
+  if (!horizontal && vertical && current.matches("td[data-shift-day]")) {
+    const table = current.closest("table");
+    const navigation = table?.__scheduleCellNavigation;
+    if (table?.dataset.virtualized === "true" && navigation?.length) {
+      const currentDay = current.dataset.shiftDay;
+      const currentSection = current.dataset.shiftSection;
+      const currentSlot = Number(current.dataset.shiftSlot);
+      const currentPosition = navigation.find((item) =>
+        item.day === currentDay && item.section === currentSection && item.slot === currentSlot);
+      const next = currentPosition && navigation
+        .filter((item) => item.day === currentDay && (vertical > 0
+          ? item.rowIndex > currentPosition.rowIndex
+          : item.rowIndex < currentPosition.rowIndex))
+        .sort((left, right) => vertical > 0
+          ? left.rowIndex - right.rowIndex : right.rowIndex - left.rowIndex)[0];
+      if (next) {
+        table.__ensureVirtualRowIndex?.(next.rowIndex);
+        const target = table.querySelector(
+          `td[data-shift-day="${CSS.escape(next.day)}"][data-shift-section="${CSS.escape(next.section)}"][data-shift-slot="${next.slot}"]`,
+        );
+        if (target) {
+          event.preventDefault();
+          target.focus();
+          return true;
+        }
+      }
+    }
+  }
   if (current.matches("input") && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
     const selection = current.selectionStart;
     const selectionEnd = current.selectionEnd;
@@ -3555,7 +4159,6 @@ function moveWorkbookFocus(event, selector) {
     return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
   };
   const origin = center(current);
-  const [horizontal, vertical] = direction;
   const candidates = [...current.closest("table").querySelectorAll(selector)]
     .filter((node) => node !== current && node.offsetWidth && node.offsetHeight)
     .map((node) => {
@@ -3976,7 +4579,9 @@ function renderAttendance() {
   const mismatches = attendanceScheduleMismatches(rows);
   const mismatchesByCell = new Map(mismatches.map((item) =>
     [`${item.employee_id}:${item.date}`, item]));
+  const warningsByCell = new Set(warnings.map((item) => `${item.employee_id}:${item.date}`));
   const visibleRows = getVisibleAttendanceRows(rows, warnings, mismatches);
+  state.displayAttendanceRows = visibleRows;
   el("#attendance-filter-count").textContent = `${visibleRows.length} / ${rows.length} personel`;
   el("#attendance-empty").hidden = visibleRows.length > 0;
   const attendanceFiltersActive = Boolean(state.attendanceQuery || state.attendanceFilter !== "all");
@@ -4063,37 +4668,41 @@ function renderAttendance() {
     if (personIndex !== null) {
       const person = visibleRows[personIndex];
       if (!person) return { html: "" };
+      const safePersonId = Number.isSafeInteger(person.employee_id) && person.employee_id > 0;
+      const unsafePersonHint = "Personel kimliği güvenle okunamadığı için bu satır düzenlenemez.";
       if (columnNumber === 1) return { html: String(personIndex + 1) };
-      if (columnNumber === 2) return { html: escapeHtml(person.name), className: "attendance-person-name",
-        ariaLabel: `${person.name} personel adı` };
+      if (columnNumber === 2) return { html: `${escapeHtml(person.name)}${safePersonId ? "" : `<small>${unsafePersonHint}</small>`}`, className: "attendance-person-name",
+        ariaLabel: `${person.name} personel adı${safePersonId ? "" : ` · ${unsafePersonHint}`}` };
       if (columnNumber >= 3 && columnNumber <= 33) {
         const day = byDay.get(columnNumber - 3);
         if (!day) return { html: "" };
         const code = person.codes[day] || "";
-        const manual = person.sources[day] === "manual";
-        const mismatch = mismatchesByCell.get(`${person.employee_id}:${day}`);
+        const manual = safePersonId && person.sources[day] === "manual";
+        const mismatch = safePersonId && mismatchesByCell.get(`${person.employee_id}:${day}`);
         const sourceLabel = manual ? "Elle puantaj düzeltmesi"
           : person.sources[day] === "schedule" ? "Vardiya planından hesaplandı" : "Kaynak kaydı yok";
         const mismatchTitle = mismatch
           ? `Vardiya planı: ${mismatch.automatic || "boş"} · Elle puantaj: ${mismatch.manual}`
           : "";
-        const title = mismatch ? `${sourceLabel} · ${mismatchTitle}` : sourceLabel;
+        const conflict = safePersonId && warningsByCell.has(`${person.employee_id}:${day}`);
+        const title = [sourceLabel, mismatch ? `Uyarı: ${mismatchTitle}` : "",
+          conflict ? "Uyarı: Aynı gün birden fazla vardiya durumu var" : ""].filter(Boolean).join(" · ");
         return {
           className: mismatch ? "attendance-mismatch-cell" : "",
-          fillColor: person.colors?.[day],
-          html: `<input class="workbook-cell-editor attendance-code-editor${manual ? " manual" : ""}${mismatch ? " mismatch" : ""}" type="text" maxlength="8" aria-label="${escapeHtml(person.name)} ${day} puantaj kodu · ${escapeHtml(sourceLabel)}" title="${escapeHtml(title)}" value="${escapeHtml(code)}" data-action="attendance-code" data-person="${person.employee_id}" data-day="${day}">`,
+          fillColor: safePersonId ? person.colors?.[day] : null,
+          html: `<input class="workbook-cell-editor attendance-code-editor${manual ? " manual" : ""}${mismatch ? " mismatch" : ""}" type="text" maxlength="8" aria-label="${escapeHtml(person.name)} ${day} puantaj kodu · ${escapeHtml(safePersonId ? title : unsafePersonHint)}" title="${escapeHtml(safePersonId ? title : unsafePersonHint)}" value="${escapeHtml(safePersonId ? code : "")}" data-action="attendance-code" data-person="${person.employee_id}" data-day="${day}"${safePersonId ? "" : " disabled"}>`,
         };
       }
       if (columnNumber === 34) {
         return {
-          html: window.easyAssistant
+          html: !safePersonId ? "—" : window.easyAssistant
             ? `<button type="button" class="easy-calculation-link" data-explain-person="${person.employee_id}" title="Gün gün hesap açıklaması" aria-label="${escapeHtml(person.name)} resmî tatil mesaisi hesap açıklaması">${Number(person.holiday_hours || 0).toFixed(2)}</button>`
             : Number(person.holiday_hours || 0).toFixed(2),
           className: "attendance-auto-cell",
         };
       }
       if (columnNumber === 35) {
-        const manual = person.overtime_manual;
+        const manual = safePersonId && person.overtime_manual;
         const computed = Number(person.overtime_computed_hours || 0).toFixed(2).replace(".", ",");
         const value = Number(person.overtime_hours || 0);
         const title = manual
@@ -4101,13 +4710,13 @@ function renderAttendance() {
           : "Vardiyadan otomatik hesaplandı (günlük sınırı aşan süre). Değiştirmek için yazın.";
         const explain = `${title}\nÇift tıklayın: gün gün hesap dökümü.`;
         return {
-          html: `<input class="workbook-cell-editor attendance-overtime-editor${manual ? " manual" : ""}" type="text" maxlength="8" inputmode="decimal" aria-label="${escapeHtml(person.name)} fazla mesai saati" title="${escapeHtml(explain)}" value="${value ? value.toFixed(2).replace(".", ",") : ""}" placeholder="0,00" data-action="attendance-overtime" data-person="${person.employee_id}">`,
+          html: `<input class="workbook-cell-editor attendance-overtime-editor${manual ? " manual" : ""}" type="text" maxlength="8" inputmode="decimal" aria-label="${escapeHtml(person.name)} fazla mesai saati" title="${escapeHtml(safePersonId ? explain : unsafePersonHint)}" value="${safePersonId && value ? value.toFixed(2).replace(".", ",") : ""}" placeholder="${safePersonId ? "0,00" : "—"}" data-action="attendance-overtime" data-person="${person.employee_id}"${safePersonId ? "" : " disabled"}>`,
         };
       }
       if (columnNumber === 36) {
         const amount = state.attendance.deductions[String(person.employee_id)];
         return {
-          html: `<input class="workbook-cell-editor attendance-deduction-editor" type="text" maxlength="12" inputmode="decimal" aria-label="${escapeHtml(person.name)} kesinti tutarı, TL" value="${amount ? Number(amount).toFixed(2).replace(".", ",") : ""}"${state.attendance.payrollRedacted ? ' disabled title="Bordro yetkisi gereklidir; tutar gizlidir."' : ""} data-action="attendance-deduction" data-person="${person.employee_id}">`,
+          html: `<input class="workbook-cell-editor attendance-deduction-editor" type="text" maxlength="12" inputmode="decimal" aria-label="${escapeHtml(person.name)} kesinti tutarı, TL" value="${safePersonId && amount ? Number(amount).toFixed(2).replace(".", ",") : ""}"${!safePersonId ? ` disabled title="${unsafePersonHint}"` : state.attendance.payrollRedacted ? ' disabled title="Bordro yetkisi gereklidir; tutar gizlidir."' : ""} data-action="attendance-deduction" data-person="${person.employee_id}">`,
         };
       }
     }
@@ -4147,6 +4756,11 @@ function renderAttendance() {
   };
   renderWorkbookTable(template, "#attendance-table", valueForCell, new Set(), () => true, styleForCell,
     attendanceExtraRows);
+  const attendanceTable = el("#attendance-table");
+  attendanceTable.__attendanceRowIndexByPerson = new Map(visibleRows.map((person, personIndex) => {
+    const sourceRow = personIndex <= 20 ? personIndex + 4 : 20 - personIndex;
+    return [String(person.employee_id), attendanceTable.__layoutRowBySource.get(sourceRow)];
+  }));
   const overflow = state.attendance.movement_overflow || 0;
   el("#attendance-table").title = "";
 
@@ -5226,6 +5840,12 @@ function applyAttendanceOvertime(person) {
 function handleAttendanceEdit(event) {
   const control = event.target;
   if (!state.attendance) return;
+  if (["attendance-code", "attendance-overtime", "attendance-deduction"].includes(control.dataset.action) &&
+      (!Number.isSafeInteger(Number(control.dataset.person)) || Number(control.dataset.person) < 1)) {
+    toast("Personel kimliği güvenle okunamadı; puantaj değiştirilmedi.", true);
+    renderAttendance();
+    return;
+  }
   if (control.dataset.action === "attendance-overtime") {
     const personId = String(control.dataset.person);
     const person = state.attendance.rows.find((item) => String(item.employee_id) === personId);
@@ -5721,9 +6341,82 @@ async function applyArchiveFilters() {
   }
 }
 
+async function createBackup(button) {
+  const status = el("#backup-operation-result");
+  status.replaceChildren();
+  button.disabled = true;
+  let backup;
+  try {
+    ({ backup } = await request("/api/backups", { method: "POST", body: JSON.stringify({}) }));
+  } catch (error) {
+    const message = document.createElement("span");
+    message.textContent = error.message;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "button button-light";
+    retry.textContent = "Yeniden dene";
+    retry.addEventListener("click", (event) => createBackup(event.currentTarget));
+    status.append(message, retry);
+    toast(error.message, true);
+    button.disabled = false;
+    return;
+  }
+  const mirrorWarning = backup.mirror_status === "insufficient_space"
+    ? "Yerel yedek tamamlandı, ancak yedek kopyası klasöründe boş alan yetersiz."
+    : backup.mirror_status === "unavailable"
+      ? "Yerel yedek tamamlandı, ancak yedek kopyası klasörüne erişilemedi."
+      : "";
+  button.disabled = false;
+  try {
+    await loadBackups();
+  } catch (error) {
+    status.textContent = `Yedek oluşturuldu; liste yenilenemedi: ${error.message}${mirrorWarning ? ` ${mirrorWarning}` : ""}`;
+    toast(status.textContent, true);
+    return;
+  }
+  status.textContent = mirrorWarning
+    ? `Yedek oluşturuldu ve doğrulandı. ${mirrorWarning}`
+    : "Yedek oluşturuldu ve doğrulandı.";
+  toast(status.textContent, Boolean(mirrorWarning));
+}
+
+let backupTierSequence = 0;
+let backupMirrorConfigured = false;
+
+function clearBackupTierPreview() {
+  backupTierSequence += 1;
+  el("#backup-tier-preview-result").textContent = "";
+}
+
+async function previewBackupTiers(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  clearBackupTierPreview();
+  const sequence = backupTierSequence;
+  const button = form.querySelector("button");
+  const policy = Object.fromEntries(["days", "weeks", "months"].map((key) => [key, Number(form.elements[key].value)]));
+  button.disabled = true;
+  try {
+    const result = await request("/api/backup-retention-preview", {method: "POST", body: JSON.stringify(policy), vpSuppressSaved: true, vpPreview: true});
+    if (sequence !== backupTierSequence) return;
+    const names = (items) => items.map((name) => `<li>${escapeHtml(name)}</li>`).join("");
+    el("#backup-tier-preview-result").innerHTML =
+      `<p>Önizleme: ${result.keep.length} otomatik yedek tutulur; ${result.candidates.length} yedek saklama dışında kalır.
+       ${result.protected.length} belirsiz veya gelecekteki yedek ayrıca korunur. Hiçbir dosya değiştirilmedi.</p>` +
+      (result.candidates.length ? `<details><summary>Saklama dışında kalanlar</summary><ul>${names(result.candidates)}</ul></details>` : "") +
+      (result.protected.length ? `<details><summary>Kontrol gerektirenler</summary><ul>${names(result.protected)}</ul></details>` : "");
+  } catch (error) {
+    if (sequence === backupTierSequence) el("#backup-tier-preview-result").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadBackups() {
+  clearBackupTierPreview();
   const result = await request("/api/backups");
   state.backups = result.backups;
+  backupMirrorConfigured = result.mirror_configured;
   const input = el("#backup-keep-input");
   if (input && document.activeElement !== input) input.value = String(result.settings?.keep_automatic ?? 0);
   renderBackups();
@@ -5754,6 +6447,7 @@ async function saveBackupRetention(event) {
 async function loadHistory() {
   const [result, user] = await Promise.all([request("/api/history?limit=100"), request("/api/user-settings")]);
   state.history = result.history;
+  state.historyPermissionLabels = result.permission_labels || {};
   const input = el("#user-name-input");
   if (document.activeElement !== input) input.value = user.user_name === "Yerel kullanıcı" ? "" : user.user_name;
   renderHistory();
@@ -5785,8 +6479,762 @@ function renderHistory() {
   }
   list.innerHTML = `<table class="archive-table history-table"><thead><tr><th>Tarih / saat</th><th>Kim</th><th>Değişiklik</th></tr></thead><tbody>${state.history.map((item) => {
     const when = new Date(item.occurred_at).toLocaleString("tr-TR");
-    return `<tr><td>${escapeHtml(when)}</td><td>${escapeHtml(item.actor)}</td><td>${escapeHtml(item.summary)}</td></tr>`;
+    const details = historyChangeDetails(item);
+    return `<tr><td>${escapeHtml(when)}</td><td>${escapeHtml(item.actor)}</td><td>${escapeHtml(item.summary)}${details ? `<br><small>${escapeHtml(details)}</small>` : ""}${historyGroupDetails(item)}${historyBatchDetails(item)}</td></tr>`;
   }).join("")}</tbody></table>`;
+}
+
+function historyBatchDetails(item) {
+  const id = item.details?.batch_id;
+  if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id)) return "";
+  const isDocument = item.action === "document.generated";
+  const events = state.history.filter((event) => event.details?.batch_id === id &&
+    (event.action === "document.generated") === isDocument);
+  if (events[0] !== item) return "";
+  return `<details><summary>${isDocument ? "Toplu belge üretimi" : "Toplu personel işlemi"} · gösterilen ${events.length} kayıt</summary><ul>${events.map((event) =>
+    `<li>${escapeHtml(event.occurred_at)} · ${escapeHtml(event.actor)} · ${escapeHtml(event.summary)}</li>`
+  ).join("")}</ul><p>Yalnız bu geçmiş görünümündeki kayıtlar listelenir; başarısız veya geçmiş oluşturmayan seçimler dahil değildir. ${isDocument ? "Her belge ayrı kaydedilir." : "Her personelin işlemi ayrı kaydedilir."}</p></details>`;
+}
+
+function historyGroupDetails(item) {
+  if (item.action === "schedule.scenario.create" && Number.isSafeInteger(item.id) && item.id > 0 &&
+      typeof item.details?.scenario_id === "string" && /^[a-f0-9]{32}$/.test(item.details.scenario_id) &&
+      typeof item.details.month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(item.details.month)) {
+    const deletes = state.history.filter((event) => event.action === "schedule.scenario.delete" &&
+      Number.isSafeInteger(event.id) && event.id > item.id &&
+      event.details?.scenario_id === item.details.scenario_id && event.details?.month === item.details.month);
+    if (deletes.length) return `<details><summary>Senaryonun sonraki işlemleri</summary><ul>${deletes.map((event) =>
+      `<li>${escapeHtml(event.occurred_at)} · ${escapeHtml(event.actor)} · ${escapeHtml(event.summary)}</li>`
+    ).join("")}</ul><p>Yalnız görüntülenen geçmişteki eşleşen işlemler gösterilir; filtrelenen kayıtlar eksik olabilir.</p></details>`;
+  }
+  if (item.action === "schedule.task_point.rotation_assign") {
+    const segments = item.details?.segments;
+    const employee = item.details?.employee_id;
+    if (Number.isSafeInteger(employee) && employee > 0 && Array.isArray(segments) && segments.length === 2 &&
+        segments.every((part) => part && typeof part.id === "string" && /^[a-f0-9]{24}$/.test(part.id) &&
+          typeof part.point_id === "string" && /^[a-f0-9]{24}$/.test(part.point_id) &&
+          typeof part.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(part.date) &&
+          typeof part.start === "string" && /^\d{2}:\d{2}$/.test(part.start) &&
+          typeof part.end === "string" && /^\d{2}:\d{2}$/.test(part.end))) {
+      const laterCancellations = Number.isSafeInteger(item.id) && item.id > 0 ? state.history.filter((event) =>
+        event.action === "schedule.task_point.cancel" && Number.isSafeInteger(event.id) && event.id > item.id &&
+        segments.some((part) => part.id === event.details?.assignment_id &&
+          part.point_id === event.details?.point_id && part.date === event.details?.date) &&
+        event.details?.employee_id === employee) : [];
+      return `<details><summary>Görev rotasyonu · Personel #${employee}</summary><ul>${segments.map((part) =>
+        `<li>Görev ${escapeHtml(part.id)} · Nokta ${escapeHtml(part.point_id)} · ${escapeHtml(part.date)} ${escapeHtml(part.start)}–${escapeHtml(part.end)}: Kayıt yok → Atandı</li>`
+      ).join("")}</ul>${laterCancellations.length ? `<p>Görüntülenen sonraki iptaller:</p><ul>${laterCancellations.map((event) =>
+        `<li>${escapeHtml(event.occurred_at)} · ${escapeHtml(event.actor)} · ${escapeHtml(event.summary)}</li>`
+      ).join("")}</ul>` : ""}<p>Yalnız görüntülenen geçmişteki eşleşen iptaller gösterilir; filtrelenen kayıtlar eksik olabilir.</p></details>`;
+    }
+  }
+  if (item.action === "settings.schedule_templates") {
+    const valid = (list) => Array.isArray(list) && list.length <= 30 &&
+      list.every((template) => template && typeof template.id === "string" && template.id &&
+        typeof template.name === "string" && Number.isInteger(template.rows) && template.rows >= 0) &&
+      new Set(list.map((template) => template.id)).size === list.length;
+    const before = item.details?.before, after = item.details?.after, modified = item.details?.modified_entries;
+    if (valid(before) && valid(after) && Array.isArray(modified) && modified.length <= 30 &&
+        modified.every((id) => typeof id === "string") && new Set(modified).size === modified.length) {
+      const oldTemplates = new Map(before.map((template) => [template.id, template]));
+      const newTemplates = new Map(after.map((template) => [template.id, template]));
+      const describe = (template) => template ? `${template.name} · ${template.rows} satır` : "Kayıt yok";
+      const ids = [...new Set([...oldTemplates.keys(), ...newTemplates.keys()])]
+        .filter((id) => describe(oldTemplates.get(id)) !== describe(newTemplates.get(id)) || modified.includes(id));
+      const beforeOrder = before.map((template) => template.id).filter((id) => newTemplates.has(id));
+      const afterOrder = after.map((template) => template.id).filter((id) => oldTemplates.has(id));
+      const reordered = beforeOrder.some((id, index) => id !== afterOrder[index]);
+      if (ids.length || reordered) return `<details><summary>${ids.length ? `Değişen haftalık şablonlar (${ids.length})` : "Haftalık şablon sıralaması"}</summary>${reordered ? "<p>Şablonların sırası değişti.</p>" : ""}<ul>${ids.map((id) =>
+        `<li>${escapeHtml(id)}: ${escapeHtml(describe(oldTemplates.get(id)))} → ${escapeHtml(describe(newTemplates.get(id)))}${modified.includes(id) ? " · Satır içeriği değişti" : ""}</li>`
+      ).join("")}</ul><p>Personel satırları ve hücre notları geçmişe eklenmez.</p></details>`;
+    }
+  }
+  if (item.action === "settings.import_profiles") {
+    const valid = (list) => Array.isArray(list) && list.length <= 50 &&
+      list.every((profile) => profile && typeof profile.id === "string" && profile.id &&
+        typeof profile.name === "string" && profile.mapping && typeof profile.mapping === "object" &&
+        !Array.isArray(profile.mapping)) &&
+      new Set(list.map((profile) => profile.id)).size === list.length;
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      const oldProfiles = new Map(before.map((profile) => [profile.id, profile]));
+      const newProfiles = new Map(after.map((profile) => [profile.id, profile]));
+      const ids = [...new Set([...oldProfiles.keys(), ...newProfiles.keys()])]
+        .filter((id) => JSON.stringify(oldProfiles.get(id)) !== JSON.stringify(newProfiles.get(id)));
+      const describe = (profile) => profile ? JSON.stringify(profile) : "Kayıt yok";
+      if (ids.length) return `<details><summary>Değişen içe aktarma profilleri (${ids.length})</summary><ul>${ids.map((id) =>
+        `<li>${escapeHtml(id)}: ${escapeHtml(describe(oldProfiles.get(id)))} → ${escapeHtml(describe(newProfiles.get(id)))}</li>`
+      ).join("")}</ul></details>`;
+    }
+  }
+  if (item.action === "settings.quick_entries") {
+    const valid = (list) => Array.isArray(list) && list.length <= 40 &&
+      list.every((entry) => entry && typeof entry.id === "string" && entry.id &&
+        typeof entry.label === "string" && typeof entry.code === "string" &&
+        typeof entry.start === "string" && typeof entry.end === "string" &&
+        (entry.shift_type === undefined || typeof entry.shift_type === "string") &&
+        (entry.preset === undefined || typeof entry.preset === "string") &&
+        (entry.hidden === undefined || typeof entry.hidden === "boolean")) &&
+      new Set(list.map((entry) => entry.id)).size === list.length;
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      const oldEntries = new Map(before.map((entry) => [entry.id, entry]));
+      const newEntries = new Map(after.map((entry) => [entry.id, entry]));
+      const describe = (entry) => entry
+        ? `${entry.label} · Kod: ${entry.code} · Saat: ${entry.start ? `${entry.start}–${entry.end}` : "Yok"} · Tür: ${entry.shift_type || "Yok"} · Hazır giriş: ${entry.preset || "Yok"} · ${entry.hidden ? "Gizli" : "Görünür"}`
+        : "Kayıt yok";
+      const ids = [...new Set([...oldEntries.keys(), ...newEntries.keys()])]
+        .filter((id) => describe(oldEntries.get(id)) !== describe(newEntries.get(id)));
+      if (ids.length) return `<details><summary>Değişen hızlı girişler (${ids.length})</summary><ul>${ids.map((id) =>
+        `<li>${escapeHtml(id)}: ${escapeHtml(describe(oldEntries.get(id)))} → ${escapeHtml(describe(newEntries.get(id)))}</li>`
+      ).join("")}</ul></details>`;
+    }
+  }
+  if (item.action === "settings.overtime" || item.action === "settings.overtime_transition") {
+    const valid = (value) => value && typeof value === "object" &&
+      Number.isFinite(value.weekly_limit_hours) && value.weekly_limit_hours >= 0 && value.weekly_limit_hours <= 168 &&
+      Number.isFinite(value.daily_limit_hours) && value.daily_limit_hours >= 0 && value.daily_limit_hours <= 24 &&
+      Number.isInteger(value.week_start) && value.week_start >= 0 && value.week_start <= 6 &&
+      Array.isArray(value.break_rules) && value.break_rules.length <= 6 &&
+      value.break_rules.every((rule, index) => Array.isArray(rule) && rule.length === 2 &&
+        Number.isFinite(rule[0]) && rule[0] >= 0 && rule[0] <= 24 &&
+        Number.isInteger(rule[1]) && rule[1] > 0 && rule[1] <= 240 &&
+        (index === 0 || rule[0] > value.break_rules[index - 1][0]));
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      const days = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"];
+      const breaks = (value) => value.break_rules.map(([hours, minutes]) => `${hours} saat üzeri: ${minutes} dk`).join("; ") || "Kapalı";
+      return `<details><summary>Mesai ayarlarının önceki ve yeni durumu</summary>
+        ${item.action === "settings.overtime_transition" && /^\d{4}-\d{2}-01$/.test(item.details?.effective_date || "") ? `<p>Yürürlük tarihi: ${escapeHtml(item.details.effective_date)}</p>` : ""}
+        <p>Haftalık normal saat: ${escapeHtml(before.weekly_limit_hours)} → ${escapeHtml(after.weekly_limit_hours)}</p>
+        <p>Günlük normal saat: ${escapeHtml(before.daily_limit_hours)} → ${escapeHtml(after.daily_limit_hours)}</p>
+        <p>Hafta başlangıcı: ${escapeHtml(days[before.week_start])} → ${escapeHtml(days[after.week_start])}</p>
+        <p>Önceki mola düşümü: ${escapeHtml(breaks(before))}</p><p>Yeni mola düşümü: ${escapeHtml(breaks(after))}</p>
+        <p>Bu değerler ayarlanmış hesap eşikleridir; tek başına yasal uygunluk veya fiili çalışma kanıtı değildir.</p></details>`;
+    }
+  }
+  if (item.action === "settings.compliance") {
+    const valid = (value) => value && typeof value === "object" &&
+      Number.isFinite(value.legal_rest_hours) && Number.isInteger(value.max_night_weeks) &&
+      Number.isInteger(value.balancing_weeks) && value.min_staffing &&
+      typeof value.min_staffing === "object" && !Array.isArray(value.min_staffing) &&
+      Object.values(value.min_staffing).every(Number.isInteger) &&
+      Array.isArray(value.min_staffing_windows) && value.min_staffing_windows.every((window) =>
+        window && typeof window.section === "string" && typeof window.start === "string" &&
+        typeof window.end === "string" && Number.isInteger(window.minimum));
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      const staffing = (value) => Object.entries(value.min_staffing)
+        .map(([section, count]) => `${section}: ${count}`).join("; ") || "Yok";
+      const windows = (value) => value.min_staffing_windows
+        .map((window) => `${window.section} ${window.start}–${window.end}: ${window.minimum}`).join("; ") || "Yok";
+      return `<details><summary>Uyum ayarlarının önceki ve yeni durumu</summary>
+        <p>Dinlenme saati: ${escapeHtml(before.legal_rest_hours)} → ${escapeHtml(after.legal_rest_hours)}</p>
+        <p>Gece haftası sınırı: ${escapeHtml(before.max_night_weeks)} → ${escapeHtml(after.max_night_weeks)}</p>
+        <p>Denkleştirme haftası: ${escapeHtml(before.balancing_weeks)} → ${escapeHtml(after.balancing_weeks)}</p>
+        <p>Önceki günlük kadro: ${escapeHtml(staffing(before))}</p><p>Yeni günlük kadro: ${escapeHtml(staffing(after))}</p>
+        <p>Önceki saat aralıkları: ${escapeHtml(windows(before))}</p><p>Yeni saat aralıkları: ${escapeHtml(windows(after))}</p></details>`;
+    }
+  }
+  if (item.action === "settings.planning") {
+    const valid = (value) => value && Number.isInteger(value.daily_limit) &&
+      value.daily_limit >= 0 && value.daily_limit <= 50 && Array.isArray(value.skill_requirements) &&
+      value.skill_requirements.length <= 50 && value.skill_requirements.every((rule) =>
+        rule && typeof rule.skill === "string" && !!rule.skill && typeof rule.section === "string");
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      const describe = (value) => value.skill_requirements.map((rule) =>
+        `${rule.section || "Tüm bölümler"}: ${rule.skill}`).join("; ") || "Yok";
+      return `<details><summary>Planlama kurallarının önceki ve yeni durumu</summary>
+        <p>Günlük izin sınırı: ${escapeHtml(before.daily_limit)} → ${escapeHtml(after.daily_limit)} (0: kapalı)</p>
+        <p>Önceki yetkinlik kuralları: ${escapeHtml(describe(before))}</p>
+        <p>Yeni yetkinlik kuralları: ${escapeHtml(describe(after))}</p></details>`;
+    }
+  }
+  if (item.action === "settings.warning_rules") {
+    const scopes = ["once", "person", "type"];
+    const valid = (value) => value && typeof value === "object" && !Array.isArray(value) &&
+      scopes.every((scope) => Number.isInteger(value[scope]) && value[scope] >= 0 && value[scope] <= 2000);
+    const before = item.details?.before, after = item.details?.after;
+    if (valid(before) && valid(after)) {
+      return `<details><summary>Uyarı kurallarının önceki ve yeni sayıları</summary>
+        <p>Bu seferlik: ${before.once} → ${after.once}</p>
+        <p>Personel: ${before.person} → ${after.person}</p>
+        <p>Uyarı türü: ${before.type} → ${after.type}</p></details>`;
+    }
+  }
+  if (item.action === "settings.schedule_sections") {
+    const valid = (list) => Array.isArray(list) && list.length >= 3 && list.length <= 100 &&
+      list.every((entry) => entry && typeof entry.name === "string" && entry.name.length > 0 &&
+        entry.name.length <= 24 && Number.isInteger(entry.rows) && entry.rows > 0 && entry.rows <= 100);
+    const before = item.details?.before, after = item.details?.after;
+    if ((before === null || valid(before)) && valid(after)) {
+      const describe = (list) => list.map((entry) => `${entry.name}: ${entry.rows} satır`).join("; ");
+      const previous = before === null ? "Özel ayar yok; varsayılan bölümler kullanılıyordu." : describe(before);
+      return `<details><summary>Bölüm ayarlarının önceki ve yeni durumu</summary>
+        <p>Önceki: ${escapeHtml(previous)}</p><p>Yeni: ${escapeHtml(describe(after))}</p></details>`;
+    }
+  }
+  if (item.action === "settings.holidays" && Array.isArray(item.details?.before) && Array.isArray(item.details?.after)) {
+    const valid = (list) => list.length <= 400 && list.every((entry) => entry &&
+      typeof entry.date === "string" && typeof entry.kind === "string" && typeof entry.name === "string") &&
+      new Set(list.map((entry) => entry.date)).size === list.length;
+    if (valid(item.details.before) && valid(item.details.after)) {
+      const before = new Map(item.details.before.map((entry) => [entry.date, entry]));
+      const after = new Map(item.details.after.map((entry) => [entry.date, entry]));
+      const dates = [...new Set([...before.keys(), ...after.keys()])].sort()
+        .filter((date) => !before.has(date) || !after.has(date) ||
+          before.get(date).kind !== after.get(date).kind || before.get(date).name !== after.get(date).name);
+      const kinds = {public: "Resmî", religious: "Dinî", eve: "Arife", workday: "İş günü"};
+      const describe = (entry) => entry ? `${kinds[entry.kind] || entry.kind}: ${entry.name || "Adsız"}` : "Kayıt yok";
+      if (dates.length) return `<details><summary>Değişen tatil günleri (${dates.length})</summary><ul>${dates.map((date) =>
+        `<li>${escapeHtml(date)}: ${escapeHtml(describe(before.get(date)))} → ${escapeHtml(describe(after.get(date)))}</li>`
+      ).join("")}</ul></details>`;
+    }
+  }
+  const tasks = item.details?.tasks;
+  if (item.action === "handover.recurring.add" && Array.isArray(tasks) && tasks.length >= 2 &&
+      tasks.length <= 31 && Number.isInteger(item.details.assignee_id) && tasks.every((task) =>
+        task && typeof task.id === "string" && typeof task.date === "string" && typeof task.due_date === "string")) {
+    const seriesId = item.details.recurring_request_id;
+    const series = typeof seriesId === "string" && seriesId
+      ? `<p>Seri kimliği: ${escapeHtml(seriesId)}. Eski işlemlerde kimlik bulunmayabilir.</p>` : "";
+    const taskIds = new Set(tasks.map((task) => task.id));
+    const changes = series ? state.history.filter((event) =>
+      event !== item && event.details?.recurring_request_id === seriesId &&
+      taskIds.has(event.details?.note_id) && event.action?.startsWith("handover.") &&
+      historyChangeDetails(event)
+    ) : [];
+    const later = series ? `<p>Bu listede yalnız görüntülenen geçmişteki sonraki işlemler yer alır; daha eski veya filtrelenmiş işlemler eksik olabilir.</p>${
+      changes.length ? `<ul>${changes.map((event) => `<li>${escapeHtml(event.occurred_at)} · ${escapeHtml(event.actor)} · ${escapeHtml(historyChangeDetails(event))}</li>`).join("")}</ul>`
+        : "<p>Görüntülenen geçmişte bu seriye ait sonraki işlem yok.</p>"}` : "";
+    const datedAssignees = tasks.every((task) => Number.isSafeInteger(task.assignee_id) && task.assignee_id > 0);
+    const hasDatedAssignees = tasks.some((task) => Object.hasOwn(task, "assignee_id"));
+    return `<details><summary>Oluşturulan görevler (${tasks.length})</summary><p>${datedAssignees
+      ? "Oluşturuldukları andaki tarihler ve sorumlular:"
+      : hasDatedAssignees ? "Tarih bazlı sorumlu ayrıntıları eksik veya geçersiz."
+        : `Oluşturuldukları andaki tarihler ve sorumlu: personel #${escapeHtml(item.details.assignee_id)}.`}</p>${series}<ul>${tasks.map((task) =>
+      `<li>${escapeHtml(task.date)} · Son tarih: ${escapeHtml(task.due_date)}${datedAssignees ? ` · Sorumlu: #${escapeHtml(task.assignee_id)}` : ""} · ${escapeHtml(task.id)}</li>`
+    ).join("")}</ul>${later}</details>`;
+  }
+  const ruleChanges = item.details?.changes;
+  if (item.action === "operations.rules" && Array.isArray(ruleChanges) && ruleChanges.length &&
+      ruleChanges.length <= 400 && ruleChanges.every((change) => change && typeof change.id === "string" &&
+        (change.before === null || (change.before && typeof change.before === "object")) &&
+        (change.after === null || (change.after && typeof change.after === "object")))) {
+    const describe = (value) => {
+      if (value === null) return "Kayıt yok";
+      const labels = {id: "Kimlik", type: "Tür", section: "Bölüm", start_date: "Başlangıç", end_date: "Bitiş",
+        weekdays: "Günler", start: "Saat başlangıcı", end: "Saat bitişi", severity: "Önem", exception_reason: "İstisna",
+        minimum: "Asgari", maximum: "Üst sınır", skill: "Yetkinlik", special_day: "Özel gün"};
+      const days = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+      const formats = {staffing: "Kadro", leave_limit: "İzin sınırı", info: "Bilgi", warning: "Uyarı", error: "Hata"};
+      return Object.entries(value).map(([key, entry]) => {
+        const text = key === "weekdays" && Array.isArray(entry)
+          ? entry.map((day) => days[day] ?? String(day)).join(", ")
+          : typeof entry === "string" ? (["type", "severity"].includes(key) && Object.hasOwn(formats, entry) ? formats[entry] : entry) : JSON.stringify(entry);
+        return `${labels[key] || key}: ${text || "—"}`;
+      }).join("; ");
+    };
+    return `<details><summary>Değişen kurallar (${ruleChanges.length})</summary><ul>${ruleChanges.map((change) =>
+      `<li>${escapeHtml(change.id)}: ${escapeHtml(describe(change.before))} → ${escapeHtml(describe(change.after))}</li>`
+    ).join("")}</ul></details>`;
+  }
+  const names = item.details?.names;
+  if (item.action === "employee.create" && Array.isArray(names) && names.length > 1 &&
+      names.length <= 100 && names.every((name) => typeof name === "string")) {
+    return `<details><summary>Eklenen personel (${names.length})</summary><ul>${names.map((name) =>
+      `<li>${escapeHtml(name)}</li>`
+    ).join("")}</ul></details>`;
+  }
+  const employees = item.details?.employees;
+  if (item.action === "people.exit_close" && Array.isArray(employees) && employees.length &&
+      employees.every((person) => person && typeof person.name === "string" &&
+        typeof person.exit_date === "string" && Number.isInteger(person.employee_id))) {
+    return `<details><summary>Pasife alınan personel (${employees.length})</summary><ul>${employees.map((person) =>
+      `<li>${escapeHtml(person.name)} · Çıkış: ${escapeHtml(person.exit_date)} · Etkin → Pasif</li>`
+    ).join("")}</ul></details>`;
+  }
+  const requests = item.details?.requests;
+  if (item.action !== "linked_leave.bulk_create" || !Array.isArray(requests) || !requests.length ||
+      requests.length > 60 || requests.some((entry) => !entry || typeof entry.employee_name !== "string" ||
+        typeof entry.start !== "string" || typeof entry.end !== "string" || typeof entry.request_id !== "string")) {
+    return "";
+  }
+  const ids = new Set(requests.map((entry) => entry.request_id));
+  const actions = new Set(["linked_leave.status", "linked_leave.approve_apply", "linked_leave.update",
+    "linked_leave.move", "linked_leave.undo_request", "linked_leave.undo", "linked_leave.applications"]);
+  const statusLabels = {pending: "Bekliyor", approved: "Onaylandı", cancelled: "İptal edildi"};
+  const events = state.history.flatMap((event) => {
+    if (!actions.has(event.action) || !event.details || typeof event.summary !== "string") return [];
+    const related = [event.details.request_id,
+      ...(Array.isArray(event.details.request_ids) ? event.details.request_ids : []),
+      ...(Array.isArray(event.details.applications) ? event.details.applications.map((entry) => entry?.request_id) : [])
+    ].filter((id) => typeof id === "string" && ids.has(id));
+    if (!related.length) return [];
+    const status = Object.hasOwn(statusLabels, event.details.status) ? ` · ${statusLabels[event.details.status]}` : "";
+    return [`<li>${escapeHtml(event.occurred_at)} · ${escapeHtml(event.actor)} · ${escapeHtml(event.summary)}${escapeHtml(status)} · ${escapeHtml([...new Set(related)].join(", "))}</li>`];
+  });
+  return `<details><summary>Oluşturulan talepler (${requests.length})</summary><ul>${requests.map((entry) =>
+    `<li>${escapeHtml(entry.employee_name)} · ${escapeHtml(entry.start)} – ${escapeHtml(entry.end)} · Oluşturulduğunda: Bekliyor · ${escapeHtml(entry.request_id)}</li>`
+  ).join("")}</ul><p>Sonraki işlemler yalnız görüntülenen geçmişten gösterilir; filtrelenen veya daha eski işlemler eksik olabilir.</p>${
+    events.length ? `<ul>${events.join("")}</ul>` : "<p>Görüntülenen geçmişte sonraki işlem yok.</p>"}</details>`;
+}
+
+function historyChangeDetails(item) {
+  const details = item.details || {};
+  if (item.action === "settings.table_display" && details.changes &&
+      typeof details.changes === "object" && !Array.isArray(details.changes)) {
+    const labels = {half_day_max_hours: "Yarım gün üst sınırı (saat)",
+      auto_type_color: "Otomatik vardiya rengi", density: "Görünüm yoğunluğu",
+      hide_empty_rows: "Boş satırları gizle"};
+    const format = (key, value) => {
+      if (key === "half_day_max_hours" && typeof value === "number" &&
+          Number.isFinite(value) && value >= 0 && value <= 12) return String(value);
+      if (key === "density" && ["compact", "comfortable"].includes(value)) return value === "compact" ? "Sıkı" : "Rahat";
+      if (["auto_type_color", "hide_empty_rows"].includes(key) && typeof value === "boolean") return value ? "Açık" : "Kapalı";
+      return null;
+    };
+    const changes = Object.entries(details.changes).map(([key, value]) => {
+      if (!Object.hasOwn(labels, key) || !value || typeof value !== "object" || Array.isArray(value)) return null;
+      const before = format(key, value.before), after = format(key, value.after);
+      return before === null || after === null ? null : `${labels[key]}: ${before} → ${after}`;
+    });
+    return changes.every((change) => change !== null) ? changes.join(" · ") : "";
+  }
+  if (item.action === "access.portal.plan_read" &&
+      typeof details.month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(details.month) &&
+      (details.previous_revision === null ||
+        (typeof details.previous_revision === "string" && /^[a-f0-9]{32}$/.test(details.previous_revision))) &&
+      typeof details.revision === "string" && /^[a-f0-9]{32}$/.test(details.revision)) {
+    return `${details.month} okunan sürüm: ${details.previous_revision || "Yok"} → ${details.revision}`;
+  }
+  if (["form_template.save", "form_template.status", "form_template.delete"].includes(item.action) &&
+      Object.hasOwn(details, "before") && Object.hasOwn(details, "after")) {
+    const statuses = {draft: "Taslak", active: "Kullanımda", retired: "Kullanımdan kaldırıldı"};
+    const describe = (value) => {
+      if (value === null) return "Şablon yok";
+      if (!value || typeof value !== "object" || Array.isArray(value) ||
+          !["G", "S", "Ü", "GENEL"].includes(value.category) ||
+          !["docx", "xlsx"].includes(value.extension) || !Object.hasOwn(statuses, value.status)) return null;
+      return `Tür: ${value.category}; dosya: ${value.extension.toUpperCase()}; durum: ${statuses[value.status]}`;
+    };
+    const before = describe(details.before), after = describe(details.after);
+    if (before !== null && after !== null &&
+        typeof details.name_changed === "boolean" && typeof details.content_changed === "boolean") {
+      const changed = details.before && details.after
+        ? `${details.name_changed ? " · Şablon adı değişti" : ""}${details.content_changed ? " · Dosya içeriği değişti" : ""}` : "";
+      return `${before} → ${after}${changed}`;
+    }
+  }
+  if (["custom_report.add", "custom_report.update", "custom_report.delete"].includes(item.action) &&
+      Object.hasOwn(details, "before") && Object.hasOwn(details, "after")) {
+    const fields = {name: "Personel", active: "Personel durumu", planned_hours: "Planlanan saat",
+      annual_leave_codes: "Yıllık izin kodları", overtime_hours: "Mesai saati", night_hours: "Gece saati",
+      ubgt_hours: "UBGT saati", open_tasks: "Açık görevler"};
+    const codes = ["X", "H", "G.Ç", "S", "R", "Ü", "E", "K", "Y", "G", "İST."];
+    const describe = (value) => {
+      if (value === null) return "Tanım yok";
+      if (!value || typeof value !== "object" || !Array.isArray(value.fields) ||
+          !value.fields.length || !value.fields.every((field) => Object.hasOwn(fields, field)) ||
+          typeof value.active_only !== "boolean" || !Array.isArray(value.count_codes) ||
+          !value.count_codes.every((code) => codes.includes(code))) return null;
+      return `Alanlar: ${value.fields.map((field) => fields[field]).join(", ")}; ` +
+        `${value.active_only ? "Yalnız aktif personel" : "Tüm personel"}; ` +
+        `sayılan kodlar: ${value.count_codes.join(", ") || "yok"}`;
+    };
+    const before = describe(details.before), after = describe(details.after);
+    if (before !== null && after !== null) return `${before} → ${after}` +
+      (details.name_changed === true ? " · Rapor adı değiştirildi" : "");
+  }
+  if (item.action === "archive.period_lock" &&
+      typeof details.month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(details.month) &&
+      typeof details.previous_locked === "boolean" && typeof details.locked === "boolean" &&
+      details.previous_locked !== details.locked) {
+    const label = (value) => value ? "Kilitli" : "Kilit açık";
+    return `${details.month} dönem kilidi: ${label(details.previous_locked)} → ${label(details.locked)}`;
+  }
+  const documentStatusLabels = {draft: "Taslak", printed: "Yazdırıldı", signed: "İmzalandı"};
+  const signerStatusLabels = {pending: "Bekliyor", signed: "İmzalandı"};
+  const swapStates = {pending: "Bekliyor", cancelled: "İptal edildi", approved: "Uygulandı", declined: "Reddedildi"};
+  const reviewStates = {pending: "Bekliyor", approved: "Onaylandı", rejected: "Reddedildi",
+    accepted: "Kabul edildi", unanswered: "Yanıt yok", confirm: "Teyit edildi", object: "İtiraz edildi"};
+  const leaveStates = {pending: "Bekliyor", approved: "Onaylandı", rejected: "Reddedildi", unknown: "Bilinmiyor"};
+  if (item.action === "employee.profile" && details.changes && typeof details.changes === "object" &&
+      !Array.isArray(details.changes)) {
+    const labels = {home_section: "Bölüm", staff_type: "Personel türü", color_tag: "Renk"};
+    const staffTypes = {shift: "Vardiyalı", nonshift: "Vardiya dışı"};
+    const changes = Object.entries(details.changes).filter(([field, change]) =>
+      Object.hasOwn(labels, field) && change && typeof change === "object" && !Array.isArray(change) &&
+      typeof change.before === "string" && typeof change.after === "string" &&
+      change.before.length <= 80 && change.after.length <= 80 &&
+      (field !== "staff_type" || (Object.hasOwn(staffTypes, change.before) && Object.hasOwn(staffTypes, change.after))))
+      .map(([field, change]) => {
+        const label = (value) => field === "staff_type" ? staffTypes[value] : value || "Belirtilmedi";
+        return `${labels[field]}: ${label(change.before)} → ${label(change.after)}`;
+      });
+    if (changes.length) return changes.join(" · ");
+  }
+  if (Number.isSafeInteger(details.asset_id) && details.asset_id > 0 &&
+      ((item.action === "employee_asset.issue" && details.previous_status === null && details.status === "issued") ||
+       (item.action === "employee_asset.return" && details.previous_status === "issued" && details.status === "returned"))) {
+    return `Zimmet #${details.asset_id}: ${details.previous_status === null ? "Kayıt yok" : "Teslim edildi"} → ${details.status === "issued" ? "Teslim edildi" : "İade edildi"}`;
+  }
+  if (typeof details.id === "string" && /^[a-f0-9]{12}$/.test(details.id) &&
+      ((item.action === "sick_report.add" && details.previous_status === null && details.status === "active") ||
+       (item.action === "sick_report.delete" && details.previous_status === "active" && details.status === null))) {
+    return `Rapor kaydı ${details.id}: ${details.previous_status === null ? "Kayıt yok" : "Kayıtlı"} → ${details.status === null ? "Silindi" : "Kayıtlı"}`;
+  }
+  if (typeof details.id === "string" && /^[a-f0-9]{12}$/.test(details.id) &&
+      ((item.action === "leave_request.add" && details.previous_status === null &&
+        ["pending", "approved", "rejected"].includes(details.status)) ||
+       (item.action === "leave_request.status" && Object.hasOwn(leaveStates, details.previous_status) &&
+        ["pending", "approved", "rejected"].includes(details.status)) ||
+       (item.action === "leave_request.delete" && Object.hasOwn(leaveStates, details.previous_status) &&
+        details.status === null))) {
+    const before = details.previous_status === null ? "Kayıt yok" : leaveStates[details.previous_status];
+    const after = details.status === null ? "Silindi" : leaveStates[details.status];
+    return `İzin talebi ${details.id}: ${before} → ${after}`;
+  }
+  if (item.action === "access.portal.submit" && typeof details.request_id === "string" &&
+      /^[1-9]\d{0,18}$/.test(details.request_id) && details.previous_status === null &&
+      details.status === "pending" && ["leave", "swap", "availability", "preference"].includes(details.kind) &&
+      typeof details.start_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(details.start_date) &&
+      typeof details.end_date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(details.end_date)) {
+    const kinds = {leave: "İzin", swap: "Takas", availability: "Uygunluk", preference: "Tercih"};
+    return `Personel talebi #${details.request_id}: Kayıt yok → Bekliyor · ${kinds[details.kind]} · ${details.start_date} – ${details.end_date}`;
+  }
+  if (item.action === "access.portal.review" && typeof details.request_id === "string" &&
+      /^[1-9]\d{0,18}$/.test(details.request_id) && details.previous_status === "pending" &&
+      ["accepted", "rejected"].includes(details.status)) {
+    return `Personel talebi #${details.request_id}: Bekliyor → ${reviewStates[details.status]}`;
+  }
+  if (typeof details.id === "string" && /^[a-f0-9]{32}$/.test(details.id) &&
+      ((item.action === "attendance.correction_request" && details.previous_status === null && details.status === "pending") ||
+       (item.action === "attendance.correction_approve" && details.previous_status === "pending" && details.status === "approved") ||
+       (item.action === "attendance.correction_reject" && details.previous_status === "pending" && details.status === "rejected"))) {
+    return `Puantaj düzeltmesi ${details.id}: ${details.previous_status === null ? "Kayıt yok" : "Bekliyor"} → ${reviewStates[details.status]}`;
+  }
+  if (typeof details.id === "string" && /^[a-f0-9]{32}$/.test(details.id) &&
+      typeof details.month === "string" && /^\d{4}-\d{2}$/.test(details.month) &&
+      Number.isSafeInteger(details.employee_id) && details.employee_id > 0 &&
+      ((item.action === "attendance.period_review.respond" && details.previous_status === "unanswered" &&
+        ["confirm", "object"].includes(details.status)) ||
+       (item.action === "attendance.period_review.decide" && details.previous_status === "pending" &&
+        ["accepted", "rejected"].includes(details.status)))) {
+    return `Puantaj teyidi ${details.id} · ${details.month} · Personel #${details.employee_id}: ${reviewStates[details.previous_status]} → ${reviewStates[details.status]}`;
+  }
+  if (item.action === "pdks.event_review" && typeof details.id === "string" && /^[a-f0-9]{32}$/.test(details.id) &&
+      typeof details.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(details.date) &&
+      Number.isSafeInteger(details.employee_id) && details.employee_id > 0 &&
+      ["late", "early"].includes(details.kind)) {
+    return `PDKS incelemesi ${details.id} · ${details.date} · Personel #${details.employee_id} · ${details.kind === "late" ? "Geç giriş" : "Erken çıkış"}. Gerekçe ve sonuç bu özette gösterilmez.`;
+  }
+  if (typeof details.id === "string" && /^[a-f0-9]{32}$/.test(details.id) &&
+      typeof details.month === "string" && /^\d{4}-\d{2}$/.test(details.month) &&
+      ((item.action === "pdks.late_import_queued" && details.previous_status === null &&
+        details.status === "pending" && Number.isSafeInteger(details.records) && details.records > 0) ||
+       (item.action === "pdks.late_import_reviewed" && details.previous_status === "pending" &&
+        details.status === "reviewed"))) {
+    const records = item.action === "pdks.late_import_queued" ? ` · ${details.records} kayıt` : "";
+    return `Geç PDKS ${details.id} · ${details.month}${records}: ${details.previous_status === null ? "Kayıt yok" : "Bekliyor"} → ${details.status === "pending" ? "Bekliyor" : "İncelendi"}; kaynak otomatik uygulanmaz.`;
+  }
+  if (["pdks.import", "pdks.matched_import", "pdks.clear"].includes(item.action) &&
+      typeof details.previous_source === "boolean" &&
+      (details.previous_records === null || (Number.isSafeInteger(details.previous_records) && details.previous_records >= 0)) &&
+      (details.previous_source || details.previous_records === null) &&
+      (item.action === "pdks.clear" ? details.previous_source && details.records === null
+        : Number.isSafeInteger(details.records) && details.records >= 0)) {
+    const before = !details.previous_source ? "Kaynak yok" :
+      details.previous_records === null ? "Sayı bilinmiyor" : `${details.previous_records} kayıt`;
+    const after = details.records === null ? "Kaynak yok" : `${details.records} kayıt`;
+    return `PDKS kaynak kayıt sayısı: ${before} → ${after}. Sayı, değişen kayıt sayısı değildir.`;
+  }
+  if (["schedule.mutual_swap.create", "schedule.mutual_swap.cancel", "schedule.mutual_swap",
+       "schedule.mutual_swap.response"].includes(item.action) &&
+      typeof details.swap_id === "string" && /^[a-f0-9]{24}$/.test(details.swap_id) &&
+      Object.hasOwn(details, "previous_status") &&
+      (details.previous_status === null || Object.hasOwn(swapStates, details.previous_status)) &&
+      Object.hasOwn(swapStates, details.status)) {
+    let response = "";
+    if (item.action === "schedule.mutual_swap.response") {
+      if (!Number.isSafeInteger(details.employee_id) || details.employee_id < 1 ||
+          !Number.isInteger(details.previous_acceptances) || details.previous_acceptances < 0 || details.previous_acceptances > 2 ||
+          !Number.isInteger(details.acceptances) || details.acceptances < 0 || details.acceptances > 2) return "";
+      response = ` · Personel #${details.employee_id} · Kabul sayısı ${details.previous_acceptances} → ${details.acceptances}`;
+    }
+    return `Takas ${details.swap_id}${response}: ${details.previous_status === null ? "Kayıt yok" : swapStates[details.previous_status]} → ${swapStates[details.status]}`;
+  }
+  if (["schedule.task_point.equipment_outage", "schedule.task_point.equipment_outage_cancel"].includes(item.action) &&
+      typeof details.outage_id === "string" && /^[a-f0-9]{24}$/.test(details.outage_id) &&
+      typeof details.point_id === "string" && /^[a-f0-9]{24}$/.test(details.point_id) &&
+      typeof details.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(details.date) &&
+      typeof details.start === "string" && /^\d{2}:\d{2}$/.test(details.start) &&
+      typeof details.end === "string" && /^\d{2}:\d{2}$/.test(details.end) &&
+      ((item.action === "schedule.task_point.equipment_outage" && details.previous_status === null && details.status === "active") ||
+       (item.action === "schedule.task_point.equipment_outage_cancel" && details.previous_status === "active" && details.status === "cancelled"))) {
+    return `Yönetici kesinti bildirimi ${details.outage_id} · Nokta ${details.point_id} · ${details.date} ${details.start}–${details.end}: ${details.previous_status === null ? "Kayıt yok" : "Etkin"} → ${details.status === "active" ? "Etkin" : "Kaldırıldı"}`;
+  }
+  if (["schedule.task_point.assign", "schedule.task_point.cancel"].includes(item.action) &&
+      typeof details.assignment_id === "string" && /^[a-f0-9]{24}$/.test(details.assignment_id) &&
+      typeof details.point_id === "string" && /^[a-f0-9]{24}$/.test(details.point_id) &&
+      Number.isSafeInteger(details.employee_id) && details.employee_id > 0 &&
+      typeof details.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(details.date) &&
+      typeof details.start === "string" && /^\d{2}:\d{2}$/.test(details.start) &&
+      typeof details.end === "string" && /^\d{2}:\d{2}$/.test(details.end) &&
+      ((item.action === "schedule.task_point.assign" && details.previous_status === null && details.status === "assigned") ||
+       (item.action === "schedule.task_point.cancel" && details.previous_status === "assigned" && details.status === "cancelled"))) {
+    const before = details.previous_status === null ? "Kayıt yok" : "Atandı";
+    return `Görev ${details.assignment_id} · Nokta ${details.point_id} · Personel #${details.employee_id} · ${details.date} ${details.start}–${details.end}: ${before} → ${details.status === "assigned" ? "Atandı" : "İptal edildi"}`;
+  }
+  const openShiftStates = {open: "Açık", cancelled: "İptal edildi", approved: "Atandı",
+    none: "Başvuru yok", volunteered: "Gönüllü"};
+  if (["schedule.open_shift.create", "schedule.open_shift.cancel", "schedule.open_shift.approve",
+       "schedule.open_shift.response"].includes(item.action) &&
+      typeof details.offer_id === "string" && /^[a-f0-9]{24}$/.test(details.offer_id) &&
+      Object.hasOwn(details, "previous_status") &&
+      (details.previous_status === null || Object.hasOwn(openShiftStates, details.previous_status)) &&
+      Object.hasOwn(openShiftStates, details.status) &&
+      (item.action !== "schedule.open_shift.response" ||
+        (Number.isSafeInteger(details.employee_id) && details.employee_id > 0))) {
+    const employee = item.action === "schedule.open_shift.response" ? ` · Personel #${details.employee_id}` : "";
+    return `Açık vardiya ${details.offer_id}${employee}: ${details.previous_status === null ? "Kayıt yok" : openShiftStates[details.previous_status]} → ${openShiftStates[details.status]}`;
+  }
+  if (item.action === "document.retention_policy_changed" &&
+      Object.hasOwn(details, "previous_retention_days") && Object.hasOwn(details, "retention_days") &&
+      [details.previous_retention_days, details.retention_days].every(
+        (value) => value === null || (Number.isSafeInteger(value) && value >= 1 && value <= 365000))) {
+    const format = (value) => value === null ? "Belirlenmemiş" : `${value} gün`;
+    return `Belge saklama inceleme süresi: ${format(details.previous_retention_days)} → ${format(details.retention_days)}; belgeler silinmez`;
+  }
+  if (["document.printed", "document.signed"].includes(item.action) &&
+      Object.hasOwn(documentStatusLabels, details.previous_status) &&
+      Object.hasOwn(documentStatusLabels, details.status) &&
+      typeof details.document_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.document_id)) {
+    return `Belge ${details.document_id}: ${documentStatusLabels[details.previous_status]} → ${documentStatusLabels[details.status]}`;
+  }
+  if (item.action === "document.attachment_status" &&
+      Object.hasOwn(documentStatusLabels, details.previous_status) &&
+      Object.hasOwn(documentStatusLabels, details.status) &&
+      typeof details.document_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.document_id) &&
+      typeof details.attachment_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.attachment_id)) {
+    return `Belge ${details.document_id} · Ek ${details.attachment_id}: ${documentStatusLabels[details.previous_status]} → ${documentStatusLabels[details.status]}`;
+  }
+  if (["document.share_created", "document.share_revoked"].includes(item.action) &&
+      typeof details.share_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.share_id) &&
+      Number.isSafeInteger(details.employee_id) && details.employee_id > 0 &&
+      typeof details.month === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(details.month) &&
+      ((item.action === "document.share_created" && details.previous_status === null && details.status === "not_revoked") ||
+       (item.action === "document.share_revoked" && details.previous_status === "not_revoked" && details.status === "revoked"))) {
+    return `Paylaşım ${details.share_id} · Personel #${details.employee_id} · ${details.month}: ` +
+      `${details.previous_status === null ? "Kayıt yok" : "İptal edilmemiş"} → ${details.status === "revoked" ? "İptal edildi" : "İptal edilmemiş"}`;
+  }
+  if (["document.signer_signed", "document.signer_reopened"].includes(item.action) &&
+      Object.hasOwn(signerStatusLabels, details.previous_status) &&
+      Object.hasOwn(signerStatusLabels, details.status) &&
+      typeof details.document_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.document_id) &&
+      typeof details.signer_id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(details.signer_id)) {
+    return `Belge ${details.document_id} · İmzacı ${details.signer_id}: ${signerStatusLabels[details.previous_status]} → ${signerStatusLabels[details.status]}`;
+  }
+  if (item.action === "settings.workbook" &&
+      ["previous_sheets", "sheets", "changed_sheets", "previous_colors", "colors", "changed_colors"]
+        .every((key) => Number.isSafeInteger(details[key]) && details[key] >= 0)) {
+    return `Sayfa ayarı: ${details.previous_sheets} → ${details.sheets} (değişen ${details.changed_sheets}) · Hızlı renk: ${details.previous_colors} → ${details.colors} (değişen ${details.changed_colors})`;
+  }
+  if (item.action === "schedule.publish" && typeof details.month === "string" &&
+      /^\d{4}-\d{2}$/.test(details.month) && typeof details.discarded_month === "string" &&
+      /^\d{4}-\d{2}$/.test(details.discarded_month)) {
+    return `${details.month} yayımlandı · ${details.discarded_month} yayın kaydı onayla kaldırıldı; kayıtlı çizelge korunur`;
+  }
+  if (["schedule.scenario.create", "schedule.scenario.delete"].includes(item.action) &&
+      typeof details.month === "string" && /^\d{4}-\d{2}$/.test(details.month) &&
+      typeof details.scenario_id === "string" && /^[a-f0-9]{32}$/.test(details.scenario_id)) {
+    const validCount = (value) => Number.isSafeInteger(value) && value >= 0;
+    if (item.action === "schedule.scenario.create" && details.previous_rows === null && validCount(details.rows)) {
+      return `${details.month} · Senaryo ${details.scenario_id}: Kayıt yok → ${details.rows} satır`;
+    }
+    if (item.action === "schedule.scenario.delete" && validCount(details.previous_rows) && details.rows === null) {
+      return `${details.month} · Senaryo ${details.scenario_id}: ${details.previous_rows} satır → Silindi`;
+    }
+  }
+  const adjustmentActions = {
+    "operations.payroll_adjustment_request": [null, "pending"],
+    "operations.payroll_adjustment_approved": ["pending", "approved"],
+    "operations.payroll_adjustment_rejected": ["pending", "rejected"],
+  };
+  if (Object.hasOwn(adjustmentActions, item.action)) {
+    const [before, after] = adjustmentActions[item.action];
+    if (details.previous_status === before && details.status === after &&
+        typeof details.id === "string" && /^[a-f0-9]{32}$/.test(details.id) &&
+        Number.isSafeInteger(details.delivery_id) && details.delivery_id > 0 &&
+        typeof details.month === "string" && /^\d{4}-\d{2}$/.test(details.month)) {
+      const labels = {pending: "Bekliyor", approved: "Onaylandı", rejected: "Reddedildi"};
+      return `${details.month} · Teslim #${details.delivery_id} · Fiş ${details.id}: ${before === null ? "Kayıt yok" : labels[before]} → ${labels[after]}`;
+    }
+  }
+  if (item.action === "schedule.activities" && typeof details.date === "string" &&
+      Array.isArray(details.before) && Array.isArray(details.after)) {
+    const format = (records) => {
+      if (records.length > 80) return null;
+      if (!records.length) return "Kayıt yok";
+      if (!records.every((record) => record && ["break", "handover"].includes(record.kind) &&
+          typeof record.section === "string" && typeof record.start === "string" &&
+          typeof record.end === "string" && Number.isInteger(record.employee_id) &&
+          (record.recipient_id === null || Number.isInteger(record.recipient_id)))) return null;
+      return records.map((record) => `${record.kind === "break" ? "Mola" : "Devir"} · ${record.section} · ` +
+        `${record.start}–${record.end} · personel #${record.employee_id}` +
+        (record.recipient_id === null ? "" : ` → #${record.recipient_id}`)).join("; ");
+    };
+    const before = format(details.before), after = format(details.after);
+    if (before && after) return `${details.date}: ${before} → ${after}`;
+  }
+  if (item.action === "operations.close_step" && typeof details.name === "string" &&
+      Object.hasOwn(details, "previous_name") &&
+      (details.previous_name === null || typeof details.previous_name === "string") &&
+      typeof details.previous_stale === "boolean") {
+    const before = details.previous_name === null ? "Önceki kontrol yok" :
+      `${details.previous_name}${details.previous_stale ? " (önceki kontrol eski)" : ""}`;
+    return `Kapanış sorumlusu: ${before} → ${details.name}`;
+  }
+  if (item.action === "operations.overtime_budget" && typeof details.month === "string" &&
+      typeof details.section === "string" && Object.hasOwn(details, "previous_target") &&
+      Object.hasOwn(details, "target")) {
+    const format = (target) => target === null ? "Hedef yok" :
+      typeof target === "number" && Number.isFinite(target) && target >= 0 && target <= 10000
+        ? `${target.toLocaleString("tr-TR")} saat` : null;
+    const before = format(details.previous_target), after = format(details.target);
+    if (before && after) return `${details.month} · ${details.section} mesai hedefi: ${before} → ${after}`;
+  }
+  if (item.action === "linked_leave.hourly_rule" &&
+      typeof details.previous_configured === "boolean" && typeof details.configured === "boolean" &&
+      typeof details.description_changed === "boolean") {
+    const format = (configured, date) => !configured && date === "" ? "Tanımlı değil" :
+      configured && typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) ? `Yürürlük: ${date}` : null;
+    const before = format(details.previous_configured, details.previous_effective_date);
+    const after = format(details.configured, details.effective_date);
+    if (before && after) return `Saatlik izin açıklaması: ${before} → ${after}${details.description_changed ? " · Açıklama değişti" : ""}`;
+  }
+  if (item.action === "access.permissions") {
+    const valid = (value) => Array.isArray(value) && value.length <= 100 &&
+      value.every((code) => typeof code === "string" && code.length > 0 && code.length <= 80) &&
+      new Set(value).size === value.length;
+    if (valid(details.before) && valid(details.after)) {
+      const before = new Set(details.before), after = new Set(details.after);
+      const added = details.after.filter((code) => !before.has(code));
+      const removed = details.before.filter((code) => !after.has(code));
+      const labels = state.historyPermissionLabels || {};
+      const describe = (code) => Object.hasOwn(labels, code) && typeof labels[code] === "string"
+        ? `${labels[code]} (${code})` : code;
+      return `Yetkiler · Eklenen: ${added.map(describe).join(", ") || "yok"} · Kaldırılan: ${removed.map(describe).join(", ") || "yok"}`;
+    }
+  }
+  if (["handover.template.add", "handover.template.delete"].includes(item.action) &&
+      typeof details.name === "string" && Number.isInteger(details.step_count) && details.step_count >= 1 && details.step_count <= 20) {
+    return `Kontrol şablonu: ${details.name} · ${details.step_count} adım`;
+  }
+  if (["handover.recurring_template.add", "handover.recurring_template.delete"].includes(item.action) &&
+      typeof details.name === "string" && typeof details.section === "string" && typeof details.shift === "string" &&
+      ["daily", "weekly"].includes(details.repeat)) {
+    return `Şablon: ${details.name} · ${details.repeat === "daily" ? "Günlük" : "Haftalık"} · ${details.section} · ${details.shift}`;
+  }
+  if (item.action === "settings.backup_mirror" &&
+      typeof details.before === "string" && typeof details.after === "string") {
+    return `Yedek kopyası klasörü: ${details.before || "Kapalı"} → ${details.after || "Kapalı"}`;
+  }
+  if (item.action === "analytics.chart_note" &&
+      typeof details.month === "string" && typeof details.chart_key === "string" &&
+      (details.before === null || typeof details.before === "string") &&
+      typeof details.after === "string") {
+    const labels = {worked_hours: "Çalışma saati", overtime_hours: "Fazla mesai",
+      ubgt_hours: "UBGT saati", sick_days: "Raporlu gün", absence_days: "Devamsızlık",
+      unpaid_days: "Ücretsiz izin", annual_leave_days: "Yıllık izin"};
+    const chart = Object.hasOwn(labels, details.chart_key) ? labels[details.chart_key] : details.chart_key;
+    return `Grafik açıklaması (${details.month}, ${chart}): ${details.before === null ? "Kayıt yok" : details.before} → ${details.after}`;
+  }
+  if (item.action === "settings.backup" &&
+      Number.isInteger(details.previous_keep_automatic) && details.previous_keep_automatic >= 0 &&
+      Number.isInteger(details.keep_automatic) && details.keep_automatic >= 0) {
+    const label = (value) => value === 0 ? "Sınırsız" : `Son ${value} yedek`;
+    return `Otomatik yedek saklama: ${label(details.previous_keep_automatic)} → ${label(details.keep_automatic)}`;
+  }
+  if (item.action === "settings.user" &&
+      typeof details.previous === "string" && typeof details.current === "string") {
+    return `Yerel kullanıcı adı: ${details.previous} → ${details.current}`;
+  }
+  const taskStates = {open:"Açık", read:"Okundu", claimed:"Üstlenildi", completed:"Tamamlandı"};
+  const taskActions = {"handover.add":"Oluşturuldu", "handover.open":"Açık", "handover.read":"Okundu", "handover.claimed":"Üstlenildi",
+    "handover.completed":"Tamamlandı", "handover.done":"Durum güncellendi",
+    "handover.delete":"Silindi", "handover.checklist":"Kontrol adımı değişti",
+    "handover.receive":"Teslim teyidi"};
+  if (item.action?.startsWith("handover.") && item.action !== "handover.recurring.add" &&
+      Object.hasOwn(taskActions, item.action) &&
+      typeof details.note_id === "string" &&
+      (details.previous_status === null || Object.hasOwn(taskStates, details.previous_status)) &&
+      (details.status === null || Object.hasOwn(taskStates, details.status))) {
+    return `${typeof details.recurring_request_id === "string" ? `Seri: ${details.recurring_request_id} · ` : ""}` +
+      `${typeof details.recurring_request_id === "string" ? "Görev" : "Kayıt"}: ${details.note_id} · İşlem: ${taskActions[item.action]} · ` +
+      `${details.previous_status === null ? "Kayıt yok" : taskStates[details.previous_status]} → ${details.status === null ? "Silindi" : taskStates[details.status]}`;
+  }
+  if ((item.action === "operations.availability" || item.action === "operations.availability.delete") &&
+      Object.prototype.hasOwnProperty.call(details, "before") &&
+      Object.prototype.hasOwnProperty.call(details, "after")) {
+    const describe = (value) => {
+      if (value === null) return "Kayıt yok";
+      if (!value || typeof value !== "object" || typeof value.start_date !== "string" ||
+          typeof value.end_date !== "string" || !Array.isArray(value.unavailable_weekdays) ||
+          !Array.isArray(value.unavailable_ranges) ||
+          !["no_night", "no_weekend", "preference"].every((field) => typeof value[field] === "boolean")) return null;
+      const days = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+      if (!value.unavailable_weekdays.every((day) => Number.isInteger(day) && day >= 0 && day < days.length) ||
+          !value.unavailable_ranges.every((range) => range && typeof range.start === "string" && typeof range.end === "string")) return null;
+      const ranges = value.unavailable_ranges.map((range) => `${range.start}–${range.end}`).join(", ") || "yok";
+      return `${value.start_date}–${value.end_date}; ${value.preference ? "tercih" : "kesin kısıt"}; ` +
+        `çalışılamayan günler: ${value.unavailable_weekdays.map((day) => days[day]).join(", ") || "yok"}; ` +
+        `tarih aralıkları: ${ranges}; gece: ${value.no_night ? "uygun değil" : "kısıt yok"}; ` +
+        `hafta sonu: ${value.no_weekend ? "uygun değil" : "kısıt yok"}`;
+    };
+    const before = describe(details.before), after = describe(details.after);
+    if (before !== null && after !== null) return `Personel #${details.employee_id}: ${before} → ${after}`;
+  }
+  if (item.action === "settings.schedule_validation" &&
+      Number.isFinite(details.previous_rest_hours) && Number.isFinite(details.rest_hours) &&
+      details.previous_rest_hours !== details.rest_hours) {
+    return `Asgari dinlenme: ${details.previous_rest_hours.toLocaleString("tr-TR")} → ${details.rest_hours.toLocaleString("tr-TR")} saat`;
+  }
+  if (item.action === "settings.users" &&
+      Object.prototype.hasOwnProperty.call(details, "previous_role") &&
+      Object.prototype.hasOwnProperty.call(details, "role")) {
+    const roles = {admin: "Yönetici", viewer: "Yalnız görüntüleme", operator: "Özel yetkili"};
+    const label = (role) => role === null ? "Hesap yok" :
+      typeof role === "string" && Object.prototype.hasOwnProperty.call(roles, role) ? roles[role] : null;
+    const before = label(details.previous_role), after = label(details.role);
+    if (before && after) {
+      const changes = [];
+      if (before !== after) changes.push(`Kullanıcı rolü: ${before} → ${after}`);
+      if (details.previous_role !== null && details.role !== null && details.password_updated === true)
+        changes.push("Parola güncellendi");
+      if (changes.length) return changes.join(" · ");
+    }
+  }
+  if (item.action === "employee.status" && typeof details.previous_active === "boolean" &&
+      typeof details.active === "boolean") {
+    const status = (active) => active ? "Etkin" : "Pasif";
+    return `Personel durumu: ${status(details.previous_active)} → ${status(details.active)}`;
+  }
+  if (item.action === "balance.opening") {
+    const changes = [];
+    for (const [label, before, after, unit] of [
+      ["Yıllık izin açılışı", details.previous_annual_leave_days, details.annual_leave_days, "gün"],
+      ["Fazla mesai açılışı", details.previous_overtime_hours, details.overtime_hours, "saat"],
+    ]) {
+      if (Number.isFinite(after) && (before === null || Number.isFinite(before))) {
+        const format = (value) => value === null ? "Kayıt yok" : `${value.toLocaleString("tr-TR")} ${unit}`;
+        changes.push(`${label}: ${format(before)} → ${format(after)}`);
+      }
+    }
+    return changes.join(" · ");
+  }
+  return "";
 }
 
 function renderBackups() {
@@ -5805,6 +7253,7 @@ function renderBackups() {
       : backup.id.startsWith("before-restore-") ? "Geri yükleme öncesi" : "Elle oluşturuldu";
     return `<tr><td>${type}</td><td>${escapeHtml(created)}</td><td>${formatBytes(backup.size_bytes)}${backup.template_count === null || backup.template_count === undefined ? "" : `<br><small>${backup.template_count ? `${backup.template_count} özel tablo şablonu` : "Varsayılan tablo şablonları"}</small>`}</td><td><div class="archive-actions">
       <button class="button button-outline" type="button" data-backup-verify="${id}">Doğrula</button>
+      ${backupMirrorConfigured ? `<button class="button button-outline" type="button" data-backup-verify-copy="${id}">Kopyayı karşılaştır</button>` : ""}
       <button class="button button-light" type="button" data-backup-restore="${id}">Geri yükle</button>
     </div></td></tr>`;
   }).join("")}</tbody></table>`;
@@ -5812,8 +7261,28 @@ function renderBackups() {
 
 async function handleBackupClick(event) {
   const verify = event.target.closest("[data-backup-verify]");
+  const verifyCopy = event.target.closest("[data-backup-verify-copy]");
   const restore = event.target.closest("[data-backup-restore]");
-  if (verify) {
+  if (verifyCopy) {
+    verifyCopy.disabled = true;
+    try {
+      const result = await request("/api/backups/verify-copy", {
+        method: "POST", body: JSON.stringify({id: verifyCopy.dataset.backupVerifyCopy}),
+      });
+      const cell = verifyCopy.closest("td");
+      const summary = cell.querySelector(".backup-copy-contents") || document.createElement("p");
+      summary.className = "backup-copy-contents";
+      summary.setAttribute("role", "status");
+      summary.textContent = `Yerel yedek ve kopyası karşılaştırma anında eşleşti; ${result.template_count} şablon kontrol edildi. Bulut eşitlemesi doğrulanmadı.`;
+      cell.append(summary);
+    } catch (error) {
+      const previous = verifyCopy.closest("td").querySelector(".backup-copy-contents");
+      if (previous) previous.remove();
+      toast(error.message, true);
+    } finally {
+      verifyCopy.disabled = false;
+    }
+  } else if (verify) {
     verify.disabled = true;
     try {
       const { backup } = await request("/api/backups/verify", {
@@ -6125,7 +7594,12 @@ async function restoreArchiveRevision() {
   }
 }
 
+let excelExportInProgress = false;
 async function downloadExcel(kind, options = {}) {
+  if (excelExportInProgress) {
+    toast("Başka bir Excel kaydı devam ediyor; tamamlanmasını bekleyin.", true);
+    return false;
+  }
   const month = options.month || (kind === "schedule" ? state.scheduleMonth : state.attendanceMonth);
   const dirty = options.month ? false : (kind === "schedule" ? state.scheduleDirty : state.attendanceDirty);
   if (dirty && !window.confirm("Kaydedilmemiş değişiklikler Excel'e aktarılmaz. Kayıtlı verilerle devam edilsin mi?")) return false;
@@ -6134,6 +7608,7 @@ async function downloadExcel(kind, options = {}) {
   const params = new URLSearchParams({ kind, month, week: String(week) });
   if (employee) params.set("employee", employee);
   const output = el(`#${kind}-export-location`);
+  excelExportInProgress = true;
   try {
     const environment = await request("/api/environment");
     if (environment.desktop) {
@@ -6156,23 +7631,42 @@ async function downloadExcel(kind, options = {}) {
       suggestedName: filename,
       types: [{ description: "Excel dosyası", accept: { "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"] } }],
     });
-    const response = await fetch(`/api/export?${params}`);
+    let response;
+    try {
+      response = await fetch(`/api/export?${params}`);
+    } catch (error) {
+      if (error instanceof TypeError || error?.cause instanceof TypeError) {
+        throw new Error("Excel dosyası sunucudan indirilemedi. Seçtiğiniz dosya değiştirilmedi; bağlantıyı kontrol edip Excel'i yeniden kaydetmeyi deneyin.", { cause: error });
+      }
+      throw error;
+    }
     const contentType = response.headers.get("content-type") || "";
     if (!response.ok) {
       const problem = contentType.includes("application/json") ? await response.json() : {};
       throw new Error(problem.error || "Excel çıktısı oluşturulamadı.");
     }
+    let blob;
+    try {
+      blob = await response.blob();
+    } catch (error) {
+      if (error instanceof TypeError || error?.cause instanceof TypeError) {
+        throw new Error("Excel indirmesi yarıda kaldı. Seçtiğiniz dosya değiştirilmedi; bağlantıyı kontrol edip Excel'i yeniden kaydetmeyi deneyin.", { cause: error });
+      }
+      throw error;
+    }
     const writable = await handle.createWritable();
-    await writable.write(await response.blob());
+    await writable.write(blob);
     await writable.close();
     output.textContent = `Kaydedildi: ${handle.name}`;
     toast("Excel seçtiğiniz konuma kaydedildi.");
     return true;
   } catch (error) {
     if (error.name === "AbortError") return false;
-    output.textContent = `Excel kaydedilemedi: ${error.message}`;
+    output.textContent = `Excel kaydı tamamlanamadı veya doğrulanamadı: ${error.message}`;
     toast(error.message, true);
     return false;
+  } finally {
+    excelExportInProgress = false;
   }
 }
 
@@ -6444,9 +7938,11 @@ function registerOutputEvents() {
     el("#output-title").textContent = ({ schedule: "Vardiya çıktısı", attendance: "Puantaj çıktısı", archive: "Arşiv çıktısı", import: "İçe aktarma önizlemesi" })[kind];
     el("#output-start").value = selected
       ? `${excelColumnName(Math.min(selected.col, selected.endCol))}${Math.min(selected.row, selected.endRow)}` : "A1";
+    const outputRowCount = table.dataset.virtualized === "true"
+      ? Number(table.dataset.layoutRows) : table.tBodies[0].rows.length;
     el("#output-end").value = selected
       ? `${excelColumnName(Math.max(selected.col, selected.endCol))}${Math.max(selected.row, selected.endRow)}`
-      : `${excelColumnName(table.tHead.rows[0].cells.length - (simple ? 0 : 1))}${table.tBodies[0].rows.length + (simple ? 1 : 0)}`;
+      : `${excelColumnName(table.tHead.rows[0].cells.length - (simple ? 0 : 1))}${outputRowCount + (simple ? 1 : 0)}`;
     const printArea = !simple && !selected && sheetSettings(kind).page_setup?.print_area;
     if (printArea) {
       const [start, end] = printArea.split(":");
@@ -6473,9 +7969,22 @@ function registerOutputEvents() {
     if (simple && !table) throw new Error("Çıktısı alınacak tablo artık mevcut değil.");
     if (simple) return outputSimpleTableImage(table, el("#output-start").value, el("#output-end").value, kind);
     const render = () => outputTableImage(kind, el("#output-start").value, el("#output-end").value);
+    const renderAllRows = () => {
+      const workbookTable = el(`#${kind}-table`);
+      if (workbookTable.dataset.virtualized === "true"
+          && workbookTable.dataset.virtualFull !== "true") {
+        workbookTable.__setVirtualFull?.(true);
+        try {
+          return render();
+        } finally {
+          workbookTable.__setVirtualFull?.(false);
+        }
+      }
+      return render();
+    };
     return kind === "schedule" && el("#output-scope").value === "all"
-      ? withUnfilteredScheduleOutput(render)
-      : render();
+      ? withUnfilteredScheduleOutput(renderAllRows)
+      : renderAllRows();
   };
   el("#output-preview-button").addEventListener("click", async (event) => {
     const button = event.currentTarget;
@@ -7688,14 +9197,14 @@ function registerImportEvents() {
     try {
       const result = importSourceMode === "mapped"
         ? await request("/api/import-mapped-preview", {
-          method: "POST",
+          method: "POST", vpSuppressSaved: true, vpPreview: true,
           body: JSON.stringify({
             month, text: source.value, mapping: importMapping(), fields, existing: importExistingRows(), partial: true,
             filename: documentData?.filename || "Düzenlenen metin", page: tableIndex + 1,
           }),
         })
         : await request("/api/import-preview", {
-          method: "POST",
+          method: "POST", vpSuppressSaved: true, vpPreview: true,
           body: JSON.stringify({ ...documentData, month, fields, existing: importExistingRows(), partial: true }),
         });
       if (versionOfPreview !== previewVersion || versionOfFile !== fileVersion) return;
@@ -7751,7 +9260,7 @@ function registerImportEvents() {
         try {
           const versionOfPreview = previewVersion;
           const result = await request("/api/import-preview", {
-            method: "POST", body: JSON.stringify({ ...documentData, month, existing: importExistingRows(), partial: true }),
+            method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify({ ...documentData, month, existing: importExistingRows(), partial: true }),
           });
           if (version === fileVersion && versionOfPreview === previewVersion && month === state.scheduleMonth) {
             showPreview(result.rows, month, result.comparison, result.review, result.rows);
@@ -7920,7 +9429,7 @@ function registerImportEvents() {
     const versionOfFile = fileVersion;
     try {
       const result = await request("/api/import-mapped-preview", {
-        method: "POST",
+        method: "POST", vpSuppressSaved: true, vpPreview: true,
         body: JSON.stringify({
           month, text: source.value, mapping: importMapping(), existing: importExistingRows(), partial: true,
           filename: documentData?.filename || "Düzenlenen metin", page: tableIndex + 1,
@@ -8094,7 +9603,7 @@ async function previewForm() {
   status.textContent = "Önizleme hazırlanıyor…";
   try {
     const result = await request("/api/forms/preview", {
-      method: "POST", body: JSON.stringify(formPayload()),
+      method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify(formPayload()),
     });
     if (sequence !== state.formPreviewSequence) return;
     el("#form-preview").textContent = result.text;
@@ -8149,22 +9658,32 @@ async function saveFormBlob(blob, extension, suggestedName) {
   return handle.name;
 }
 
-async function saveReportFile(path, extension, suggestedName) {
-  const environment = await request("/api/environment");
-  if (environment.desktop) {
-    const separator = path.includes("?") ? "&" : "?";
-    const result = await request(`${path}${separator}save=1`, { method: "POST", body: JSON.stringify({}) });
-    if (!result.cancelled) toast(`Kaydedildi: ${result.path}`);
-    return !result.cancelled;
-  }
-  const blob = await request(path);
+const reportExportsInProgress = new Set();
+async function saveReportFile(path, extension, suggestedName, isCurrent = () => true) {
+  const key = JSON.stringify([path, extension]);
+  if (reportExportsInProgress.has(key)) throw new Error("Bu raporun kaydı devam ediyor; bitmesini bekleyin.");
+  reportExportsInProgress.add(key);
   try {
-    const name = await saveFormBlob(blob, extension, suggestedName);
-    toast(`Kaydedildi: ${name}`);
-    return true;
-  } catch (error) {
-    if (error.name === "AbortError") return false;
-    throw error;
+    const environment = await request("/api/environment");
+    if (!isCurrent()) throw new Error("Rapor seçimi değişti; yeniden çalıştırın.");
+    if (environment.desktop) {
+      const separator = path.includes("?") ? "&" : "?";
+      const result = await request(`${path}${separator}save=1`, { method: "POST", body: JSON.stringify({}) });
+      if (!result.cancelled) toast(`Kaydedildi: ${result.path}`);
+      return !result.cancelled;
+    }
+    const blob = await request(path);
+    if (!isCurrent()) throw new Error("Rapor seçimi değişti; yeniden çalıştırın.");
+    try {
+      const name = await saveFormBlob(blob, extension, suggestedName);
+      toast(`Kaydedildi: ${name}`);
+      return true;
+    } catch (error) {
+      if (error.name === "AbortError") return false;
+      throw error;
+    }
+  } finally {
+    reportExportsInProgress.delete(key);
   }
 }
 
@@ -8268,7 +9787,7 @@ async function runMonthCloseStep(action) {
   } else if (action === "export") {
     const step = el('#month-close-dialog [data-close-step="export"]');
     if (!(await downloadExcel("attendance"))) {
-      if (step.dataset.status !== "done") setMonthCloseStep("export", step.dataset.payroll ? "warning" : "", "Puantaj Excel kaydı iptal edildi veya tamamlanmadı; tekrar deneyin.");
+      if (step.dataset.status !== "done") setMonthCloseStep("export", step.dataset.payroll ? "warning" : "", "Puantaj Excel kaydı iptal edildi veya sonucu doğrulanamadı; tekrar denemeden önce hedef dosyayı kontrol edin.");
       return;
     }
     step.dataset.excel = "1";
@@ -8420,6 +9939,7 @@ function registerFormEvents() {
 }
 
 function registerEvents() {
+  initializeEditingPresence();
   registerOutputEvents();
   registerAttendanceEventEvents();
   registerAttendanceRosterEvents();
@@ -8431,19 +9951,9 @@ function registerEvents() {
   el("#close-archive-revisions").addEventListener("click", () => el("#archive-revision-dialog").close());
   el("#backup-list").addEventListener("click", handleBackupClick);
   el("#backup-retention-form").addEventListener("submit", saveBackupRetention);
-  el("#create-backup").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    button.disabled = true;
-    try {
-      await request("/api/backups", { method: "POST", body: JSON.stringify({}) });
-      await loadBackups();
-      toast("Yedek oluşturuldu ve doğrulandı.");
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      button.disabled = false;
-    }
-  });
+  el("#backup-tier-preview-form").addEventListener("submit", previewBackupTiers);
+  el("#backup-tier-preview-form").addEventListener("input", clearBackupTierPreview);
+  el("#create-backup").addEventListener("click", (event) => createBackup(event.currentTarget));
   document.querySelectorAll("[data-archive-kind]").forEach((button) => button.addEventListener("click", () => {
     state.archiveKind = button.dataset.archiveKind;
     document.querySelectorAll("[data-archive-kind]").forEach((tab) => {
@@ -8593,6 +10103,17 @@ function registerEvents() {
   el("#schedule-table").addEventListener("change", handleScheduleChange);
   el("#schedule-table").addEventListener("click", handleScheduleClick);
   el("#schedule-table").addEventListener("dblclick", handleScheduleDoubleClick);
+  el("#schedule-table").addEventListener("focusin", (event) => {
+    const select = event.target.closest("select.employee-name-editor[data-options-hydrated]");
+    if (select) hydrateSchedulePersonSelect(select);
+  });
+  el("#schedule-table").addEventListener("focusout", (event) => {
+    const select = event.target.closest("select.employee-name-editor[data-options-hydrated]");
+    if (!select) return;
+    setTimeout(() => {
+      if (select.isConnected && document.activeElement !== select) dehydrateSchedulePersonSelect(select);
+    }, 0);
+  });
   el("#schedule-table").addEventListener("dragover", (event) => {
     const cell = event.target.closest("td[data-shift-day]");
     if (!cell) return;
@@ -8719,7 +10240,12 @@ function registerEvents() {
   el("#period-check-content").addEventListener("click", handlePeriodCheckClick);
   el("#schedule-period-check-flow").addEventListener("click", handlePeriodCheckFlowClick);
   el("#attendance-period-check-flow").addEventListener("click", handlePeriodCheckFlowClick);
-  el("#open-guide").addEventListener("click", () => el("#guide-dialog").showModal());
+  el("#open-guide").addEventListener("click", () => {
+    const help = currentViewHelp();
+    el("#guide-context").textContent = help ? `Bu ekran: ${help}` : "";
+    el("#guide-context").hidden = !help;
+    el("#guide-dialog").showModal();
+  });
   function openPersonEntry() {
     const guide = el(".easy-guide");
     window.requestAnimationFrame(() => {
@@ -8811,7 +10337,7 @@ el("#attendance-table").addEventListener("dblclick", (event) => {
   });
   el("#deactivate-person").addEventListener("click", async () => {
     const personId = Number(el("#existing-person").value);
-    if (!personId) {
+    if (!Number.isSafeInteger(personId) || personId < 1) {
       toast("Önce pasife alınacak personeli seçin.", true);
       return;
     }
@@ -8833,7 +10359,9 @@ el("#attendance-table").addEventListener("dblclick", (event) => {
   el("#existing-person").addEventListener("change", updatePersonActions);
   el("#delete-person").addEventListener("click", deleteSelectedPerson);
   el("#activate-person").addEventListener("click", async () => {
-    const person = state.people.find((item) => item.id === Number(el("#existing-person").value));
+    const personId = Number(el("#existing-person").value);
+    if (!Number.isSafeInteger(personId) || personId < 1) return;
+    const person = state.people.find((item) => item.id === personId);
     if (!person) return;
     try {
       await request(`/api/people/${person.id}/active`, {
@@ -8880,8 +10408,23 @@ function setupCompactRibbon() {
   document.body.classList.add("compact-ribbon-ready");
 }
 
+function reportStartupInitialization(outcome) {
+  let sent = false;
+  const send = () => {
+    const report = window.pywebview?.api?.report_startup_initialization;
+    if (sent || typeof report !== "function") return;
+    sent = true;
+    Promise.resolve().then(() => report(outcome)).then((recorded) => {
+      if (recorded === false) console.error("Arayüz başlangıç ölçümü kaydedilemedi.");
+    }).catch((error) => console.error("Arayüz başlangıç ölçümü kaydedilemedi", error));
+  };
+  window.addEventListener("pywebviewready", send, { once: true });
+  send();
+}
+
 async function start() {
   const initializationErrors = [];
+  let initialDataFailed = false;
   for (const [label, initialize] of [
     ["İçe aktarma", registerImportEvents],
     ["Biçimlendirme araçları", installFormatToolbars],
@@ -8914,7 +10457,10 @@ async function start() {
       request("/api/ui-settings").then((result) => {
         state.uiSettings = result.settings;
         document.dispatchEvent(new CustomEvent("ui-settings-changed"));
-      }).catch((error) => console.warn("Görünüm ayarları yüklenemedi", error)),
+      }).catch((error) => {
+        initialDataFailed = true;
+        console.warn("Görünüm ayarları yüklenemedi", error);
+      }),
       loadScheduleSections(),
     ]);
     state.workbookSettings = workbookSettings;
@@ -8927,8 +10473,9 @@ async function start() {
     state.scheduleValidationSettings = validationSettings;
     el("#schedule-min-rest-hours").value = String(validationSettings.minimum_rest_hours);
     renderScheduleValidationStatus();
-    await loadSchedule();
+    if (await loadSchedule() === false) initialDataFailed = true;
   } catch (error) {
+    initialDataFailed = true;
     toast(error.message, true);
   } finally {
     const loader = el("#app-loader");
@@ -8936,7 +10483,11 @@ async function start() {
       loader.classList.add("done");
       setTimeout(() => loader.remove(), 400);
     }
+    reportStartupInitialization(initialDataFailed || initializationErrors.length ? "partial" : "complete");
   }
 }
 
-start();
+start().catch((error) => {
+  console.error("Başlangıç akışı tamamlanamadı", error);
+  reportStartupInitialization("partial");
+});

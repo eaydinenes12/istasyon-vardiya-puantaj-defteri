@@ -706,12 +706,25 @@ async function ttOpenPersonnel() {
   dialog.ttListeners?.abort();
   dialog.ttListeners = new AbortController();
   const listen = { signal: dialog.ttListeners.signal };
-  const view = { search: "", status: "active", section: "", staff: "", columns: ["title", "home_section", "staff_type", "payroll_code"] };
+  const view = { search: "", status: "active", section: "", staff: "", columns: ["title", "home_section", "staff_type", "payroll_code"], widths: {} };
   const selected = new Set();
+  let selectedView = "";
+  let savedViews = [];
+  let viewsRevision = "";
   let people = [];
   const load = async () => {
     people = (await request("/api/personnel-overview")).people;
     for (const id of [...selected]) if (!people.some((person) => person.id === id)) selected.delete(id);
+  };
+  const loadViews = async () => {
+    const result = await request("/api/personnel-views");
+    savedViews = result.views;
+    viewsRevision = result.revision;
+  };
+  const saveViews = async (views) => {
+    const result = await request("/api/personnel-views", {method:"PUT", body:JSON.stringify({views, revision:viewsRevision})});
+    savedViews = result.views;
+    viewsRevision = result.revision;
   };
   const sections = () => [...new Set([...SECTIONS, ...people.map((person) => person.home_section).filter(Boolean)])];
   const filtered = () => {
@@ -729,8 +742,12 @@ async function ttOpenPersonnel() {
   };
   const render = () => {
     const rows = filtered();
-    const views = ttSettings().personnel_views || [];
-    const columns = TT_PERSONNEL_COLUMNS.filter(([field]) => view.columns.includes(field));
+    const selectable = rows.filter((person) => Number.isSafeInteger(person.id) && person.id > 0);
+    const views = savedViews;
+    const columns = view.columns.map((field) => TT_PERSONNEL_COLUMNS.find(([id]) => id === field)).filter(Boolean);
+    const columnsOpen = dialog.querySelector(".personnel-columns")?.open || false;
+    const sized = columns.some(([field]) => Number.isInteger(view.widths[field]));
+    const tableWidth = 44 + 200 + 100 + 300 + columns.reduce((total, [field]) => total + (view.widths[field] || 140), 0);
     dialog.querySelector(".extras-body").innerHTML = `<div class="personnel-tools">
       <input type="search" placeholder="Ad, görev, sicil veya telefon ara" value="${escapeHtml(view.search)}" data-p="search" aria-label="Personel ara">
       <select data-p="status" aria-label="Durum"><option value="active"${view.status === "active" ? " selected" : ""}>Aktif</option>
@@ -740,12 +757,20 @@ async function ttOpenPersonnel() {
       <select data-p="staff" aria-label="Personel türü"><option value="">Tüm türler</option>
         <option value="shift"${view.staff === "shift" ? " selected" : ""}>Vardiyalı</option><option value="nonshift"${view.staff === "nonshift" ? " selected" : ""}>Vardiya dışı</option></select>
       <select data-p="saved" aria-label="Kayıtlı listeler"><option value="">Kayıtlı listeler…</option>${views.map((item, index) =>
-        `<option value="${index}">${escapeHtml(item.name)}</option>`).join("")}</select>
+        `<option value="${index}"${selectedView === String(index) ? " selected" : ""}>${escapeHtml(item.name)}</option>`).join("")}</select>
       <button class="button button-light" type="button" data-p-act="save-view">Bu listeyi kaydet</button>
       <button class="button button-light" type="button" data-p-act="delete-view"${views.length ? "" : " disabled"}>Kayıtlı listeyi sil</button>
+      <button class="button button-light" type="button" data-p-act="refresh-views">Listeleri yenile</button>
     </div>
-    <details class="personnel-columns"><summary>Sütunlar</summary>${TT_PERSONNEL_COLUMNS.map(([field, label]) =>
-      `<label><input type="checkbox" data-p-col="${field}"${view.columns.includes(field) ? " checked" : ""}> ${label}</label>`).join("")}</details>
+    <details class="personnel-columns"${columnsOpen ? " open" : ""}><summary>Sütunlar</summary>${TT_PERSONNEL_COLUMNS.map(([field, label]) =>
+      `<label><input type="checkbox" data-p-col="${field}"${view.columns.includes(field) ? " checked" : ""}> ${label}</label>`).join("")}
+      <p class="controls-hint">Seçili sütunların sırasını ve genişliğini düzenleyin; genişliği boş bırakırsanız varsayılan kullanılır. Listeyi kaydettiğinizde görünüm saklanır.</p>
+      ${columns.map(([field, label], index) => `<div>
+        <span>${label}</span>
+        <button type="button" data-p-move="${field}" data-p-direction="-1" aria-label="${label} sütununu bir sıra öne taşı"${index === 0 ? " disabled" : ""}>↑</button>
+        <button type="button" data-p-move="${field}" data-p-direction="1" aria-label="${label} sütununu bir sıra geri taşı"${index === columns.length - 1 ? " disabled" : ""}>↓</button>
+        <label>${label} genişliği (piksel) <input type="number" min="80" max="600" step="1" data-p-width="${field}" value="${view.widths[field] || ""}" placeholder="${sized ? "140" : "Otomatik"}"></label>
+      </div>`).join("")}</details>
     <div class="personnel-bulk" aria-live="polite"><b>${selected.size}</b> seçili ·
       <button class="button button-light" type="button" data-p-bulk="activate">Aktif yap</button>
       <button class="button button-light" type="button" data-p-bulk="deactivate">Pasife al</button>
@@ -756,19 +781,22 @@ async function ttOpenPersonnel() {
       <button class="button button-light" type="button" data-p-bulk="uncolor">Rengi kaldır</button>
       <button class="button button-danger" type="button" data-p-bulk="delete">Sil</button>
     </div>
-    <div class="controls-table-wrap personnel-table-wrap"><table class="archive-table extras-table personnel-table">
-      <thead><tr><th><input type="checkbox" data-p-all aria-label="Tümünü seç"${rows.length && rows.every((person) => selected.has(person.id)) ? " checked" : ""}></th>
+    <div class="controls-table-wrap personnel-table-wrap"><table class="archive-table extras-table personnel-table"${sized ? ` style="table-layout:fixed;width:${tableWidth}px"` : ""}>
+      ${sized ? `<colgroup><col style="width:44px"><col style="width:200px"><col style="width:100px">${columns.map(([field]) => `<col style="width:${view.widths[field] || 140}px">`).join("")}<col style="width:300px"></colgroup>` : ""}
+      <thead><tr><th><input type="checkbox" data-p-all aria-label="Tümünü seç"${selectable.length && selectable.every((person) => selected.has(person.id)) ? " checked" : ""}${selectable.length ? "" : " disabled"}></th>
         <th>Ad soyad</th><th>Durum</th>${columns.map(([, label]) => `<th>${label}</th>`).join("")}<th></th></tr></thead>
       <tbody>${rows.map((person) => `<tr data-person-id="${person.id}" class="${person.active ? "" : "is-passive"}">
-        <td><input type="checkbox" data-p-pick${selected.has(person.id) ? " checked" : ""} aria-label="${escapeHtml(person.name)} seç"></td>
+        <td><input type="checkbox" data-p-pick${selected.has(person.id) ? " checked" : ""}${Number.isSafeInteger(person.id) && person.id > 0 ? "" : " disabled"} aria-label="${escapeHtml(person.name)} seç"></td>
         <td>${escapeHtml(person.name)}${person.card_missing?.length
           ? ` <small class="card-missing-badge" title="Eksik kart bilgisi: ${escapeHtml(person.card_missing.join(", "))}">Kart eksik (${person.card_missing.length})</small>` : ""}</td><td>${person.active ? "Aktif" : "Pasif"}</td>
         ${columns.map(([field]) => `<td>${cell(person, field)}</td>`).join("")}
         <td><div class="personnel-row-actions">
+          ${Number.isSafeInteger(person.id) && person.id > 0 ? `
           <button class="button button-light" type="button" data-p-home>Ana sayfa</button>
           <button class="button button-light" type="button" data-p-leave>İzin</button>
           <button class="button button-light" type="button" data-p-record>Tutanak</button>
-          <button class="button button-light" type="button" data-p-card>Kart</button>
+          <button class="button button-light" type="button" data-p-card>Kart</button>` :
+          '<span>Personel kimliği güvenle okunamadığı için işlem yapılamaz.</span>'}
         </div></td></tr>`).join("")
         || `<tr><td colspan="${columns.length + 4}" class="archive-empty">Bu süzgece uyan personel yok.</td></tr>`}</tbody></table></div>
     <p class="dialog-help">${rows.length} kişi listeleniyor (toplam ${people.length}). Pasif personel vardiya ve puantaj listelerinde görünmez; geçmiş kayıtlar korunur.</p>`;
@@ -776,29 +804,47 @@ async function ttOpenPersonnel() {
   const bulk = async (action, value) => {
     const ids = [...selected];
     if (!ids.length) { toast("Önce listeden personel seçin.", true); return; }
-    let force = false;
+    if (ids.some((id) => !Number.isSafeInteger(id) || id < 1)) throw new Error("Personel kimliği güvenle okunamadı; işlem yapılmadı.");
+    const submit = async (body) => {
+      try {
+        return await request("/api/personnel/bulk", { method: "POST", body: JSON.stringify(body) });
+      } catch (error) {
+        throw new Error(`Toplu işlem tamamlanamadı: ${error.message}. Bazı kişiler değişmiş olabilir; yeniden denemeden önce personel listesini kontrol edin.`);
+      }
+    };
     if (action === "delete") {
       if (!confirm(`${ids.length} personel silinsin mi? Kaydı olmayanlar hemen silinir.`)) return;
     }
-    let result = await request("/api/personnel/bulk", { method: "POST", body: JSON.stringify({ ids, action, value }) });
-    if (action === "delete" && result.blocked.length) {
-      const names = people.filter((person) => result.blocked.includes(person.id)).map((person) => person.name).join(", ");
-      if (confirm(`${names} için kayıtlı vardiya/puantaj var. Bu kayıtlarla birlikte kalıcı olarak silinsin mi? (Hayır derseniz pasife alınabilir.)`)) {
-        force = true;
-        const second = await request("/api/personnel/bulk", { method: "POST", body: JSON.stringify({ ids: result.blocked, action, force }) });
-        result = { done: [...result.done, ...second.done], blocked: second.blocked };
+    let result = await submit({ ids, action, value });
+    const awaitingConfirmation = result.blocked.filter((id) => result.previews?.[String(id)]);
+    if (action === "delete" && awaitingConfirmation.length) {
+      const details = people.filter((person) => awaitingConfirmation.includes(person.id)).map((person) => {
+        const records = result.previews[String(person.id)].records;
+        return `${result.previews[String(person.id)].name}: ${records.schedule_months} vardiya ayı, ${records.attendance_months} puantaj ayı, ${records.events} izin/devamsızlık kaydı, ${records.openings} devir bakiyesi`;
+      }).join("\n");
+      if (confirm(`${details}\n\nBu personel ve kayıtları kalıcı olarak silinsin mi? (Hayır derseniz pasife alınabilir.)`)) {
+        const confirmations = Object.fromEntries(awaitingConfirmation.map((id) => [String(id), result.previews[String(id)].confirmation]));
+        const second = await submit({ ids: awaitingConfirmation, action, force: true, confirmations });
+        result = { done: [...result.done, ...second.done], blocked: [...result.blocked.filter((id) => !awaitingConfirmation.includes(id)), ...second.blocked], errors: {...result.errors, ...second.errors} };
       }
     }
-    toast(`${result.done.length} personel güncellendi.${result.blocked.length ? ` ${result.blocked.length} kişi kayıtları nedeniyle silinmedi.` : ""}`);
+    const errors = Object.entries(result.errors || {}).map(([id, message]) =>
+      `${people.find((person) => String(person.id) === id)?.name || id}: ${message}`);
+    const summary = `${result.done.length} personel güncellendi.${result.blocked.length ? ` ${result.blocked.length} kişi ${action === "delete" ? "silinmedi" : "güncellenmedi"}.` : ""}${errors.length ? ` ${errors.join(" ")}` : ""}`;
     result.done.forEach((id) => { if (action === "delete") selected.delete(id); });
-    await load();
-    await loadPeople();
+    try {
+      await load();
+      await loadPeople();
+    } catch (error) {
+      throw new Error(`${summary} Personel listesi yenilenemedi: ${error.message}. Tekrar denemeden listeyi kontrol edin.`);
+    }
     if (typeof gridLoadTags === "function" && (action === "color" || action === "uncolor")) gridLoadTags();
     if (action !== "color" && action !== "uncolor" && action !== "section" && action !== "staff_type") {
       renderSchedule();
       renderAttendance();
     }
     render();
+    toast(summary, errors.length > 0);
   };
   dialog.addEventListener("input", (event) => {
     if (!event.target.matches('[data-p="search"]')) return;
@@ -815,17 +861,45 @@ async function ttOpenPersonnel() {
       if (target.matches('[data-p="status"], [data-p="section"], [data-p="staff"]')) {
         view[target.dataset.p] = target.value;
       } else if (target.matches('[data-p="saved"]')) {
-        const saved = (ttSettings().personnel_views || [])[Number(target.value)];
+        selectedView = target.value;
+        const saved = selectedView === "" ? null : savedViews[Number(selectedView)];
         if (saved) {
+          const known = new Set(TT_PERSONNEL_COLUMNS.map(([field]) => field));
+          if (!Array.isArray(saved.columns) || new Set(saved.columns).size !== saved.columns.length ||
+              saved.columns.some((field) => !known.has(field)) ||
+              (saved.widths != null && (typeof saved.widths !== "object" || Array.isArray(saved.widths) ||
+                Object.entries(saved.widths).some(([field, width]) => !known.has(field) || !Number.isInteger(width) || width < 80 || width > 600)))) {
+            selectedView = "";
+            toast("Kayıtlı listenin sütun düzeni geçersiz; liste uygulanmadı.", true);
+            render();
+            return;
+          }
           Object.assign(view, { search: "", status: "active", section: "", staff: "" }, saved.filters);
-          if (saved.columns?.length) view.columns = [...saved.columns];
+          view.columns = Object.prototype.hasOwnProperty.call(saved, "widths") ? [...saved.columns] :
+            TT_PERSONNEL_COLUMNS.map(([field]) => field).filter((field) => saved.columns.includes(field));
+          view.widths = {...(saved.widths || {})};
         }
       } else if (target.matches("[data-p-col]")) {
         view.columns = target.checked ? [...view.columns, target.dataset.pCol] : view.columns.filter((field) => field !== target.dataset.pCol);
+      } else if (target.matches("[data-p-width]")) {
+        if (target.value === "") {
+          delete view.widths[target.dataset.pWidth];
+          render();
+          return;
+        }
+        const width = Number(target.value);
+        if (!Number.isInteger(width) || width < 80 || width > 600) {
+          toast("Sütun genişliği 80–600 piksel arasında olmalıdır.", true);
+          render();
+          return;
+        }
+        view.widths[target.dataset.pWidth] = width;
       } else if (target.matches("[data-p-all]")) {
-        filtered().forEach((person) => { if (target.checked) selected.add(person.id); else selected.delete(person.id); });
+        filtered().filter((person) => Number.isSafeInteger(person.id) && person.id > 0)
+          .forEach((person) => { if (target.checked) selected.add(person.id); else selected.delete(person.id); });
       } else if (target.matches("[data-p-pick]")) {
         const id = Number(target.closest("[data-person-id]").dataset.personId);
+        if (!Number.isSafeInteger(id) || id < 1) throw new Error("Personel kimliği güvenle okunamadı; işlem yapılmadı.");
         if (target.checked) selected.add(id); else selected.delete(id);
       } else if (target.matches("[data-p-bulk-section]") && target.value) {
         await bulk("section", target.value === "__clear__" ? "" : target.value);
@@ -843,11 +917,22 @@ async function ttOpenPersonnel() {
     }
   }, listen);
   dialog.addEventListener("click", async (event) => {
-    const button = event.target.closest("[data-p-act], [data-p-bulk], [data-p-card], [data-p-home], [data-p-leave], [data-p-record]");
+    const button = event.target.closest("[data-p-act], [data-p-bulk], [data-p-card], [data-p-home], [data-p-leave], [data-p-record], [data-p-move]");
     if (!button) return;
     try {
-      if (button.matches("[data-p-card], [data-p-home], [data-p-leave], [data-p-record]")) {
+      if (button.matches("[data-p-move]")) {
+        const index = view.columns.indexOf(button.dataset.pMove);
+        const next = index + Number(button.dataset.pDirection);
+        if (index >= 0 && next >= 0 && next < view.columns.length) {
+          [view.columns[index], view.columns[next]] = [view.columns[next], view.columns[index]];
+          render();
+          const moved = dialog.querySelector(`[data-p-move="${button.dataset.pMove}"][data-p-direction="${button.dataset.pDirection}"]`);
+          const alternate = dialog.querySelector(`[data-p-move="${button.dataset.pMove}"]:not(:disabled)`);
+          (moved && !moved.disabled ? moved : alternate)?.focus();
+        }
+      } else if (button.matches("[data-p-card], [data-p-home], [data-p-leave], [data-p-record]")) {
         const personId = Number(button.closest("[data-person-id]").dataset.personId);
+        if (!Number.isSafeInteger(personId) || personId < 1) throw new Error("Personel kimliği güvenle okunamadı; işlem yapılmadı.");
         dialog.close();
         if (button.matches("[data-p-home]")) await window.personnelHome.open(personId);
         else if (button.matches("[data-p-leave]")) await window.linkedLeave.open({ employee_id: personId, onBack: ttOpenPersonnel });
@@ -859,19 +944,26 @@ async function ttOpenPersonnel() {
       } else if (button.dataset.pAct === "save-view") {
         const name = prompt("Liste adı (ör. Vardiya dışı personel):", "");
         if (!name?.trim()) return;
-        const views = (ttSettings().personnel_views || []).filter((item) => item.name !== name.trim());
-        views.push({ name: name.trim(), filters: { search: view.search, status: view.status, section: view.section, staff: view.staff }, columns: view.columns });
-        await saveUiSettings({ personnel_views: views });
+        const views = savedViews.filter((item) => item.name !== name.trim());
+        views.push({ name: name.trim(), filters: { search: view.search, status: view.status, section: view.section, staff: view.staff }, columns: view.columns, widths: view.widths });
+        await saveViews(views);
+        selectedView = String(views.length - 1);
         toast(`"${name.trim()}" listesi kaydedildi.`);
         render();
       } else if (button.dataset.pAct === "delete-view") {
         const select = dialog.querySelector('[data-p="saved"]');
-        const views = ttSettings().personnel_views || [];
+        const views = savedViews;
         const index = select.value === "" ? -1 : Number(select.value);
         if (index < 0) { toast("Silmek için önce kayıtlı listelerden birini seçin.", true); return; }
         if (!confirm(`"${views[index].name}" kayıtlı listesi silinsin mi?`)) return;
-        await saveUiSettings({ personnel_views: views.filter((_, position) => position !== index) });
+        await saveViews(views.filter((_, position) => position !== index));
+        selectedView = "";
         render();
+      } else if (button.dataset.pAct === "refresh-views") {
+        await loadViews();
+        selectedView = "";
+        render();
+        toast("Kayıtlı listeler yenilendi; açık görünüm korunuyor.");
       } else if (button.dataset.pBulk === "color") {
         await bulk("color", dialog.querySelector("[data-p-bulk-color]").value);
       } else if (button.dataset.pBulk === "uncolor") {
@@ -884,9 +976,10 @@ async function ttOpenPersonnel() {
     }
   }, listen);
   try {
-    await load();
+    await Promise.all([load(), loadViews()]);
   } catch (error) {
     toast(error.message, true);
+    return;
   }
   render();
   showExtras(dialog);

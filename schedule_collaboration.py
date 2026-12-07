@@ -3,6 +3,74 @@ from __future__ import annotations
 
 import copy
 import json
+import re
+import secrets
+import threading
+import time
+
+
+class EditingPresence:
+    """Best-effort, in-memory editing notices for this server process."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def update(self, token, user, sessions, records, kind, payload):
+        import access
+        import access_services
+        import scheduling
+
+        if (kind not in ("schedule", "attendance") or not isinstance(payload, dict)
+                or set(payload) != {"client", "month", "editing"}
+                or not isinstance(payload["client"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", payload["client"])
+                or type(payload["editing"]) is not bool):
+            raise ValueError("Düzenleme bildirimi geçersiz.")
+        month = scheduling.validate_month(payload["month"])
+        if not user:
+            return {"available": False, "count": 0, "names": []}
+        accounts = {record["username"].casefold(): record for record in records}
+
+        def valid_session(session_token, name, guard, selected_kind, write):
+            session = sessions.get(session_token)
+            account = accounts.get(name.casefold())
+            if not session or not account or session.get("username", "").casefold() != name.casefold():
+                return False
+            current_guard = session.get("_account_guard")
+            if (not isinstance(guard, str) or not isinstance(current_guard, str)
+                    or not secrets.compare_digest(guard, current_guard)
+                    or not secrets.compare_digest(guard, access.account_guard(account))):
+                return False
+            return (account.get("role") == "admin"
+                    or f"{selected_kind}.{'write' if write else 'read'}" in access_services._perms(account))
+
+        guard = sessions.get(token, {}).get("_account_guard")
+        name = user["username"]
+        if not valid_session(token, name, guard, kind, False):
+            raise PermissionError("Düzenleme bildirimi için geçerli oturum ve görüntüleme yetkisi gereklidir.")
+        if payload["editing"] and not valid_session(token, name, guard, kind, True):
+            raise PermissionError("Bu dönem için düzenleme yetkiniz yok.")
+        key = (token, payload["client"])
+        now = self._clock()
+        with self._lock:
+            self._entries = {
+                existing_key: entry for existing_key, entry in self._entries.items()
+                if now - entry["time"] < 45
+                and valid_session(existing_key[0], entry["name"], entry["guard"], entry["kind"], True)
+            }
+            if payload["editing"]:
+                if key not in self._entries and len(self._entries) >= 500:
+                    raise ValueError("Düzenleme bildirimi kapasitesi dolu; daha sonra tekrar deneyin.")
+                self._entries[key] = {"name": name, "guard": guard, "kind": kind, "month": month, "time": now}
+            else:
+                self._entries.pop(key, None)
+            names = sorted({entry["name"] for existing_key, entry in self._entries.items()
+                            if existing_key != key and entry["kind"] == kind and entry["month"] == month},
+                           key=str.casefold)
+        return {"available": True, "count": len(names),
+                "names": names if accounts[name.casefold()].get("role") == "admin" else []}
 
 
 def apply_entry_changes(base, changes):

@@ -164,6 +164,7 @@ async function stFillEnd() {
 
 function stFillAttendance(source, targets) {
   if (!state.attendance) return 0;
+  gridRequireSafeAttendancePeople([source, ...targets].map((key) => key.split("|")[0]));
   const value = String(gridNode("attendance", source)?.value || "").trim();
   targets.forEach((key) => {
     const [personId, date] = key.split("|");

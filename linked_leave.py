@@ -39,6 +39,7 @@ def initialize(connection) -> None:
             kind TEXT NOT NULL,
             status TEXT NOT NULL,
             note TEXT NOT NULL DEFAULT '',
+            excluded_dates TEXT NOT NULL DEFAULT '[]',
             revision INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -61,6 +62,11 @@ def initialize(connection) -> None:
             ON linked_leave_applications(month, undone_at);
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(linked_leave_requests)")}
+    if "excluded_dates" not in columns:
+        connection.execute(
+            "ALTER TABLE linked_leave_requests ADD COLUMN excluded_dates TEXT NOT NULL DEFAULT '[]'"
+        )
 
 
 def _strict_date(value: Any, label: str) -> date:
@@ -77,7 +83,7 @@ def _strict_date(value: Any, label: str) -> date:
 
 def _normalize_request(payload: Any, employee_ids: set[int], *, create: bool) -> dict[str, Any]:
     required = {"employee_id", "pattern", "start", "end", "kind"}
-    allowed = required | {"weekdays", "note"}
+    allowed = required | {"weekdays", "note", "excluded_dates"}
     if not isinstance(payload, dict) or not required.issubset(payload) or not set(payload) <= allowed:
         raise ValueError("Bağlı izin bilgileri geçersiz.")
     employee_id = payload["employee_id"]
@@ -104,6 +110,25 @@ def _normalize_request(payload: Any, employee_ids: set[int], *, create: bool) ->
         if weekdays not in ([], None):
             raise ValueError("Yinelenme olmayan izinde hafta günü seçilemez.")
         weekdays = []
+    excluded_dates = payload.get("excluded_dates", [])
+    if (not isinstance(excluded_dates, list) or len(excluded_dates) > _MAX_DAYS
+            or any(not isinstance(value, str) for value in excluded_dates)
+            or len(set(excluded_dates)) != len(excluded_dates)):
+        raise ValueError("Toplu izin istisna tarihleri geçersiz veya yineleniyor.")
+    normalized_exclusions = []
+    for value in excluded_dates:
+        excluded = _strict_date(value, "İstisna tarihi")
+        if excluded < start or excluded > end or (
+                pattern == "weekdays" and excluded.weekday() not in weekdays):
+            raise ValueError("İstisna tarihi izin aralığında ve seçili tekrar günlerinden biri olmalıdır.")
+        normalized_exclusions.append(excluded.isoformat())
+    occurrence_count = sum(
+        1 for offset in range((end - start).days + 1)
+        if pattern != "weekdays" or (start + timedelta(days=offset)).weekday() in weekdays
+    )
+    if len(normalized_exclusions) >= occurrence_count:
+        raise ValueError("En az bir izin günü kalmalıdır.")
+    normalized_exclusions.sort()
     kind = payload["kind"]
     if not isinstance(kind, str) or kind not in _LEAVE_KINDS:
         raise ValueError("İzin türü geçersiz.")
@@ -116,6 +141,7 @@ def _normalize_request(payload: Any, employee_ids: set[int], *, create: bool) ->
         "start": start.isoformat(),
         "end": end.isoformat(),
         "weekdays": weekdays,
+        "excluded_dates": normalized_exclusions,
         "kind": kind,
         "note": note.strip(),
         "status": "pending" if create else None,
@@ -130,6 +156,7 @@ def _request_dict(row) -> dict[str, Any]:
         "start": row["start_date"],
         "end": row["end_date"],
         "weekdays": json.loads(row["weekdays"]),
+        "excluded_dates": json.loads(row["excluded_dates"]),
         "kind": row["kind"],
         "status": row["status"],
         "note": row["note"],
@@ -151,13 +178,60 @@ def _request_days(item: dict[str, Any]) -> list[date]:
     start = date.fromisoformat(item["start"])
     end = date.fromisoformat(item["end"])
     weekdays = set(item["weekdays"])
+    excluded = set(item.get("excluded_dates", []))
     days = []
     cursor = start
     while cursor <= end:
-        if item["pattern"] != "weekdays" or cursor.weekday() in weekdays:
+        if ((item["pattern"] != "weekdays" or cursor.weekday() in weekdays)
+                and cursor.isoformat() not in excluded):
             days.append(cursor)
         cursor += timedelta(days=1)
     return days
+
+
+def _overlap_preview(connection, requests: list[dict[str, Any]]) -> dict[str, Any]:
+    requests = sorted(requests, key=lambda item: item["employee_id"])
+    days_by_person = {
+        item["employee_id"]: {day.isoformat() for day in _request_days(item)} for item in requests
+    }
+    placeholders = ",".join("?" for _ in requests)
+    rows = connection.execute(
+        f"SELECT * FROM linked_leave_requests WHERE employee_id IN ({placeholders}) "
+        "AND status IN ('pending','approved') AND start_date<=? AND end_date>=? "
+        "ORDER BY employee_id,start_date,id LIMIT 501",
+        (*days_by_person, max(item["end"] for item in requests),
+         min(item["start"] for item in requests)),
+    ).fetchall()
+    if len(rows) > 500:
+        raise ValueError("Çakışma incelemesi 500 kayıt sınırını aşıyor; izin kayıtlarını ayrıca inceleyin.")
+    overlaps = []
+    for row in rows:
+        existing = _request_dict(row)
+        shared = sorted(days_by_person[existing["employee_id"]]
+                        .intersection(day.isoformat() for day in _request_days(existing)))
+        if shared:
+            overlaps.append({
+                "request_id": existing["id"], "employee_id": existing["employee_id"],
+                "start": existing["start"], "end": existing["end"], "status": existing["status"],
+                "kind": existing["kind"], "revision": existing["revision"],
+                "overlap_days": shared,
+            })
+    payload = json.dumps({"requests": requests, "overlaps": overlaps},
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {"overlaps": overlaps, "preview_hash": hashlib.sha256(payload.encode("utf-8")).hexdigest()}
+
+
+def _require_overlap_review(connection, requests, review):
+    preview = _overlap_preview(connection, requests)
+    if (not isinstance(review, dict) or set(review) != {"preview_hash", "confirmed"}
+            or type(review["confirmed"]) is not bool
+            or not isinstance(review["preview_hash"], str)
+            or len(review["preview_hash"]) != 64
+            or any(char not in "0123456789abcdef" for char in review["preview_hash"])
+            or not secrets.compare_digest(review["preview_hash"], preview["preview_hash"])):
+        raise ValueError("İzin çakışma önizlemesi değişti; yeniden inceleyin.")
+    if preview["overlaps"] and not review["confirmed"]:
+        raise ValueError("Mevcut izinlerle çakışmayı inceleyip açıkça onaylayın.")
 
 
 def _month_bounds(month: str) -> tuple[date, date]:
@@ -435,6 +509,13 @@ def preview_request_move(store, payload: Any) -> dict[str, Any]:
         "employee_id": original["employee_id"], "pattern": original["pattern"],
         "start": start, "end": end, "weekdays": original["weekdays"],
         "kind": original["kind"], "note": original["note"],
+        "excluded_dates": [
+            day for day in original["excluded_dates"]
+            if start <= day <= end and (
+                original["pattern"] != "weekdays"
+                or date.fromisoformat(day).weekday() in original["weekdays"]
+            )
+        ],
     }, {original["employee_id"]}, create=False)
     moved = original | moved | {"status": "approved"}
     active_markers = [dict(mark) for mark in store.connection.execute(
@@ -543,10 +624,10 @@ def apply_request_move(store, payload: Any) -> dict[str, Any]:
         store.assert_periods_unlocked(periods)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         connection.execute(
-            "UPDATE linked_leave_requests SET start_date=?,end_date=?,weekdays=?,revision=revision+1,updated_at=? "
+            "UPDATE linked_leave_requests SET start_date=?,end_date=?,weekdays=?,excluded_dates=?,revision=revision+1,updated_at=? "
             "WHERE id=? AND revision=? AND status='approved'",
             (preview["_moved"]["start"], preview["_moved"]["end"],
-             json.dumps(preview["_moved"]["weekdays"]), now,
+             json.dumps(preview["_moved"]["weekdays"]), json.dumps(preview["_moved"]["excluded_dates"]), now,
              preview["request_id"], preview["request_revision"]),
         )
         if connection.execute("SELECT changes()").fetchone()[0] != 1:
@@ -846,7 +927,9 @@ def _work_for_person(entries_by_month: dict[str, list[dict[str, Any]]], employee
 
 def _candidate_reasons(store, employee_id: int, day_text: str, section: str,
                        start: str, end: str, entries_by_month: dict[str, list[dict[str, Any]]],
-                       required_skill: str | list[str] = "") -> list[str]:
+                       required_skill: str | list[str] = "",
+                       advisories: list[str] | None = None,
+                       availability_by_date: dict[str, dict[str, dict[str, Any]]] | None = None) -> list[str]:
     reasons = []
     person = next((item for item in store.people() if item["id"] == employee_id), None)
     if not person or not person["active"]:
@@ -854,32 +937,42 @@ def _candidate_reasons(store, employee_id: int, day_text: str, section: str,
     profile = store.employee_profile(employee_id)
     preferences = profile.get("preferences") or {}
     target_day = date.fromisoformat(day_text)
+    target_interval = _shift_interval(day_text, {"start": start, "end": end})
+    if target_interval is None:
+        return reasons + ["Vardiya saati geçersiz."]
+    start_dt, end_dt = target_interval
+    touched_dates = [target_day]
+    if end_dt.date() != target_day and end_dt.time() != time.min:
+        touched_dates.append(end_dt.date())
     if profile.get("hire_date") and day_text < profile["hire_date"]:
         reasons.append("Vardiya tarihi işe girişten önce.")
-    if profile.get("exit_date") and day_text > profile["exit_date"]:
-        reasons.append("Vardiya tarihi işten ayrılıştan sonra.")
+    if profile.get("exit_date") and any(day.isoformat() > profile["exit_date"] for day in touched_dates):
+        reasons.append("Vardiya işten ayrılış tarihinden sonraya uzanıyor.")
     skills = {str(item).strip().casefold() for item in profile.get("skills", [])}
     required_skills = [required_skill] if isinstance(required_skill, str) else required_skill
     for skill in required_skills:
         if skill and skill.casefold() not in skills:
             reasons.append(f"Gerekli yetkinlik yok: {skill}.")
-    if target_day.weekday() in preferences.get("unavailable_weekdays", []):
-        reasons.append("Personel bu hafta günü için uygun olmadığını belirtmiş.")
+    if any(day.weekday() in preferences.get("unavailable_weekdays", []) for day in touched_dates):
+        reasons.append("Personel vardiyanın kapsadığı bir hafta günü için uygun olmadığını belirtmiş.")
     for interval in preferences.get("unavailable_ranges", []):
-        if interval.get("start", "") <= day_text <= interval.get("end", ""):
-            reasons.append("Tarih personelin uygun olmadığı aralıkta.")
+        if any(interval.get("start", "") <= day.isoformat() <= interval.get("end", "") for day in touched_dates):
+            reasons.append("Vardiya personelin uygun olmadığı tarih aralığına uzanıyor.")
             break
-    target_interval = _shift_interval(day_text, {"start": start, "end": end})
-    if target_interval is None:
-        return reasons + ["Vardiya saati geçersiz."]
-    start_dt, end_dt = target_interval
     if preferences.get("no_night") and compliance.night_minutes(start_dt, end_dt) > 0:
-        reasons.append("Gece vardiyası tercihiyle çakışıyor.")
-    if preferences.get("no_weekend") and target_day.weekday() >= 5:
-        reasons.append("Hafta sonu çalışmama tercihiyle çakışıyor.")
-    touched_dates = [target_day]
-    if end_dt.date() != target_day and end_dt.time() != time.min:
-        touched_dates.append(end_dt.date())
+        (advisories if advisories is not None else reasons).append("Gece vardiyası tercihiyle çakışıyor.")
+    if preferences.get("no_weekend") and any(day.weekday() >= 5 for day in touched_dates):
+        (advisories if advisories is not None else reasons).append("Hafta sonu çalışmama tercihiyle çakışıyor.")
+    import operations
+    operational_findings = operations._availability_findings(day_text[:7], [{
+        "employee_id": employee_id,
+        "days": {day_text: {"kind": "work", "start": start, "end": end}},
+    }], store, {employee_id: person["name"]}, availability_by_date)
+    for finding in operational_findings:
+        if finding["severity"] == "error":
+            reasons.append(finding["message"])
+        elif advisories is not None:
+            advisories.append(finding["message"])
     touched_months = {day.strftime("%Y-%m") for day in touched_dates}
     linked = [
         item for month in touched_months
@@ -1017,6 +1110,7 @@ def _replacement_candidates(store, payload: dict[str, Any]) -> dict[str, Any]:
         "Bölüm için gereken yetkinlikler",
         "Çalışılamayan hafta günleri ve tarih aralıkları",
         "Gece ve hafta sonu çalışma tercihleri",
+        "Operasyon merkezindeki kesin uygunluk kısıtları ve tercihler",
         "Onaylı izin, rapor ve devamsızlık kayıtları",
         "Mevcut vardiya çakışmaları ve tanımlı dinlenme süresi",
         "Kayıtlı vardiyalarla haftalık saat toplamı",
@@ -1024,20 +1118,161 @@ def _replacement_candidates(store, payload: dict[str, Any]) -> dict[str, Any]:
     schedules = _schedules_around(store, day[:7])
     rules = scheduling.normalize_overtime_settings(store.overtime_settings(day[:7]))
     candidates = []
+    availability_by_date = {}
     for person in store.people(active_only=True):
         if person["id"] == excluded:
             continue
-        reasons = _candidate_reasons(store, person["id"], day, section, start, end, schedules, requirements)
+        advisories = []
+        reasons = _candidate_reasons(store, person["id"], day, section, start, end, schedules, requirements,
+                                     advisories, availability_by_date)
         candidates.append({"employee_id": person["id"], "name": person["name"],
-                           "eligible": not reasons, "reasons": reasons,
+                           "eligible": not reasons, "reasons": reasons, "advisories": advisories,
                            "hour_projection": _candidate_hour_projection(
                                person["id"], _shift_interval(day, {"start": start, "end": end}),
                                schedules, rules["week_start"], rules["weekly_limit_hours"],
                            )})
-    candidates.sort(key=lambda item: (not item["eligible"], len(item["reasons"]), item["name"].casefold()))
+    candidates.sort(key=lambda item: (
+        not item["eligible"],
+        len(item["reasons"]),
+        any(week["limit_assessment"] == "exceeds_configured_limit" for week in item["hour_projection"]["weeks"]),
+        item["name"].casefold(),
+        item["employee_id"],
+    ))
     return {
         "date": day, "section": section, "required_skills": requirements,
         "checked_rules": checked_rules, "candidates": candidates,
+    }
+
+
+def _matching_headcounts(entries: list[dict[str, Any]], section: str,
+                         target_interval: tuple[datetime, datetime], duty_title: str,
+                         profiles: dict[str, dict[str, Any]], active_ids: set[int]) -> dict[str, Any]:
+    section_intervals: dict[int, list[tuple[datetime, datetime]]] = {}
+    duty_intervals: dict[int, list[tuple[datetime, datetime]]] = {}
+    target_title = duty_title.strip().casefold()
+    edges = {target_interval[0], target_interval[1]}
+    for row in entries:
+        employee_id = int(row["employee_id"])
+        if row.get("section") != section or employee_id not in active_ids:
+            continue
+        for day, shift in (row.get("days") or {}).items():
+            if shift.get("kind") != "work":
+                continue
+            interval = _shift_interval(day, shift)
+            if interval is None or interval[0] >= target_interval[1] or interval[1] <= target_interval[0]:
+                continue
+            clipped = (max(interval[0], target_interval[0]), min(interval[1], target_interval[1]))
+            section_intervals.setdefault(employee_id, []).append(clipped)
+            edges.update(clipped)
+            title = str(profiles.get(str(employee_id), {}).get("title", "")).strip()
+            if target_title and title.casefold() == target_title:
+                duty_intervals.setdefault(employee_id, []).append(clipped)
+
+    segments = list(zip(sorted(edges), sorted(edges)[1:]))
+
+    def minimum_staffing(intervals_by_person):
+        counts = [
+            sum(any(start <= segment_start and end >= segment_end for start, end in intervals)
+                for intervals in intervals_by_person.values())
+            for segment_start, segment_end in segments if segment_start < segment_end
+        ]
+        return min(counts, default=0)
+
+    return {
+        "section_headcount": minimum_staffing(section_intervals),
+        "same_duty_headcount": minimum_staffing(duty_intervals) if target_title else None,
+    }
+
+
+def _leave_headcount_shifts(store, request: dict[str, Any], selected_days: list[date]) -> list[dict[str, Any]]:
+    employee_id = request["employee_id"]
+    profiles = store.employee_profiles()
+    active_ids = {person["id"] for person in store.people(active_only=True)}
+    by_month: dict[str, set[str]] = {}
+    for day in selected_days:
+        by_month.setdefault(day.strftime("%Y-%m"), set()).add(day.isoformat())
+    result = []
+    for month, dates in by_month.items():
+        schedules = _schedules_around(store, month)
+        entries = [entry for rows in schedules.values() for entry in rows]
+        targets = []
+        removed = set()
+        for row in schedules.get(month, []):
+            if int(row["employee_id"]) != employee_id:
+                continue
+            for day in sorted(dates & (row.get("days") or {}).keys()):
+                shift = row["days"][day]
+                if shift.get("kind") != "work":
+                    continue
+                interval = _shift_interval(day, shift)
+                if interval is None:
+                    continue
+                removed.add((row["section"], day))
+                targets.append((day, row, shift, interval))
+        proposed = [
+            {**row, "days": {day: shift for day, shift in (row.get("days") or {}).items()
+                             if (row["section"], day) not in removed}}
+            if int(row["employee_id"]) == employee_id else row
+            for row in entries
+        ]
+        for day, row, shift, interval in targets:
+            title = str(profiles.get(str(employee_id), {}).get("title", "")).strip()
+            before = _matching_headcounts(entries, row["section"], interval, title, profiles, active_ids)
+            after = _matching_headcounts(proposed, row["section"], interval, title, profiles, active_ids)
+            result.append({
+                "date": day, "section": row["section"], "start": shift["start"], "end": shift["end"],
+                "duty_title": title,
+                "same_duty_headcount_before": before["same_duty_headcount"],
+                "same_duty_headcount_remaining": after["same_duty_headcount"],
+                "section_headcount_before": before["section_headcount"],
+                "section_headcount_remaining": after["section_headcount"],
+            })
+    return sorted(result, key=lambda item: (item["date"], item["section"], item["start"], item["end"]))
+
+
+def leave_approval_preview(store, payload: Any) -> dict[str, Any]:
+    required = {"employee_ids", "pattern", "start", "end", "kind"}
+    allowed = required | {"weekdays", "note", "excluded_dates"}
+    if not isinstance(payload, dict) or not required.issubset(payload) or not set(payload) <= allowed:
+        raise ValueError("İzin onay önizlemesi geçersiz.")
+    employee_ids = payload["employee_ids"]
+    if (not isinstance(employee_ids, list) or not 1 <= len(employee_ids) <= 60
+            or any(not isinstance(item, int) or isinstance(item, bool) for item in employee_ids)
+            or len(set(employee_ids)) != len(employee_ids)):
+        raise ValueError("Önizleme için 1–60 farklı personel seçilmelidir.")
+    people = {person["id"]: person for person in store.people()}
+    common = {key: value for key, value in payload.items() if key != "employee_ids"}
+    request_dates = _request_days(_normalize_request(
+        {**common, "employee_id": employee_ids[0]}, set(people), create=False,
+    ))
+    schedule_revisions = {}
+    for month in {day.strftime("%Y-%m") for day in request_dates}:
+        for period in scheduling.adjacent_months(month):
+            if period not in schedule_revisions:
+                schedule_revisions[period] = store.schedule_month(period)["revision"]
+    previews = []
+    for employee_id in employee_ids:
+        item = _normalize_request({**common, "employee_id": employee_id}, set(people), create=False)
+        shifts = _leave_headcount_shifts(store, item, _request_days(item))
+        duty_title = str(store.employee_profile(employee_id).get("title", "")).strip()
+        snapshot = {
+            "employee_id": employee_id, "pattern": item["pattern"], "start": item["start"],
+            "end": item["end"], "weekdays": item["weekdays"],
+            "excluded_dates": item["excluded_dates"], "duty_title": duty_title,
+            "schedule_revisions": schedule_revisions, "shifts": shifts,
+        }
+        previews.append({
+            "employee_id": employee_id,
+            "name": people[employee_id]["name"],
+            "duty_title": duty_title,
+            "shifts": shifts,
+            "preview_hash": hashlib.sha256(json.dumps(
+                snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest(),
+        })
+    return {
+        "people": previews,
+        "count_scope": "Vardiya aralığının tamamındaki en düşük eşzamanlı sayı; görev kartı, aynı bölüm ve kayıtlı vardiya saatlerine göre.",
     }
 
 
@@ -1083,6 +1318,15 @@ def leave_impact(store, month: str, request_id: str,
         proposed = [{**schedule_row, "days": {day: shift for day, shift in schedule_row["days"].items()
                                               if (schedule_row["section"], day) not in removed}}
                     if schedule_row["employee_id"] == employee_id else schedule_row for schedule_row in entries]
+        month_days = [day for day in selected_days if day.strftime("%Y-%m") == month]
+        headcounts = {
+            (shift["date"], shift["section"], shift["start"], shift["end"]): shift
+            for shift in _leave_headcount_shifts(store, item, month_days)
+        }
+        for shift in shifts:
+            shift.update(headcounts.get(
+                (shift["date"], shift["section"], shift["start"], shift["end"]), {},
+            ))
         windows = store.compliance_settings()["min_staffing_windows"]
         gaps = []
         for day, section in sorted(touched):
@@ -1115,7 +1359,13 @@ def leave_impact(store, month: str, request_id: str,
             alternative = _normalize_request({
                 "employee_id": employee_id, "pattern": item["pattern"],
                 "start": start, "end": end, "weekdays": item["weekdays"],
-                "kind": item["kind"], "note": item["note"],
+                    "kind": item["kind"], "note": item["note"],
+                    "excluded_dates": [
+                        day for day in item["excluded_dates"] if start <= day <= end and (
+                            item["pattern"] != "weekdays"
+                            or date.fromisoformat(day).weekday() in item["weekdays"]
+                        )
+                    ],
             }, people_ids, create=False)
             alternatives.append({"label": f"Alternatif {index}", "start": alternative["start"],
                                  "end": alternative["end"], **calculate(_request_days(alternative))})
@@ -1200,12 +1450,31 @@ def save_hourly_leave_rule(store, payload: Any) -> dict[str, Any]:
         raise ValueError("Kural kaldırılırken yürürlük tarihi boş bırakılmalıdır.")
     else:
         rule = {}
-    store._write_setting("hourly_leave_attendance_rule", rule)
-    store.record_change(
-        "linked_leave.hourly_rule",
-        "Saatlik izin puantaj açıklaması güncellendi",
-        {"configured": bool(rule), "effective_date": rule.get("effective_date", "")},
-    )
+    store.connection.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            previous = store._setting("hourly_leave_attendance_rule", {})
+            if not isinstance(previous, dict) or (previous and (
+                    set(previous) != {"description", "effective_date"}
+                    or not isinstance(previous["description"], str) or not previous["description"]
+                    or not isinstance(previous["effective_date"], str)
+                    or _strict_date(previous["effective_date"], "Kural yürürlük tarihi").isoformat() != previous["effective_date"])):
+                raise ValueError("Önceki kural geçersiz.")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Önceki saatlik izin açıklaması okunamıyor; değişiklik kaydedilmedi.") from exc
+        store._write_setting("hourly_leave_attendance_rule", rule)
+        store.record_change(
+            "linked_leave.hourly_rule",
+            "Saatlik izin puantaj açıklaması güncellendi",
+            {"configured": bool(rule), "effective_date": rule.get("effective_date", ""),
+             "previous_configured": bool(previous),
+             "previous_effective_date": previous.get("effective_date", ""),
+             "description_changed": previous.get("description", "") != rule.get("description", "")},
+        )
+        store.connection.commit()
+    except Exception:
+        store.connection.rollback()
+        raise
     return {"configured": bool(rule), **rule}
 
 
@@ -1230,7 +1499,7 @@ def _fairness_proposals(store, month: str) -> dict[str, Any]:
         warnings = set()
         all_entries = [row for entries in draft.values() for row in entries]
         for period, entries in draft.items():
-            records = planning.skill_items(period, entries, names, profiles, requirements)
+            records = planning.skill_items(period, all_entries, names, profiles, requirements)
             records += planning.preference_items(period, entries, names, profiles)
             records += compliance.compliance_items(
                 period, all_entries, names, profiles, compliance_settings, minimum_rest,
@@ -1261,6 +1530,7 @@ def _fairness_proposals(store, month: str) -> dict[str, Any]:
     baseline_score = load_score(report)
     current_entries = schedules.get(month, [])
     proposals = []
+    availability_by_date = {}
     donors = sorted(
         (row for row in current_entries if row.get("employee_id") in loads),
         key=lambda row: (loads[row["employee_id"]]["hours"], loads[row["employee_id"]]["burden"]),
@@ -1287,10 +1557,12 @@ def _fairness_proposals(store, month: str) -> dict[str, Any]:
                     donor_load["hours"], donor_load["burden"],
                 ):
                     continue
+                advisories = []
                 reasons = _candidate_reasons(
                     store, candidate["id"], day, section, item["start"], item["end"], schedules, required,
+                    advisories=advisories, availability_by_date=availability_by_date,
                 )
-                if reasons:
+                if reasons or advisories:
                     continue
                 candidate_row = next((row for row in current_entries
                                       if row.get("employee_id") == candidate["id"]
@@ -1481,6 +1753,29 @@ def handle_write(handler, method: str, path: str) -> bool:
     if not path.startswith(prefix):
         return False
     action = path[len(prefix):]
+    if action == "overlap-preview" and method == "POST":
+        payload = handler._read_json()
+        if (not isinstance(payload, dict) or set(payload) - {
+                "employee_ids", "pattern", "start", "end", "kind", "weekdays", "note", "excluded_dates"
+                } or not {"employee_ids", "pattern", "start", "end", "kind"}.issubset(payload)):
+            raise ValueError("İzin çakışma önizlemesi geçersiz.")
+        employee_ids = payload["employee_ids"]
+        if (not isinstance(employee_ids, list) or not 1 <= len(employee_ids) <= 60
+                or any(not isinstance(item, int) or isinstance(item, bool) for item in employee_ids)
+                or len(set(employee_ids)) != len(employee_ids)):
+            raise ValueError("İzin için 1–60 farklı personel seçilmelidir.")
+        with handler._store() as store:
+            known_ids = {item["id"] for item in store.people()}
+            common = {key: value for key, value in payload.items() if key != "employee_ids"}
+            requests = [_normalize_request({**common, "employee_id": employee_id}, known_ids, create=True)
+                        for employee_id in employee_ids]
+            handler._json(_overlap_preview(store.connection, requests))
+        return True
+    if action == "impact-preview" and method == "POST":
+        payload = handler._read_json()
+        with handler._store() as store:
+            handler._json(leave_approval_preview(store, payload))
+        return True
     if action == "hourly-preview" and method == "POST":
         payload = handler._read_json()
         with handler._store() as store:
@@ -1489,8 +1784,8 @@ def handle_write(handler, method: str, path: str) -> bool:
     if action == "hourly-rule" and method == "PUT":
         payload = handler._read_json()
         with handler._store() as store:
-            with store.connection:
-                handler._json(save_hourly_leave_rule(store, payload))
+            result = save_hourly_leave_rule(store, payload)
+            handler._json(result)
         return True
     if action == "undo-request" and method == "POST":
         payload = handler._read_json()
@@ -1511,7 +1806,8 @@ def handle_write(handler, method: str, path: str) -> bool:
     if action == "requests/bulk" and method == "POST":
         payload = handler._read_json()
         if not isinstance(payload, dict) or set(payload) - {
-            "employee_ids", "pattern", "start", "end", "kind", "weekdays", "note",
+            "employee_ids", "pattern", "start", "end", "kind", "weekdays", "note", "excluded_dates",
+            "require_active", "overlap_review",
         } or not {"employee_ids", "pattern", "start", "end", "kind"}.issubset(payload):
             raise ValueError("Toplu izin bilgileri geçersiz.")
         employee_ids = payload["employee_ids"]
@@ -1519,9 +1815,16 @@ def handle_write(handler, method: str, path: str) -> bool:
                 or any(not isinstance(item, int) or isinstance(item, bool) for item in employee_ids)
                 or len(set(employee_ids)) != len(employee_ids)):
             raise ValueError("Toplu izin için 1–60 farklı personel seçilmelidir.")
+        require_active = payload.get("require_active", False)
+        if type(require_active) is not bool:
+            raise ValueError("Etkin personel kontrolü geçersiz.")
+        if require_active and any(identifier > 2**53 - 1 for identifier in employee_ids):
+            raise ValueError("Personel kimliği güvenle okunamadı; izin oluşturulmadı.")
         with handler._store() as store:
-            known_ids = {item["id"] for item in store.people()}
-            common = {key: value for key, value in payload.items() if key != "employee_ids"}
+            people = {item["id"]: item["name"] for item in store.people()}
+            known_ids = set(people)
+            common = {key: value for key, value in payload.items()
+                      if key not in {"employee_ids", "require_active", "overlap_review"}}
             requests = [
                 _normalize_request({**common, "employee_id": employee_id}, known_ids, create=True)
                 for employee_id in employee_ids
@@ -1529,21 +1832,36 @@ def handle_write(handler, method: str, path: str) -> bool:
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             connection = store.connection
             created_ids = [secrets.token_hex(12) for _ in requests]
+            bulk_id = secrets.token_hex(12)
             connection.execute("BEGIN IMMEDIATE")
             try:
+                if require_active and not set(employee_ids) <= {person["id"] for person in store.people(active_only=True)}:
+                    raise ValueError("Seçilen personelden biri artık etkin değil; listeyi yenileyin.")
+                if "overlap_review" in payload:
+                    _require_overlap_review(connection, requests, payload["overlap_review"])
                 for request_id, clean in zip(created_ids, requests):
                     connection.execute(
                         "INSERT INTO linked_leave_requests "
-                        "(id, employee_id, pattern, start_date, end_date, weekdays, kind, status, note, revision, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, ?, ?)",
+                        "(id, employee_id, pattern, start_date, end_date, weekdays, kind, status, note, excluded_dates, revision, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?)",
                         (request_id, clean["employee_id"], clean["pattern"], clean["start"], clean["end"],
-                         json.dumps(clean["weekdays"]), clean["kind"], clean["note"], now, now),
+                         json.dumps(clean["weekdays"]), clean["kind"], clean["note"],
+                         json.dumps(clean["excluded_dates"]), now, now),
                     )
                     store.record_change(
                         "linked_leave.create", "Toplu bağlı izin talebi oluşturuldu",
-                        {"request_id": request_id, "employee_id": clean["employee_id"],
+                        {"request_id": request_id, "bulk_id": bulk_id, "employee_id": clean["employee_id"],
                          "start": clean["start"], "end": clean["end"], "status": "pending"},
                     )
+                store.record_change(
+                    "linked_leave.bulk_create", "Toplu bağlı izin talepleri oluşturuldu",
+                    {"bulk_id": bulk_id, "requests": [
+                        {"request_id": request_id, "employee_id": clean["employee_id"],
+                         "employee_name": people[clean["employee_id"]], "start": clean["start"],
+                         "end": clean["end"], "status": "pending"}
+                        for request_id, clean in zip(created_ids, requests)
+                    ]},
+                )
                 connection.commit()
             except Exception:
                 connection.rollback()
@@ -1558,19 +1876,34 @@ def handle_write(handler, method: str, path: str) -> bool:
         return True
     if action == "requests" and method == "POST":
         payload = handler._read_json()
+        if not isinstance(payload, dict):
+            raise ValueError("Bağlı izin bilgileri geçersiz.")
+        require_active = payload.get("require_active", False)
+        if type(require_active) is not bool:
+            raise ValueError("Etkin personel kontrolü geçersiz.")
         with handler._store() as store:
-            clean = _normalize_request(payload, {item["id"] for item in store.people()}, create=True)
+            clean = _normalize_request(
+                {key: value for key, value in payload.items() if key not in {"require_active", "overlap_review"}},
+                {item["id"] for item in store.people()}, create=True,
+            )
+            if require_active and clean["employee_id"] > 2**53 - 1:
+                raise ValueError("Personel kimliği güvenle okunamadı; izin oluşturulmadı.")
             now = datetime.now(timezone.utc).isoformat(timespec="seconds")
             request_id = secrets.token_hex(12)
             connection = store.connection
             connection.execute("BEGIN IMMEDIATE")
             try:
+                if require_active and clean["employee_id"] not in {person["id"] for person in store.people(active_only=True)}:
+                    raise ValueError("Seçilen personel artık etkin değil; listeyi yenileyin.")
+                if "overlap_review" in payload:
+                    _require_overlap_review(connection, [clean], payload["overlap_review"])
                 connection.execute(
                     "INSERT INTO linked_leave_requests "
-                    "(id, employee_id, pattern, start_date, end_date, weekdays, kind, status, note, revision, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, 1, ?, ?)",
+                    "(id, employee_id, pattern, start_date, end_date, weekdays, kind, status, note, excluded_dates, revision, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 1, ?, ?)",
                     (request_id, clean["employee_id"], clean["pattern"], clean["start"], clean["end"],
-                     json.dumps(clean["weekdays"]), clean["kind"], clean["note"], now, now),
+                 json.dumps(clean["weekdays"]), clean["kind"], clean["note"],
+                 json.dumps(clean["excluded_dates"]), now, now),
                 )
                 store.record_change(
                     "linked_leave.create", "Bağlı izin talebi oluşturuldu",
@@ -1591,9 +1924,15 @@ def handle_write(handler, method: str, path: str) -> bool:
         request_id = _request_id(unquote(parts[1]))
         if len(parts) == 3 and parts[2] == "approve" and method == "POST":
             payload = handler._read_json()
-            if (set(payload) != {"revision", "status"} or not isinstance(payload["status"], str)
+            if (not isinstance(payload, dict) or set(payload) - {"revision", "status", "preview_hash"}
+                    or not {"revision", "status"}.issubset(payload) or not isinstance(payload["status"], str)
                     or payload["status"] not in _STATUSES):
                 raise ValueError("İzin durumu isteği geçersiz.")
+            if ("preview_hash" in payload and (
+                    payload["status"] != "approved" or not isinstance(payload["preview_hash"], str)
+                    or len(payload["preview_hash"]) != 64
+                    or any(char not in "0123456789abcdef" for char in payload["preview_hash"]))):
+                raise ValueError("İzin kadro önizlemesi geçersiz.")
             expected = _strict_int(payload["revision"], "Kayıt sürümü")
             with handler._store() as store:
                 connection = store.connection
@@ -1612,6 +1951,15 @@ def handle_write(handler, method: str, path: str) -> bool:
                         raise ValueError("İzin onaylandıktan sonra beklemeye döndürülemez.")
                     if status == "approved" and row["status"] != "pending":
                         raise ValueError("Yalnız bekleyen izin onaylanabilir.")
+                    if status == "approved" and "preview_hash" in payload:
+                        latest_preview = leave_approval_preview(store, {
+                            "employee_ids": [int(row["employee_id"])], "pattern": row["pattern"],
+                            "start": row["start_date"], "end": row["end_date"],
+                            "weekdays": json.loads(row["weekdays"]), "kind": row["kind"], "note": row["note"],
+                            "excluded_dates": json.loads(row["excluded_dates"]),
+                        })
+                        if latest_preview["people"][0]["preview_hash"] != payload["preview_hash"]:
+                            raise ValueError("Vardiya veya görev bilgisi önizlemeden sonra değişmiş; yeniden önizleyin.")
                     if status == "cancelled" and row["status"] == "cancelled":
                         raise ValueError("İzin zaten iptal edilmiş.")
                     if status == "cancelled" and connection.execute(
@@ -1668,9 +2016,10 @@ def handle_write(handler, method: str, path: str) -> bool:
                         raise ValueError("Uygulanmış izin önce ilişkili geri alma ile kaldırılmalıdır.")
                     connection.execute(
                         "UPDATE linked_leave_requests SET employee_id=?, pattern=?, start_date=?, end_date=?, "
-                        "weekdays=?, kind=?, note=?, status='pending', revision=revision+1, updated_at=? WHERE id=?",
+                        "weekdays=?, kind=?, note=?, excluded_dates=?, status='pending', revision=revision+1, updated_at=? WHERE id=?",
                         (clean["employee_id"], clean["pattern"], clean["start"], clean["end"],
                          json.dumps(clean["weekdays"]), clean["kind"], clean["note"],
+                         json.dumps(clean["excluded_dates"]),
                          datetime.now(timezone.utc).isoformat(timespec="seconds"), request_id),
                     )
                     store.record_change("linked_leave.update", "Bağlı izin talebi güncellendi",

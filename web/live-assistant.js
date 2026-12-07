@@ -297,7 +297,9 @@
     if (hasUnsavedChanges()) {
       throw new Error("Önce açık vardiya/puantaj taslağını kaydedin veya uygulama içinden tamamlayın; taslağınız korunuyor.");
     }
-    if (state.view !== view) await switchView(view);
+    if (state.view !== view && !(await switchView(view))) {
+      throw new Error("İstenen ekran açılamadı; dönem değiştirilmedi.");
+    }
     const key = view === "schedule" ? "scheduleMonth" : "attendanceMonth";
     state[key] = month;
     document.getElementById(`${view}-month`).value = month;

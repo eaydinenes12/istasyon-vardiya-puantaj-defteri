@@ -133,7 +133,7 @@ async function openPayrollExtras(month = state.attendanceMonth || state.schedule
 async function openBalancingReport(month = state.attendanceMonth || state.scheduleMonth, weeks = 0) {
   const data = await request(`/api/payroll/balancing?month=${encodeURIComponent(month)}${weeks ? `&weeks=${weeks}` : ""}`);
   const dialog = extrasDialog("balancing-report-dialog", "Denkleştirme raporu",
-    "Seçilen dönemde haftalık mola düşülmüş fiilî çalışma ve 45 saatlik ortalama kontrolü (İş Kanunu md. 63).");
+    "Kayıtlı vardiyalar, varsa sabit çalışma düzeni ve ayarlanmış molalar üzerinden haftalık ortalama kontrolü.");
   const body = dialog.querySelector(".extras-body");
   const short = (iso) => { const [, m, d] = iso.split("-"); return `${d}.${m}`; };
   const rows = data.rows.map((row) => `<tr class="${row.status === "over" ? "balancing-over" : ""}">
@@ -147,10 +147,11 @@ async function openBalancingReport(month = state.attendanceMonth || state.schedu
       <span class="balancing-summary">${data.rows.filter((row) => row.status === "over").length} kişi ortalamayı aşıyor</span></div>
     <div class="payroll-scroll"><table class="archive-table extras-table balancing-table">
       <thead><tr><th>Personel</th>${data.week_starts.map((week) => `<th title="${week} haftası">${short(week)}</th>`).join("")}
-        <th>Toplam</th><th>Ortalama</th><th>Fazla çalışma</th></tr></thead>
+        <th>Toplam</th><th>Ortalama</th><th>Eşik aşımı</th></tr></thead>
       <tbody>${rows || `<tr><td colspan="${data.week_starts.length + 4}">Bu dönemde çalışma kaydı yok.</td></tr>`}</tbody></table></div>
-    <p class="dialog-help">Ortalama ${data.limit} saati aşan kişilerin fazla çalışması = toplam − ${data.limit} × hafta sayısı.
-      Kırmızı hücre o haftanın 45 saati aştığını gösterir; denkleştirmede tek hafta aşımı tek başına fazla çalışma sayılmaz.</p>`;
+    <p class="dialog-help">Eşik aşımı = toplam − ${data.limit} × hafta sayısı (sonuç sıfırdan küçükse sıfırdır).
+      Kırmızı hücre o haftanın ${data.limit} saati aştığını gösterir. Saatler kayıtlı vardiyalar, varsa sabit çalışma düzeni ve ayarlanmış mola kurallarından hesaplanır. Vardiyadaki çalışma saatleri puantaj koduyla değişmez; gerçek giriş çıkış ve elle girilen fazla mesai bu hesapta yer almaz.
+      Eksik dönemleri kontrol edin. Bu rapor fiili çalışma, bordro veya yasal uygunluk kanıtı değildir; sonucu ilgili kayıtlar ve işyeri kurallarıyla ayrıca doğrulayın.</p>`;
   body.querySelector("#balancing-weeks").addEventListener("change", (event) => {
     openBalancingReport(month, Number(event.target.value)).catch((error) => toast(error.message, true));
   });

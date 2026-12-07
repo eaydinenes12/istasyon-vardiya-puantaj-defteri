@@ -162,7 +162,7 @@ def ensure_details_open(page, selector):
         page.click(f"{selector} > summary")
 
 
-def run(folder):
+def run(folder, stop_after_undo_redo=False):
     profile = folder / "browser"
     os.environ.update(TEMP=str(folder), TMP=str(folder), NO_PROXY="127.0.0.1,localhost",
                       WEBVIEW2_USER_DATA_FOLDER=str(profile),
@@ -955,10 +955,43 @@ def run(folder):
                 "document.querySelector('#schedule-history-action')?.textContent") == expected_time_undo)
             if page.js("document.querySelector('#undo-schedule')?.getAttribute('aria-label')") != expected_time_undo:
                 raise AssertionError("Schedule Undo button did not describe the changed time cell")
+            end = start.replace('data-field="start"', 'data-field="end"')
+            type_text(page, end, "18:00")
+            press_key(page, "Tab", 9)
+            until("second schedule time edit recorded", lambda: page.js(
+                f"state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '10:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '18:00'"))
             page.click("#undo-schedule")
-            until("schedule time restored by Undo", lambda: page.js(
-                f"document.querySelector({json.dumps(start)})?.value === '09:00'"))
-            print("WebView: Undo described and restored the schedule time change.", flush=True)
+            until("first Undo restored the second time change", lambda: page.js(
+                f"state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '10:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '17:00'"))
+            page.click("#undo-schedule")
+            until("second Undo restored the original schedule times", lambda: page.js(
+                f"!state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '09:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '17:00'"))
+            page.click("#redo-schedule")
+            until("first Redo restored the first time change", lambda: page.js(
+                f"state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '10:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '17:00'"))
+            page.click("#redo-schedule")
+            until("second Redo restored the second time change", lambda: page.js(
+                f"state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '10:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '18:00'"))
+            page.click("#undo-schedule")
+            until("Undo reset the second time change", lambda: page.js(
+                f"state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '10:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '17:00'"))
+            page.click("#undo-schedule")
+            until("Undo returned the schedule to its saved baseline", lambda: page.js(
+                f"!state.scheduleDirty && document.querySelector({json.dumps(start)})?.value === '09:00'"
+                f" && document.querySelector({json.dumps(end)})?.value === '17:00'"))
+            print("WebView: two schedule changes survived successive Undo/Redo operations; the saved baseline was restored.", flush=True)
+            if stop_after_undo_redo:
+                js_errors = page.js("window.__acceptance120Errors")
+                if js_errors:
+                    raise AssertionError(f"Browser JavaScript errors during Undo/Redo: {js_errors!r}")
+                passed.set()
+                return
             if page.js('document.querySelector("#easy-schedule-actions [data-schedule-select]")?.getAttribute("aria-pressed") === "true"'):
                 page.click("#easy-schedule-actions [data-schedule-select]")
             if page.js("document.querySelectorAll('#schedule-table td.easy-bulk-selected').length"):

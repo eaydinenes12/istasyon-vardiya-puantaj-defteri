@@ -17,6 +17,9 @@ import tempfile
 import time
 
 import controls
+import attendance_corrections
+import attendance_period_reviews
+import operations
 import scheduling
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -38,9 +41,11 @@ TABLES = (
     "linked_leave_requests", "linked_leave_applications",
     "workflow_documents", "workflow_attachments", "workflow_exports", "personal_calendar_exports",
     "workflow_retention_policy",
-    "portal_requests",
+    "portal_requests", "portal_announcements",
     "operations_rules", "operations_availability", "operations_closings",
     "operations_emergency_audit", "operations_cost_scenarios", "operations_payroll_deliveries", "operations_payroll_adjustments", "attendance_corrections",
+    "operations_training_plans",
+    "late_pdks_imports", "pdks_event_reviews",
     "operations_lifecycle_events", "operations_temporary_assignments", "identity_match_decisions",
 )
 PRIVATE_SETTINGS = {
@@ -104,7 +109,7 @@ def _safe_setting(name):
     if not isinstance(name, str):
         raise ValueError("Kaynak ayar adı geçersiz.")
     folded = name.casefold()
-    return name not in PRIVATE_SETTINGS and not any(
+    return (name == "personnel_view_scope_local" or not name.startswith("personnel_view_scope_")) and name not in PRIVATE_SETTINGS and not any(
         word in folded for word in ("password", "token", "secret", "portal", "credential", "smtp", "email", "mail_")
     )
 
@@ -143,7 +148,7 @@ def _snapshot(connection):
         cursor = connection.execute(f'SELECT * FROM "{table}"')
         for row in cursor:
             if len(rows) >= 100_000:
-                raise ValueError("Bir tabloda 100.000 kayıttan fazla veri var; aktarımı bölerek yapın.")
+                raise ValueError("Bir tabloda 100.000 kayıttan fazla veri var; aktarım durduruldu. Bu aktarım parçaları birleştirmez; tüm kaynağı destekleyen bir yöntem gerekir.")
             if table == "app_settings" and not _safe_setting(row["name"]):
                 continue
             item = {key: _encode(value) for key, value in dict(row).items()}
@@ -252,8 +257,36 @@ def _validate_snapshot(snapshot):
                     or not isinstance(item["created_at"], str) or not isinstance(item["actor"], str)):
                 raise ValueError("Kaynak geçici görevlendirme kaydı geçersiz.")
             assignment_ids.add(assignment_id)
+        announcement_ids = set()
+        for item in snapshot.get("portal_announcements", []):
+            announcement_id = item["id"]
+            employee_id = item["employee_id"]
+            created_at, expires_at, revoked_at = item["created_at"], item["expires_at"], item["revoked_at"]
+            if (type(announcement_id) is not int or announcement_id < 1 or announcement_id in announcement_ids
+                    or (employee_id is not None and (type(employee_id) is not int or employee_id not in ids))
+                    or not isinstance(item["title"], str) or not 1 <= len(item["title"].strip()) <= 100
+                    or not isinstance(item["message"], str) or not 1 <= len(item["message"].strip()) <= 1000
+                    or type(created_at) is not int or created_at < 0
+                    or type(expires_at) is not int or not created_at < expires_at <= created_at + 90 * 86400
+                    or (revoked_at is not None and (type(revoked_at) is not int or revoked_at < 0))
+                    or not isinstance(item["created_by"], str) or len(item["created_by"]) > 80):
+                raise ValueError("Kaynak personel portalı duyurusu geçersiz.")
+            announcement_ids.add(announcement_id)
         for row in snapshot["app_settings"]:
-            json.loads(row["payload"])
+            value = json.loads(row["payload"])
+            if row["name"] == "personnel_view_scope_local":
+                import ui_settings
+                ui_settings.normalize({"personnel_views": value})
+            if row["name"] == attendance_period_reviews.SETTING:
+                attendance_period_reviews.validate(value)
+                if any(person["id"] not in ids for item in value for person in item["people"]):
+                    raise ValueError("Kaynak dönemlik puantaj teyidinde personel bulunamadı.")
+            if row["name"] == "open_shift_offers":
+                import open_shifts
+                open_shifts.validate(value, ids)
+            if row["name"] == "task_point_assignments":
+                import task_points
+                task_points.validate(value, ids)
         retention_policies = snapshot.get("workflow_retention_policy", [])
         if len(retention_policies) > 1:
             raise ValueError("Kaynak belge saklama ayarı birden fazla kayıt içeriyor.")
@@ -306,6 +339,7 @@ def _load_preview(store, token, kind):
 
 
 def migration_preview(store, source_path):
+    from storage import SCHEMA_VERSION
     if not isinstance(source_path, str) or not 1 <= len(source_path) <= 1000:
         raise ValueError("Kaynak veritabanının tam dosya yolunu belirtin.")
     path = Path(source_path).expanduser().resolve()
@@ -314,10 +348,35 @@ def migration_preview(store, source_path):
     with readonly(path) as source:
         if source.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("Kaynak veritabanı bütünlük denetiminden geçmedi.")
+        schema_version = int(source.execute("PRAGMA user_version").fetchone()[0])
+        if schema_version > SCHEMA_VERSION:
+            raise ValueError("Kaynak bu uygulamanın desteklediğinden daha yeni bir veri şeması kullanıyor.")
         snapshot = _snapshot(source)
+        source_hash = _digest(snapshot)
+        if schema_version >= 7 and "pdks_event_reviews" not in snapshot:
+            raise ValueError("Kaynakta PDKS olay inceleme tablosu eksik; aktarım yapılmadı.")
+        training_table_present = "operations_training_plans" in snapshot
+        if not training_table_present:
+            if store.connection.execute("SELECT 1 FROM operations_training_plans LIMIT 1").fetchone():
+                raise ValueError(
+                    "Kaynakta eğitim planı tablosu yok ve hedefte eğitim planı geçmişi var; "
+                    "kayıtların kaybolmasını önlemek için aktarım durduruldu."
+                )
+            snapshot["operations_training_plans"] = []
+        snapshot.setdefault("portal_announcements", [])
         snapshot.setdefault("workflow_retention_policy", [])
         if not {"employees", "schedule_months", "attendance_months", "app_settings"} <= set(snapshot):
             raise ValueError("Dosya desteklenen bir Vardiya Puantaj veritabanı değil.")
+        if not any(row["name"] == "open_shift_offers" for row in snapshot["app_settings"]):
+            if schema_version >= 8:
+                raise ValueError("Kaynak açık vardiya kayıtları eksik; aktarım yapılmadı.")
+            snapshot["app_settings"].append({"name": "open_shift_offers", "payload": "[]"})
+        if not any(row["name"] == "task_point_assignments" for row in snapshot["app_settings"]):
+            if schema_version >= 9:
+                raise ValueError("Kaynak görev noktası kayıtları eksik; aktarım yapılmadı.")
+            snapshot["app_settings"].append({
+                "name": "task_point_assignments", "payload": '{"points":[],"assignments":[]}',
+            })
         _validate_snapshot(snapshot)
         omitted = {}
         protected = {"change_history", "workflow_shares", "portal_tokens", "portal_rate", "portal_plan_views",
@@ -347,8 +406,8 @@ def migration_preview(store, source_path):
     occupied = any(store.connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()
                    for table in ("employees", "schedule_months", "attendance_months", "attendance_events"))
     return _preview(store, "migration", {
-        "source": str(path), "source_hash": _digest(snapshot),
-        "tables": snapshot, "templates": templates,
+        "source": str(path), "source_hash": source_hash, "source_schema": schema_version,
+        "tables": snapshot, "templates": templates, "training_table_present": training_table_present,
     }, {
         "counts": counts, "source": str(path), "target": str(store.path.resolve()),
         "target_occupied": occupied, "can_apply": not occupied,
@@ -414,7 +473,8 @@ def apply_migration(store, preview_id, confirmed):
         raise ValueError("Veri aktarımı için açık onay gereklidir.")
     data = _load_preview(store, preview_id, "migration")
     with readonly(data["source"]) as source:
-        if _digest(_snapshot(source)) != data["source_hash"]:
+        if (data.get("source_schema") != int(source.execute("PRAGMA user_version").fetchone()[0])
+                or _digest(_snapshot(source)) != data["source_hash"]):
             raise ValueError("Kaynak kayıtlar önizlemeden sonra değişti; yeniden önizleyin.")
     for kind, filename in scheduling.TEMPLATE_FILES.items():
         file = Path(data["source"]).parent / "table_templates" / filename
@@ -432,6 +492,13 @@ def apply_migration(store, preview_id, confirmed):
     connection.execute("BEGIN IMMEDIATE")
     try:
         _load_preview(store, preview_id, "migration")
+        if data.get("training_table_present") is not True and connection.execute(
+            "SELECT 1 FROM operations_training_plans LIMIT 1"
+        ).fetchone():
+            raise ValueError(
+                "Kaynakta eğitim planı tablosu yok ve hedefte eğitim planı geçmişi var; "
+                "kayıtların kaybolmasını önlemek için aktarım durduruldu."
+            )
         _replace_tables(store, data["tables"])
         _write_templates(store, data["templates"])
         store.record_change("continuity.migrate", "Eski veriler boş kayıt alanına aktarıldı", {
@@ -724,8 +791,17 @@ def _validate_database_file(path):
             schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if schema_version > SCHEMA_VERSION:
                 raise ValueError("Yedek bu uygulamanın desteklediğinden daha yeni bir veri şeması kullanıyor.")
+            if schema_version >= 7 and "pdks_event_reviews" not in tables:
+                raise ValueError("Yedekte PDKS olay inceleme tablosu eksik; yedek geri yüklenmedi.")
+            if schema_version >= 8:
+                import open_shifts
+                open_shifts.validate_connection(connection)
+            if schema_version >= 9:
+                import task_points
+                task_points.validate_connection(connection)
             row_counts = {}
-            for table in ("employees", "schedule_months", "attendance_months", "archive_revisions"):
+            for table in ("employees", "schedule_months", "attendance_months", "archive_revisions",
+                          "late_pdks_imports", "pdks_event_reviews"):
                 row_counts[table] = int(connection.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]) \
                     if table in tables else 0
         finally:
@@ -765,12 +841,14 @@ def decrypt_database_file(envelope, passphrase, output_path):
         raise ValueError("Tam veritabanı yedeği biçimi veya boyutu geçersiz.")
     salt, nonce = envelope[8:24], envelope[24:36]
     ciphertext_end = len(envelope) - 16
+    output_path = Path(output_path)
+    from storage import ensure_disk_space
+    ensure_disk_space(output_path.parent, ciphertext_end - 36 + 1024 * 1024, "Veritabanı geri yükleme")
     decryptor = Cipher(
         algorithms.AES(_database_backup_key(salt, passphrase)),
         modes.GCM(nonce, envelope[ciphertext_end:]),
     ).decryptor()
     decryptor.authenticate_additional_data(_DATABASE_BACKUP_AAD)
-    output_path = Path(output_path)
     try:
         with output_path.open("xb") as target:
             for offset in range(36, ciphertext_end, 1024 * 1024):
@@ -786,6 +864,8 @@ def decrypt_database_file(envelope, passphrase, output_path):
 
 
 def create_encrypted_database_backup(store, passphrase):
+    _validate_database_backup_passphrase(passphrase)
+    store._ensure_backup_space(Path(tempfile.gettempdir()))
     with tempfile.TemporaryDirectory(prefix="vardiya-db-backup-") as directory:
         snapshot = Path(directory) / "snapshot.sqlite3"
         target = sqlite3.connect(snapshot)
@@ -1098,11 +1178,12 @@ def pdks_preview(store, month, filename, content, mapping):
                "source_health": source_health}
     if set(mapping) != set(names) or any(type(value) is not int or value not in people for value in mapping.values()):
         raise ValueError("Her PDKS adı için kayıtlı personeli açıkça eşleştirin.")
-    normalized = [{**record, "name": people[mapping[record["name"]]]} for record in records
+    normalized = [{**record, "source_name": record["name"], "name": people[mapping[record["name"]]],
+                   "employee_id": mapping[record["name"]]} for record in records
                   if record["date"][:7] == month]
     if not normalized:
         raise ValueError("Dosyada seçili aya ait kayıt yok.")
-    if len({(record["name"], record["date"]) for record in normalized}) != len(normalized):
+    if len({(record["employee_id"], record["date"]) for record in normalized}) != len(normalized):
         raise ValueError("Eşleştirme aynı kişi/gün için birden çok kayıt üretiyor; kaynak kayıtları birleştirin.")
     comparison = controls.pdks_compare(month, store.schedule_month(month)["entries"], store.people(), normalized)
     return _preview(store, "pdks", {
@@ -1112,17 +1193,87 @@ def pdks_preview(store, month, filename, content, mapping):
         "notice": "Bu işlem yalnız PDKS kaynağını saklar. Puantaj veya vardiya kendiliğinden değiştirilmez."})
 
 
-def pdks_apply(store, preview_id, confirmed):
+def pdks_selection_preview(store, preview_id, choices):
+    if not isinstance(choices, dict):
+        raise ValueError("PDKS kayıt seçimleri geçersiz.")
+    connection = store.connection
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        data = _load_preview(store, preview_id, "pdks")
+        records = data["records"]
+        selectable = {str(index) for index, record in enumerate(records)
+                      if len(record.get("pairings", [])) > 1}
+        if set(choices) != selectable:
+            raise ValueError("Birden fazla eşleşmesi olan her kayıt için seçim yapın.")
+        updated = []
+        for index, record in enumerate(records):
+            row = dict(record)
+            if str(index) in selectable:
+                choice = choices[str(index)]
+                summary = row.pop("source_summary", {"in": row["in"], "out": row["out"]})
+                row.pop("selected_pairing", None)
+                if choice == "summary":
+                    row.update(summary)
+                elif type(choice) is int and 0 <= choice < len(row["pairings"]):
+                    pair = row["pairings"][choice]
+                    row.update({"in": pair["in"], "out": pair["out"],
+                                "source_summary": summary, "selected_pairing": choice})
+                else:
+                    raise ValueError("Seçilen PDKS kaynak eşleşmesi geçersiz.")
+            updated.append(row)
+        comparison = controls.pdks_compare(data["month"], store.schedule_month(data["month"])["entries"],
+                                           store.people(), updated)
+        data["records"] = updated
+        token = secrets.token_hex(16)
+        connection.execute(
+            "UPDATE continuity_previews SET id=?,payload=? WHERE id=? AND kind='pdks'",
+            (token, _json(data), preview_id),
+        )
+        connection.commit()
+        return {"preview_id": token, "month": data["month"], "records": updated,
+                "comparison": comparison, "source_health": data["source_health"],
+                "notice": "Bu işlem yalnız PDKS kaynağını saklar. Puantaj veya vardiya kendiliğinden değiştirilmez."}
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def pdks_apply(store, preview_id, confirmed, authorize=None):
     if confirmed is not True:
         raise ValueError("PDKS aktarımını onaylayın.")
     data = _load_preview(store, preview_id, "pdks")
-    store.assert_periods_unlocked([data["month"]])
+    if store.connection.in_transaction:
+        raise ValueError("Açık işlem içinde PDKS aktarımı yedeklenemez.")
+    if authorize:
+        authorize()
     store._backup_before_change()
+    if data["month"] in store.locked_periods():
+        store.connection.execute("BEGIN IMMEDIATE")
+        try:
+            if authorize:
+                authorize()
+            data = _load_preview(store, preview_id, "pdks")
+            controls.validate_pdks_identity(data["month"], store.people(), data["records"])
+            result = attendance_corrections.queue_late_pdks_import_in_transaction(
+                store, data["month"], data["filename"], data["records"],
+                data.get("source_health") or {}, preview_id=preview_id,
+            )
+            store.connection.commit()
+            return result
+        except Exception:
+            store.connection.rollback()
+            raise
+    store.assert_periods_unlocked([data["month"]])
     store.connection.execute("BEGIN IMMEDIATE")
     try:
+        if authorize:
+            authorize()
         _load_preview(store, preview_id, "pdks")
         store.assert_periods_unlocked([data["month"]])
+        controls.validate_pdks_identity(data["month"], store.people(), data["records"])
         saved = store._setting("pdks_records", {})
+        controls.validate_pdks_source_capacity(saved, data["month"])
+        previous_source, previous_records = controls.pdks_source_count(saved, data["month"])
         saved[data["month"]] = {
             "file": data["filename"], "records": data["records"],
             "imported_at": datetime.now(timezone.utc).isoformat(), "actor": store.user_name(),
@@ -1131,7 +1282,8 @@ def pdks_apply(store, preview_id, confirmed):
         store._write_setting("pdks_records", saved)
         store.connection.execute("DELETE FROM continuity_previews WHERE id=?", (preview_id,))
         store.record_change("pdks.matched_import", "Eşleştirilmiş PDKS kaynağı kaydedildi", {
-            "month": data["month"], "records": len(data["records"]),
+            "month": data["month"], "previous_source": previous_source, "previous_records": previous_records,
+            "records": len(data["records"]),
         })
         store.connection.commit()
         return {"saved": True, "records": len(data["records"]), "attendance_changed": False}
@@ -1209,8 +1361,14 @@ def handle_write(handler, method, path):
                     raise ValueError("Yedek önizlemesi değişti; hiçbir kayıt değiştirilmedi.")
                 timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
                 backup_id = f"manual-{timestamp}-{secrets.token_hex(4)}.sqlite3"
+                from storage import ensure_disk_space
                 store.backup_directory.mkdir(parents=True, exist_ok=True)
                 staged = store._backup_path(backup_id)
+                ensure_disk_space(
+                    store.backup_directory,
+                    snapshot.stat().st_size + store._backup_space_required(),
+                    "Veritabanı geri yükleme",
+                )
                 try:
                     with snapshot.open("rb") as source, staged.open("xb") as target:
                         shutil.copyfileobj(source, target, 1024 * 1024)
@@ -1260,7 +1418,9 @@ def handle_write(handler, method, path):
             lambda store: record_identity_decision(store, payload),
         ),
         "pdks/preview": ({"month", "filename", "content", "mapping"}, lambda store: pdks_preview(store, **payload)),
-        "pdks/apply": ({"preview_id", "confirmed"}, lambda store: pdks_apply(store, **payload)),
+        "pdks/selection-preview": ({"preview_id", "choices"}, lambda store: pdks_selection_preview(store, **payload)),
+        "pdks/apply": ({"preview_id", "confirmed"}, lambda store: pdks_apply(
+            store, **payload, authorize=operations._manager_authorizer(handler, store))),
     }
     if suffix not in routes:
         return False

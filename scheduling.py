@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import calendar
+import errno
 import math
 import re
+import shutil
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1950,6 +1952,22 @@ def _time_interval(day_text: str, start_text: str, end_text: str) -> tuple[datet
     return start, end
 
 
+def planned_hours_by_employee(month: str, entries: list[dict[str, Any]]) -> dict[int, float]:
+    dates = month_dates(validate_month(month))
+    period_start = datetime.combine(dates[0], time.min)
+    period_end = datetime.combine(dates[-1] + timedelta(days=1), time.min)
+    intervals: dict[int, list[tuple[datetime, datetime]]] = defaultdict(list)
+    for row in entries:
+        employee_id = int(row["employee_id"])
+        for day_text, item in row.get("days", {}).items():
+            if item.get("kind") == "work":
+                intervals[employee_id].append(_time_interval(day_text, item["start"], item["end"]))
+    return {
+        employee_id: _union_minutes(shifts, period_start, period_end) / 60
+        for employee_id, shifts in intervals.items()
+    }
+
+
 def _union_minutes(intervals: list[tuple[datetime, datetime]], start: datetime, end: datetime) -> int:
     clipped = sorted((max(first, start), min(last, end)) for first, last in intervals if first < end and last > start)
     if not clipped:
@@ -2466,6 +2484,12 @@ def _template_path(filename: str) -> Path:
     return path
 
 
+def _ensure_export_space(path: str | Path, template_path: Path, record_count: int) -> None:
+    estimated_bytes = template_path.stat().st_size + max(record_count, 0) * 8192 + 1024 * 1024
+    if shutil.disk_usage(Path(path).parent).free < estimated_bytes:
+        raise OSError(errno.ENOSPC, "Dışa aktarma için yeterli disk alanı yok.")
+
+
 def _sheet_name(start: date, schedule_month: str) -> str:
     target_year, target_month = map(int, schedule_month.split("-"))
     if start.year == target_year and start.month == target_month:
@@ -2699,7 +2723,9 @@ def export_schedule_xlsx(
         or not 0 <= active_week_index < len(starts)
     ):
         raise ValueError("Seçilen hafta bulunamadı.")
-    workbook = load_workbook(_template_path("weekly_schedule.xlsx"))
+    template_path = _template_path("weekly_schedule.xlsx")
+    _ensure_export_space(path, template_path, max(len(entries), len(staff)))
+    workbook = load_workbook(template_path)
     sheets = workbook.worksheets
     while len(sheets) < len(starts):
         sheets.append(workbook.copy_worksheet(sheets[1 if len(sheets) > 1 else 0]))
@@ -2803,6 +2829,11 @@ def export_schedule_xlsx(
         _apply_cell_colors(ws, settings or {}, "schedule", month, sheet_index)
         start_col = "A" if 1 in sheet_settings.get("insert_cols", []) else "B"
         ws.print_area = f"{start_col}1:{get_column_letter(ws.max_column)}{ws.max_row}"
+        ws.print_title_rows = "1:3"
+        if (not ws.print_title_cols
+                and not any(sheet_settings.get(key) for key in ("extra_cols", "insert_cols", "delete_cols"))
+                and not (sheet_settings.get("page_setup") or {}).get("print_area")):
+            ws.print_title_cols = "B:C"
         _apply_page_setup(ws, sheet_settings)
     workbook.active = active_week_index
     workbook.calculation.fullCalcOnLoad = True
@@ -2812,7 +2843,12 @@ def export_schedule_xlsx(
 
 def export_attendance_xlsx(path: str | Path, month: str, attendance: dict[str, Any], settings: dict[str, Any] | None = None) -> None:
     dates = month_dates(month)
-    workbook = load_workbook(_template_path("attendance.xlsx"))
+    rows = attendance.get("rows", [])
+    if len(rows) > MAX_MONTH_PERSONNEL:
+        raise ValueError(f"Puantajda en fazla {MAX_MONTH_PERSONNEL} personel satırı olabilir.")
+    template_path = _template_path("attendance.xlsx")
+    _ensure_export_space(path, template_path, len(rows))
+    workbook = load_workbook(template_path)
     ws = workbook.active
     _drop_normal_hours_column(ws)
     _apply_workbook_settings(ws, settings or {}, "attendance", month, 0)
@@ -2837,9 +2873,6 @@ def export_attendance_xlsx(path: str | Path, month: str, attendance: dict[str, A
     for row_number in table_rows:
         for col in range(1, 37):
             ws.cell(row_number, col).value = None
-    rows = attendance.get("rows", [])
-    if len(rows) > MAX_MONTH_PERSONNEL:
-        raise ValueError(f"Puantajda en fazla {MAX_MONTH_PERSONNEL} personel satırı olabilir.")
     # The template borders personnel rows 4-22 only; rows 23-24 are spacers, so later people copy row 22.
     base_styles = {col: copy(ws.cell(22, col)._style) for col in range(1, 37)}
     base_height = ws.row_dimensions[22].height
@@ -2899,6 +2932,11 @@ def export_attendance_xlsx(path: str | Path, month: str, attendance: dict[str, A
     sheet_settings = sheet_settings_for(settings, "attendance", month, 0)
     if any(sheet_settings.get(key) for key in ("extra_rows", "extra_cols", "insert_rows", "insert_cols")):
         ws.print_area = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
+    ws.print_title_rows = "1:3"
+    if (not ws.print_title_cols
+            and not any(sheet_settings.get(key) for key in ("extra_cols", "insert_cols", "delete_cols"))
+            and not (sheet_settings.get("page_setup") or {}).get("print_area")):
+        ws.print_title_cols = "A:B"
     _apply_page_setup(ws, sheet_settings)
     setup = sheet_settings.get("page_setup") or {}
     if rows and (setup.get("code_dropdown") or setup.get("highlight_codes")):

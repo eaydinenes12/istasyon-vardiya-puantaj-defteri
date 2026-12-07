@@ -202,6 +202,26 @@ def run(folder):
     server_module.live_assistant._request_json = local_assistant_response
 
     server = create_server(db, ROOT / "web")
+    attendance_trace = []
+    handler = server.RequestHandlerClass
+
+    class TrackedHandler(handler):
+        def _dispatch(self, method, route):
+            tracked = self.path.split("?", 1)[0] == "/api/attendance"
+            if tracked:
+                attendance_trace.append(("received", method, time.monotonic()))
+            try:
+                return super()._dispatch(method, route)
+            finally:
+                if tracked:
+                    attendance_trace.append(("finished", method, time.monotonic()))
+
+        def _send(self, body, content_type, status=200, filename=""):
+            if self.path.split("?", 1)[0] == "/api/attendance":
+                attendance_trace.append(("response", status, time.monotonic()))
+            return super()._send(body, content_type, status, filename)
+
+    server.RequestHandlerClass = TrackedHandler
     server.easy_mode = True
     origin = f"http://localhost:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever)
@@ -237,9 +257,238 @@ def run(folder):
             print("PASS #43: portal form created a self-scoped pending request; attendance unchanged before approval.",
                   flush=True)
 
+            page.js("localStorage.setItem('vp-resume', 'off'); true")
             page.navigate(origin)
             until("application restored", lambda: page.js(
                 "!document.querySelector('#app-loader') && !!window.operationsTools"))
+            until("initial schedule loaded", lambda: page.js(
+                "state.view === 'schedule' && state.schedule?.month === state.scheduleMonth"))
+            page.js("""(() => {
+              const original = window.fetch;
+              window.__attendanceTrace = [];
+              let sequence = 0;
+              window.fetch = async function(...args) {
+                const path = new URL(args[0] instanceof Request ? args[0].url : String(args[0]), location.href).pathname;
+                if (path !== '/api/attendance') return original.apply(this, args);
+                const trace = window.__attendanceTrace;
+                const id = ++sequence;
+                trace.push({id, event:'start', at:performance.now(), path});
+                try {
+                  const response = await original.apply(this, args);
+                  trace.push({id, event:'response', at:performance.now(), status:response.status, path});
+                  const parse = response.json.bind(response);
+                  response.json = async () => {
+                    try {
+                      const result = await parse();
+                      trace.push({id, event:'body', at:performance.now(), path});
+                      return result;
+                    } catch (error) {
+                      trace.push({id, event:'body-error', at:performance.now(), name:error.name, path});
+                      throw error;
+                    }
+                  };
+                  return response;
+                } catch (error) {
+                  trace.push({id, event:'error', at:performance.now(), name:error.name, path});
+                  throw error;
+                }
+              };
+              return true;
+            })()""")
+            previous_month = scheduling.adjacent_months(month)[0]
+            page.js("""(async (month) => {
+                state.scheduleMonth = month;
+                document.querySelector('#schedule-month').value = month;
+                await loadSchedule();
+                return true;
+            })(%s)""" % json.dumps(previous_month))
+            until("different month loaded", lambda: page.js(
+                f"state.scheduleMonth === {json.dumps(previous_month)} && state.schedule?.month === {json.dumps(previous_month)}"))
+            page.js("openSearch(); true")
+            def search(value):
+                page.js("""((value) => {
+                    const input = document.querySelector('#extras-search-input');
+                    input.value = value;
+                    input.dispatchEvent(new Event('input', {bubbles:true}));
+                    return true;
+                })(%s)""" % json.dumps(value, ensure_ascii=False))
+            search(person_name)
+            until("global person result", lambda: page.js(
+                f"document.querySelector('#extras-search-results')?.innerText.includes({json.dumps(person_name)})"))
+            until("global person month result", lambda: page.js(
+                f"!!document.querySelector('#extras-search-results [data-go-schedule][data-month={json.dumps(month)}]')"))
+            page.js("""(() => {
+                state.scheduleDirty = true;
+                window.searchNavigationDone = false;
+                const original = goToEmployee;
+                goToEmployee = async (...args) => {
+                    try { await original(...args); }
+                    finally { goToEmployee = original; window.searchNavigationDone = true; }
+                };
+                return true;
+            })()""")
+            page.click(f"#extras-search-results [data-go-schedule][data-month='{month}']")
+            until("unsaved month change prompt", lambda: page.js(
+                "!!document.querySelector('.unsaved-changes-dialog[open]')"))
+            page.click(".unsaved-changes-dialog [data-choice='cancel']")
+            until("cancelled person navigation finished", lambda: page.js("window.searchNavigationDone"))
+            if not page.js(f"""state.scheduleDirty && state.scheduleMonth === {json.dumps(previous_month)}
+                && document.querySelector('#schedule-search').value === ''"""):
+                raise AssertionError("Cancelled person navigation changed the month or schedule filter")
+            page.js("state.scheduleDirty = false; openSearch(); true")
+            search(person_name)
+            until("global person attendance result", lambda: page.js(
+                "!!document.querySelector('#extras-search-results [data-go-attendance]')"))
+            page.js("""(() => {
+                state.scheduleDirty = true;
+                window.attendanceNavigationDone = false;
+                const original = switchView;
+                switchView = async (...args) => {
+                    try { return await original(...args); }
+                    finally { switchView = original; window.attendanceNavigationDone = true; }
+                };
+                return true;
+            })()""")
+            page.click("#extras-search-results [data-go-attendance]")
+            until("unsaved attendance navigation prompt", lambda: page.js(
+                "!!document.querySelector('.unsaved-changes-dialog[open]')"))
+            page.click(".unsaved-changes-dialog [data-choice='cancel']")
+            until("cancelled attendance navigation finished", lambda: page.js(
+                "window.attendanceNavigationDone && !document.querySelector('.unsaved-changes-dialog')"))
+            if not page.js("""state.view === 'schedule' && state.scheduleDirty
+                && document.querySelector('#attendance-search').value === ''"""):
+                raise AssertionError("Cancelled attendance navigation changed the attendance filter")
+            page.js("state.scheduleDirty = false; openSearch(); true")
+            search(person_name)
+            until("global person month result after cancellation", lambda: page.js(
+                f"!!document.querySelector('#extras-search-results [data-go-schedule][data-month={json.dumps(month)}]')"))
+            page.js("state.weekIndex = 2; true")
+            page.click(f"#extras-search-results [data-go-schedule][data-month='{month}']")
+            until("person month and filter loaded", lambda: page.js(
+                f"state.scheduleMonth === {json.dumps(month)} && state.schedule?.month === {json.dumps(month)}"
+                f" && document.querySelector('#schedule-search').value === {json.dumps(person_name)}"
+                " && state.weekIndex === 0"))
+            page.js("""(async (month) => {
+                document.querySelector('#schedule-search').value = '';
+                document.querySelector('#schedule-search').dispatchEvent(new Event('input'));
+                await monthEndGoTo('schedule', month);
+                openSearch();
+                return true;
+            })(%s)""" % json.dumps(previous_month))
+            search("yedek")
+            until("global tool result", lambda: page.js(
+                "document.querySelector('#ws-command-results')?.innerText.toLocaleLowerCase('tr-TR').includes('yedek')"))
+            search(month)
+            until("global month result", lambda: page.js(
+                f"!!document.querySelector('#ws-search-other [data-month={json.dumps(month)}]')"))
+            page.click(f"#ws-search-other [data-month='{month}']")
+            until("global month navigation", lambda: page.js(
+                f"state.view === 'schedule' && state.scheduleMonth === {json.dumps(month)} && state.schedule?.month === {json.dumps(month)}"))
+            accessibility = page.js("""(async (day, employeeId) => {
+              const person = state.people.find(item => item.id === employeeId);
+              const oldName = person.name;
+              const oldWeek = state.weekIndex;
+              const originalLength = state.schedule.entries.length;
+              const originalStart = state.schedule.entries.find(item => item.row_id === 'acceptance-worker').days[day].start;
+              const oldHistory = structuredClone(state.editHistory.schedule);
+              const oldDirty = state.scheduleDirty;
+              try {
+                person.name += ' "<&';
+                state.weekIndex = weekStarts(state.scheduleMonth).findIndex(start => dateKey(start) === day);
+                await ensureTemplate('schedule', state.weekIndex);
+                state.schedule.entries.push({
+                  row_id: 'accessibility-overlap', employee_id: employeeId, section: 'TEMİZLİK',
+                  days: {[day]: {kind: 'work', start: '11:00', end: '15:00'}}
+                });
+                renderSchedule();
+                const cell = document.querySelector(`[data-shift-row="acceptance-worker"][data-shift-day="${day}"]`);
+                const empty = document.querySelector('.shift-slot-cell[data-shift-day]:not([data-shift-row])');
+                const result = {
+                  cell: cell?.getAttribute('aria-label'),
+                  start: cell?.querySelector('[data-time=start]')?.getAttribute('aria-label'),
+                  end: cell?.querySelector('[data-time=end]')?.getAttribute('aria-label'),
+                  quick: cell?.querySelector('.quick-entry-open')?.getAttribute('aria-label'),
+                  empty: empty?.getAttribute('aria-label'),
+                  injected: !!cell?.querySelector('input[onerror], button[onerror]'),
+                };
+                const start = cell.querySelector('[data-time=start]');
+                start.focus();
+                start.value = '15:00';
+                start.dispatchEvent(new Event('change', {bubbles: true}));
+                result.updated = start.getAttribute('aria-label');
+                result.focusRetained = document.activeElement === start;
+                return result;
+              } finally {
+                person.name = oldName;
+                state.weekIndex = oldWeek;
+                state.schedule.entries.splice(originalLength);
+                state.schedule.entries.find(item => item.row_id === 'acceptance-worker').days[day].start = originalStart;
+                state.editHistory.schedule = oldHistory;
+                setScheduleDirty(oldDirty);
+                renderSchedule();
+              }
+            })(%s, %d)""" % (json.dumps(mondays[0].isoformat()), person_id))
+            for key in ("cell", "start", "end", "quick"):
+                label = accessibility.get(key) or ""
+                if any(part not in label for part in (
+                    person_name + ' "<&', mondays[0].isoformat(), "MARKET", "10:00", "18:00",
+                    "Vardiyalar çakışıyor", "birden fazla bölümde kayıt var",
+                )):
+                    raise AssertionError(f"Shift accessible name {key} lacks context: {accessibility!r}")
+            if ("Personel seçilmemiş" not in (accessibility.get("empty") or "")
+                    or accessibility["injected"]
+                    or not accessibility["focusRetained"]
+                    or "15:00" not in accessibility["updated"]
+                    or "Vardiyalar çakışıyor" in accessibility["updated"]
+                    or "birden fazla bölümde kayıt var" not in accessibility["updated"]
+                    or "giriş saati" not in accessibility["start"]
+                    or "çıkış saati" not in accessibility["end"]):
+                raise AssertionError(f"Empty slot, input, or escaping incorrect: {accessibility!r}")
+            print("PASS 150/46: synthetic shift accessible names include person, day, status and warnings.", flush=True)
+            help_context = page.js("""(async () => {
+              const originalProgress = JSON.stringify(state.uiSettings.easy_guide);
+              const result = {};
+              for (const view of ['schedule', 'attendance', 'archive', 'templates']) {
+                if (!(await switchView(view))) throw new Error(`Could not switch to ${view}`);
+                await window.easyAssistant.openGuide();
+                result[view] = document.querySelector('#easy-detailed-guide [data-guide-context]')?.textContent;
+                document.querySelector('#easy-detailed-guide').close();
+              }
+              result.progressUnchanged = JSON.stringify(state.uiSettings.easy_guide) === originalProgress;
+              await switchView('schedule');
+              return result;
+            })()""")
+            for view, label in (("schedule", "Vardiya:"), ("attendance", "Puantaj:"),
+                                ("archive", "Kayıtlı aylar:"), ("templates", "Tablo şablonları:")):
+                if label not in (help_context.get(view) or ""):
+                    raise AssertionError(f"Help omitted current view: {help_context!r}")
+            if not help_context["progressUnchanged"]:
+                raise AssertionError("Opening context help changed guide progress")
+            print("PASS 150/48: four main views show contextual guidance without changing guide progress.", flush=True)
+            page.js("openSearch(); true")
+            search("bordro")
+            until("global report result", lambda: page.js(
+                "!!document.querySelector('#ws-search-other [data-report=\"0\"]')"))
+            page.click('#ws-search-other [data-report="0"]')
+            until("global report navigation", lambda: page.js(
+                "document.querySelector('#reports-dialog')?.open && document.activeElement?.matches('[data-report-payroll=\"xlsx\"]')"))
+            page.js("document.querySelector('#reports-dialog').close(); true")
+            page.js("openSearch(); true")
+            search("vardiya programı")
+            until("global program report result", lambda: page.js(
+                "!!document.querySelector('#ws-search-other [data-report=\"3\"]')"))
+            page.click('#ws-search-other [data-report="3"]')
+            until("global program report navigation", lambda: page.js(
+                "document.querySelector('#reports-dialog')?.open && document.activeElement?.id === 'report-program-pdf'"))
+            page.js("document.querySelector('#reports-dialog').close(); true")
+            trace = page.js("window.__attendanceTrace")
+            starts = [item["id"] for item in trace if item["event"] == "start"]
+            if not starts or any(
+                not any(item["id"] == ident and item["event"] == event for item in trace)
+                for ident in starts for event in ("response", "body")
+            ) or any(item["event"] in ("error", "body-error") for item in trace):
+                raise AssertionError(f"Attendance request trace is incomplete or failed: {trace!r}")
+            print("PASS 150/43: global search finds people, saved months, tools and reports; month and report navigation works.", flush=True)
             page.js("window.confirm = () => true; window.operationsTools.open('corrections'); true")
             until("manager correction list", lambda: page.js(
                 "document.querySelector('.operations-dialog[open] [data-ops-content]')?.innerText"
@@ -256,6 +505,33 @@ def run(folder):
                 actual = after["overrides"].get(correction_day, {}).get(str(person_id))
                 if actual != "S":
                     raise AssertionError(f"Manager approval did not apply the requested day code: {actual!r}")
+
+            attendance_accessibility = page.js("""(async (month, day, employeeId) => {
+              state.attendanceMonth = month;
+              await switchView('attendance');
+              const person = state.attendance.rows.find(item => item.employee_id === employeeId);
+              const oldName = person.name;
+              const oldWarnings = state.attendance.warnings;
+              try {
+                person.name += ' "<&';
+                state.attendance.warnings = [...oldWarnings, {employee_id: employeeId, date: day, codes: ['S', 'R']}];
+                renderAttendance();
+                const input = document.querySelector(`[data-action="attendance-code"][data-person="${employeeId}"][data-day="${day}"]`);
+                return {label: input?.getAttribute('aria-label'), title: input?.title, injected: !!input?.hasAttribute('onerror')};
+              } finally {
+                person.name = oldName;
+                state.attendance.warnings = oldWarnings;
+                renderAttendance();
+                await switchView('schedule');
+              }
+            })(%s, %s, %d)""" % (json.dumps(month), json.dumps(correction_day), person_id))
+            label = attendance_accessibility.get("label") or ""
+            if any(part not in label for part in (
+                person_name + ' "<&', correction_day, "Vardiya planı:", "Elle puantaj: S",
+                "birden fazla vardiya durumu",
+            )) or attendance_accessibility["injected"]:
+                raise AssertionError(f"Attendance accessible name lacks warnings: {attendance_accessibility!r}")
+            print("PASS 150/46: synthetic attendance mismatch and conflict are accessible.", flush=True)
 
             page.js("""(() => {
               const item = EXTRAS_MENU.find(([label]) => label === "Adil dağılım raporu");
@@ -289,6 +565,22 @@ def run(folder):
             trend_text = page.js("document.querySelector('.operations-dialog[open] [data-ops-content]').innerText")
             if "Tekrarlayan" not in trend_text or "MARKET" not in trend_text:
                 raise AssertionError("Recurring staffing screen did not show a repeated section pattern")
+            trend_labels = ("Plan (sa)", "Puantaj (sa)", "Gece (sa)", "Mesai (sa)")
+            if any(label not in trend_text for label in trend_labels) or "ayrı PDKS fiili saat kaydı değildir" not in trend_text:
+                raise AssertionError("Workload trend omitted a time series measure or its actual-time limitation")
+            if ("Haftalık kayıtlı mesai" not in trend_text or "Hafta başlangıcı (Pazartesi)" not in trend_text
+                    or "yalnızca seçilen ayların günlerini kapsar" not in trend_text):
+                raise AssertionError("Workload trend omitted weekly overtime or its partial-period boundary note")
+            page.js("document.querySelectorAll('[data-trend-month]')?.item(5)?.click(); true")
+            until("workload person drilldown", lambda: page.js(
+                "document.querySelector('.operations-dialog[open] [data-trend-detail]')?.innerText"
+                ".includes('Gece (sa)')"))
+            detail_text = page.js(
+                "document.querySelector('.operations-dialog[open] [data-trend-detail]').innerText")
+            if any(label not in detail_text for label in trend_labels):
+                raise AssertionError("Workload person drilldown omitted a time series measure")
+            print("PASS #36: WebView2 shows planned/processed, night, and overtime hours over time with an explicit PDKS limitation.",
+                  flush=True)
             print("PASS #75: WebView2 distinguishes repeated weekly gaps and identifies the section and dates.",
                   flush=True)
             provenance = page.js(
@@ -676,14 +968,38 @@ def run(folder):
                 raise AssertionError("Escape did not close the guided tour")
             print("PASS #112: WebView2 starts the two-step release tour, focuses both changed controls, preserves a dirty draft, and closes by button/Escape.",
                   flush=True)
+            server.easy_mode = False
+            page.navigate(f"{origin}/?standard-acceptance=1")
+            until("standard mode ready", lambda: page.js(
+                "!document.body.classList.contains('easy-mode') && !document.querySelector('#app-loader') && !!state.schedule"))
+            standard_help = page.js("""(async () => {
+              const result = {};
+              for (const view of ['schedule', 'attendance', 'archive', 'templates']) {
+                if (!(await switchView(view))) throw new Error(`Could not switch to ${view}`);
+                document.querySelector('#open-guide').click();
+                const context = document.querySelector('#guide-context');
+                result[view] = !context.hidden ? context.textContent : '';
+                document.querySelector('#guide-dialog').close();
+              }
+              return result;
+            })()""")
+            for view, label in (("schedule", "Vardiya:"), ("attendance", "Puantaj:"),
+                                ("archive", "Kayıtlı aylar:"), ("templates", "Tablo şablonları:")):
+                if label not in (standard_help.get(view) or ""):
+                    raise AssertionError(f"Standard guide omitted current view: {standard_help!r}")
+            print("PASS 150/48: standard-mode guide describes all four main views.", flush=True)
             passed.set()
         except Exception as exc:
             failures.append(exc)
+            print("Attendance server trace:", attendance_trace[-30:], flush=True)
             print("Browser at failure:", page.js("""({
                 title: document.title,
                 body: document.body.innerText.slice(0, 2500),
                 dialog: document.querySelector('.operations-dialog[open]')?.innerText,
                 fairness: document.querySelector('#fairness-dialog')?.innerText,
+                scheduleMonth: state.scheduleMonth, loadedMonth: state.schedule?.month,
+                attendanceTrace: window.__attendanceTrace?.slice(-30),
+                monthInput: document.querySelector('#schedule-month')?.value, dirty: state.scheduleDirty,
             })"""), flush=True)
         finally:
             window.destroy()

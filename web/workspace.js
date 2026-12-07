@@ -38,19 +38,28 @@ function wsSavedPill() {
   window.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url;
     const method = String(init.method || "GET").toUpperCase();
-    const tracked = url.startsWith("/api/") && !url.startsWith("/api/lock");
+    const { vpAwaitResponseBody, vpSuppressSaved, vpPreview, ...fetchOptions } = init;
+    const presence = ["/api/schedule/presence", "/api/attendance/presence"].includes(url.split("?")[0]);
+    const tracked = url.startsWith("/api/") && !url.startsWith("/api/lock") && !presence;
     if (tracked) {
       wsActivity.pending += 1;
       if (!wsActivity.timer) wsActivity.timer = setTimeout(() => { wsProgress().hidden = false; }, 180);
     }
     try {
-      const response = await previous(input, init);
-      if (tracked && response.ok && method !== "GET" && !url.includes("save=1") && !url.startsWith("/api/auth")) wsSavedPill();
+      const response = await previous(input, fetchOptions);
+      if (tracked && response.ok && method !== "GET" && !vpSuppressSaved && url.split("?")[0] !== "/api/operations/absence-simulation"
+          && !url.includes("save=1") && !url.startsWith("/api/auth")) {
+        if (vpAwaitResponseBody) response.vpShowSaved = wsSavedPill;
+        else wsSavedPill();
+      }
       return response;
     } catch (error) {
       if (error && error.name === "AbortError") throw error;
-      throw new Error("Uygulama sunucusuna ulaşılamadı. Bağlantı kesildi veya uygulama kapanıyor. "
-        + "Düzeltme önerisi: Uygulamayı kapatıp yeniden açın; sorun sürerse Araçlar › Sorun raporu oluştur.");
+      const uncertain = !vpPreview && ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+        ? " İşlem gerçekleşmiş olabilir; yeniden denemeden önce ilgili kaydı kontrol edin." : "";
+      throw new Error("Uygulama sunucusuna ulaşılamadı. Bağlantı kesildi veya uygulama kapanıyor."
+        + uncertain + " Düzeltme önerisi: Uygulamayı kapatıp yeniden açın; sorun sürerse Araçlar › Sorun raporu oluştur.",
+        { cause: error });
     } finally {
       if (tracked) {
         wsActivity.pending = Math.max(0, wsActivity.pending - 1);
@@ -118,17 +127,27 @@ async function wsRestoreLocation() {
 /* ---------- Komut paleti: Ctrl+K araç komutlarını da arar (57) ---------- */
 
 function wsNormalize(text) {
-  return String(text).toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
+  return String(text).toLocaleLowerCase("tr-TR").replace(/ı/g, "i")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
 }
 
 function wsCommands(query) {
   const words = wsNormalize(query).split(" ").filter(Boolean);
-  if (!words.length) return [];
-  return EXTRAS_MENU
+  const reportLabels = new Set([
+    "SGK eksik gün ve mesai", "Yönetici özeti (tek sayfa PDF)", "Devamsızlık örüntüsü",
+    "Tahmini personel maliyeti", "Grafikler (ay özeti)", "Vardiya programı PDF",
+    "Ay sonu paketi (ZIP)", "Adil dağılım raporu", "Denkleştirme raporu",
+    "Özel raporlar", "Excel çıktı önizlemesi", "Kişisel vardiya kartı (PNG)",
+    "PDKS ↔ plan mutabakatı", "Yayınlanan plan farkı",
+  ]);
+  const commands = EXTRAS_MENU
     .map(([label, action], index) => ({ label, action, index }))
-    .filter((item) => item.label !== "-" && typeof item.action === "function")
-    .filter((item) => words.every((word) => wsNormalize(item.label).includes(word)))
-    .slice(0, 8);
+    .filter((item) => item.label !== "-" && typeof item.action === "function");
+  const matches = (text) => words.every((word) => wsNormalize(text).includes(word));
+  const direct = commands.filter((item) => matches(item.label));
+  const reports = commands.filter((item) => reportLabels.has(item.label)
+    && !direct.includes(item) && matches(`${item.label} rapor raporu raporlar raporları`));
+  return [...direct, ...reports];
 }
 
 const wsOriginalSearch = openSearch;
@@ -137,31 +156,190 @@ openSearch = function wsSearchWithCommands() {
   const dialog = document.getElementById("search-dialog");
   if (!dialog || dialog.querySelector("#ws-command-results")) return;
   const heading = dialog.querySelector(".dialog-heading h2");
-  if (heading) heading.textContent = "Ara: personel veya komut";
+  if (heading) heading.textContent = "Genel arama";
   const input = dialog.querySelector("#extras-search-input");
-  input.placeholder = "ör. Ayşe veya “yedek”, “yeni ay”";
+  input.placeholder = "Personel, ay, rapor veya araç";
   const box = document.createElement("div");
   box.id = "ws-command-results";
   box.className = "ws-commands";
-  dialog.querySelector("#extras-search-results").before(box);
-  const run = (index) => {
+  box.setAttribute("aria-live", "polite");
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.className = "button button-light";
+  refresh.textContent = "Aramayı yenile";
+  dialog.querySelector("#extras-search-results").before(refresh, box);
+  const other = document.createElement("div");
+  other.id = "ws-search-other";
+  other.className = "ws-commands";
+  other.setAttribute("aria-live", "polite");
+  box.after(other);
+  const custom = document.createElement("div");
+  custom.id = "ws-search-custom";
+  custom.className = "ws-commands";
+  custom.setAttribute("aria-live", "polite");
+  other.after(custom);
+  const reports = [
+    { label: "Bordro aktarımı", keywords: "excel xlsx", selector: '[data-report-payroll="xlsx"]' },
+    { label: "Bordro aktarımı (CSV)", keywords: "csv", selector: '[data-report-payroll="csv"]' },
+    { label: "Personel aylık özeti", keywords: "pdf", selector: "#report-person-pdf" },
+    { label: "Yıllık puantaj özeti", keywords: "excel xlsx", selector: "#report-yearly" },
+    { label: "Kişiye özel vardiya programı", keywords: "pdf", selector: "#report-program-pdf" },
+    { label: "Ay sonu paketi", keywords: "zip", selector: "#report-month-package" },
+  ];
+  const operationsReports = [
+    { label: "Plan kalite", keywords: "vardiya kadro çakışma", tool: "quality" },
+    { label: "Kadro kuralları", keywords: "asgari personel", tool: "rules" },
+    { label: "Acil devamsızlık", keywords: "yedek personel vardiya", tool: "emergency" },
+    { label: "Yayın farkı", keywords: "yayımlanan plan", tool: "publish" },
+    { label: "Ay kapanışı", keywords: "kontrol onay puantaj", tool: "closing" },
+    { label: "Yorgunluk örüntüsü", keywords: "dinlenme gece", tool: "fatigue" },
+    { label: "Dönem eğilimleri", keywords: "mesai puantaj", tool: "trends" },
+    { label: "Şube karşılaştırma", keywords: "vardiya puantaj", tool: "branch" },
+    { label: "Maliyet simülasyonu", keywords: "bütçe varsayım", tool: "cost" },
+    { label: "Personel geçişi", keywords: "işe giriş çıkış bölüm", tool: "lifecycle" },
+    { label: "Geçici görevlendirme", keywords: "personel dönem", tool: "assignments" },
+    { label: "İzin çakışmaları", keywords: "personel vardiya", tool: "leave" },
+    { label: "Puantaj düzeltme kutusu", keywords: "hata onay düzenleme", tool: "corrections" },
+    { label: "Mola ve görev devri", keywords: "mola kapsama", tool: "activities" },
+    { label: "Görev noktaları", keywords: "kasa pompa atama", tool: "taskPoints" },
+    { label: "Karşılıklı vardiya takası", keywords: "personel değişim", tool: "mutualSwaps" },
+    { label: "Açık vardiyalar", keywords: "eksik personel vardiya", tool: "openShifts" },
+  ];
+  let generation = 0;
+  let archivePromise;
+  let customPromise;
+  let customReports = [];
+  let shownCommands = [];
+  refresh.addEventListener("click", () => {
+    archivePromise = null;
+    customPromise = null;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const commandAvailable = (item) => item && EXTRAS_MENU.some(([label, action]) =>
+    label === item.label && action === item.action);
+  const run = (position) => {
+    const item = shownCommands[position];
+    if (!commandAvailable(item)) {
+      toast("Araç listesi değişti; aramayı yenileyin.", true);
+      return;
+    }
     dialog.close();
-    Promise.resolve().then(() => EXTRAS_MENU[index][1]()).catch((error) => toast(error.message, true));
+    Promise.resolve().then(() => {
+      if (!commandAvailable(item)) throw new Error("Araç listesi değişti; aramayı yenileyin.");
+      return item.action();
+    }).catch((error) => toast(error.message, true));
   };
   input.addEventListener("input", () => {
     const items = wsCommands(input.value);
-    box.innerHTML = items.length ? `<h3>Komutlar</h3>${items.map((item, position) =>
-      `<button type="button" class="ws-command${position === 0 ? " first" : ""}" data-command="${item.index}">› ${escapeHtml(item.label)}</button>`).join("")}` : "";
+    shownCommands = items;
+    box.innerHTML = items.length ? `<h3>${input.value.trim() ? "Komutlar" : "Araçlar"}</h3>${items.map((item, position) =>
+      `<button type="button" class="ws-command${position === 0 ? " first" : ""}" data-command="${position}">› ${escapeHtml(item.label)}</button>`).join("")}` : "";
+  });
+  input.addEventListener("input", async () => {
+    const current = ++generation;
+    const words = wsNormalize(input.value).split(" ").filter(Boolean);
+    const matchedReports = reports.map((item, index) => ({ ...item, index }))
+      .filter((item) => words.every((word) => wsNormalize(`${item.label} ${item.keywords} rapor raporu raporlar raporları`).includes(word)));
+    const matchedOperations = typeof accessCanAdmin === "function" && accessCanAdmin()
+      ? operationsReports.map((item, index) => ({ ...item, index }))
+        .filter((item) => words.every((word) => wsNormalize(`${item.label} ${item.keywords} rapor raporu raporlar raporları`).includes(word)))
+      : [];
+    const reportHtml = matchedReports.length || matchedOperations.length ? `<h3>Raporlar ve yönetici araçları</h3>${matchedReports.map((item) =>
+      `<button type="button" class="ws-command" data-report="${item.index}">› ${escapeHtml(item.label)}</button>`).join("")}${matchedOperations.map((item) =>
+      `<button type="button" class="ws-command" data-operations-report="${item.index}">› ${escapeHtml(item.label)}</button>`).join("")}` : "";
+    other.innerHTML = reportHtml;
+    if (!words.length) return;
+    const pendingArchive = archivePromise ||= request("/api/archive");
+    try {
+      const archive = await pendingArchive;
+      if (current !== generation) return;
+      const months = archive.months.filter((item) => words.every((word) =>
+        wsNormalize(`${item.month} ${extrasMonthLabel(item.month)}`).includes(word)));
+      other.innerHTML = reportHtml + (months.length ? `<h3>Kayıtlı aylar</h3>${months.map((item) =>
+        `<button type="button" class="ws-command" data-month="${escapeHtml(item.month)}">› ${escapeHtml(extrasMonthLabel(item.month))}</button>`).join("")}` : "");
+    } catch (error) {
+      if (archivePromise === pendingArchive) archivePromise = null;
+      if (current === generation) other.innerHTML = reportHtml + `<p class="reports-warning">Aylar okunamadı: ${escapeHtml(error.message)}</p>`;
+    }
+  });
+  input.addEventListener("input", async () => {
+    const current = generation;
+    const words = wsNormalize(input.value).split(" ").filter(Boolean);
+    custom.innerHTML = "";
+    customReports = [];
+    if (!words.length || typeof accessCanAdmin !== "function" || !accessCanAdmin()) return;
+    const pendingCustom = customPromise ||= request("/api/custom-reports");
+    try {
+      const response = await pendingCustom;
+      if (current !== generation || !accessCanAdmin()) return;
+      customReports = response.reports.filter((report) =>
+        words.every((word) => wsNormalize(`${report.name} özel rapor raporlar raporları`).includes(word)));
+      custom.innerHTML = customReports.length ? `<h3>Kayıtlı özel raporlar</h3>${customReports.map((report, index) =>
+        `<button type="button" class="ws-command" data-custom-search="${index}">› ${escapeHtml(report.name)}</button>`).join("")}` : "";
+    } catch (error) {
+      if (customPromise === pendingCustom) customPromise = null;
+      if (current === generation && accessCanAdmin()) {
+        custom.textContent = `Özel raporlar okunamadı: ${error.message}`;
+      }
+    }
+  });
+  custom.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-custom-search]");
+    if (!button) return;
+    const report = customReports[Number(button.dataset.customSearch)];
+    if (!report || !accessCanAdmin()) return;
+    dialog.close();
+    try {
+      await openCustomReports(report.id);
+    } catch (error) { toast(error.message, true); }
+  });
+  other.addEventListener("click", async (event) => {
+    const report = event.target.closest("[data-report]");
+    const operationsReport = event.target.closest("[data-operations-report]");
+    const month = event.target.closest("[data-month]");
+    if (!report && !operationsReport && !month) return;
+    dialog.close();
+    try {
+      if (report) {
+        if (!(await switchView("attendance"))) return;
+        openReportsDialog();
+        const target = document.querySelector(reports[Number(report.dataset.report)].selector);
+        if (!target) throw new Error("Seçilen rapor kullanılamıyor.");
+        target.focus();
+      } else if (operationsReport) {
+        const item = operationsReports[Number(operationsReport.dataset.operationsReport)];
+        if (!item || typeof accessCanAdmin !== "function" || !accessCanAdmin()) {
+          throw new Error("Seçilen rapor kullanılamıyor.");
+        }
+        if (!window.operationsTools) throw new Error("Operasyon merkezi kullanılamıyor.");
+        window.operationsTools.open(item.tool);
+      } else {
+        await monthEndGoTo("schedule", month.dataset.month);
+      }
+    } catch (error) { toast(error.message, true); }
   });
   input.addEventListener("keydown", (event) => {
     if (event.key !== "Enter") return;
+    if (!input.value.trim()) { event.preventDefault(); return; }
     const first = box.querySelector("[data-command]");
-    if (first) { event.preventDefault(); run(Number(first.dataset.command)); }
+    if (first) {
+      event.preventDefault();
+      run(Number(first.dataset.command));
+      return;
+    }
+    const result = other.querySelector("[data-report], [data-operations-report], [data-month]")
+      || custom.querySelector("[data-custom-search]")
+      || dialog.querySelector("#extras-search-results [data-go-schedule]");
+    if (result) {
+      event.preventDefault();
+      result.click();
+    }
   });
   box.addEventListener("click", (event) => {
     const button = event.target.closest("[data-command]");
     if (button) run(Number(button.dataset.command));
   });
+  input.dispatchEvent(new Event("input", { bubbles: true }));
 };
 
 /* ---------- Bugünün özeti: kart düzeni (114) ---------- */
@@ -267,7 +445,9 @@ function openNewMonthWizard() {
     </fieldset>
     <p class="dialog-help" id="ws-nm-note"></p></div>`;
   const note = body.querySelector("#ws-nm-note");
+  let reviewRequired = false;
   const refresh = () => {
+    if (reviewRequired) return;
     const value = body.querySelector("#ws-nm-month").value;
     note.textContent = value ? `${extrasMonthLabel(value)} hazırlanacak. Ay daha önce doldurulmuşsa kopyalama yapılmaz; mevcut plan korunur.` : "";
   };
@@ -278,27 +458,45 @@ function openNewMonthWizard() {
   go.type = "button";
   go.className = "button button-primary";
   go.textContent = "Ayı hazırla";
-  go.addEventListener("click", () => extrasRun(go, async () => {
-    const target = body.querySelector("#ws-nm-month").value;
-    if (!/^\d{4}-\d{2}$/.test(target)) throw new Error("Hazırlanacak ayı seçin.");
-    if (state.scheduleDirty && !window.confirm("Kaydedilmemiş vardiya değişiklikleri var. Yine de devam edilsin mi?")) return;
-    const result = await request("/api/workspace/new-month", {
-      method: "POST",
-      body: JSON.stringify({
-        month: target,
-        copy_roster: body.querySelector("#ws-nm-roster").checked,
-        fill_pattern: body.querySelector("#ws-nm-fill").checked,
-        lock_previous: body.querySelector("#ws-nm-lock").checked,
-      }),
+  go.addEventListener("click", async () => {
+    await extrasRun(go, async () => {
+      const target = body.querySelector("#ws-nm-month").value;
+      if (!/^\d{4}-\d{2}$/.test(target)) throw new Error("Hazırlanacak ayı seçin.");
+      const ensureNoDrafts = () => {
+        if (state.scheduleDirty || state.attendanceDirty || state.neighborDirty?.size) {
+          throw new Error("Önce açık vardiya ve puantaj taslaklarını kaydedin veya geri alın; yeni ay hazırlanmadı.");
+        }
+      };
+      ensureNoDrafts();
+      if (state.view !== "schedule" && !(await switchView("schedule"))) return;
+      ensureNoDrafts();
+      let result;
+      try {
+        result = await request("/api/workspace/new-month", {
+          method: "POST",
+          body: JSON.stringify({
+            month: target,
+            copy_roster: body.querySelector("#ws-nm-roster").checked,
+            fill_pattern: body.querySelector("#ws-nm-fill").checked,
+            lock_previous: body.querySelector("#ws-nm-lock").checked,
+          }),
+        });
+      } catch (error) {
+        if (!error.httpStatus || error.httpStatus >= 500) {
+          reviewRequired = true;
+          note.setAttribute("role", "alert");
+          note.textContent = `${error.message} Kayıtları kontrol ettikten sonra sihirbazı yeniden açın.`;
+        }
+        throw error;
+      }
+      dialog.close();
+      const input = el("#schedule-month");
+      input.value = target;
+      input.dispatchEvent(new Event("change"));
+      toast(`${extrasMonthLabel(target)} hazır: ${result.rows} satır, ${result.filled_days} gün taslak${result.locked ? `, ${extrasMonthLabel(result.source)} kilitlendi` : ""}.`);
     });
-    dialog.close();
-    state.scheduleDirty = false;
-    if (state.view !== "schedule") await switchView("schedule");
-    const input = el("#schedule-month");
-    input.value = target;
-    input.dispatchEvent(new Event("change"));
-    toast(`${extrasMonthLabel(target)} hazır: ${result.rows} satır, ${result.filled_days} gün taslak${result.locked ? `, ${extrasMonthLabel(result.source)} kilitlendi` : ""}.`);
-  }));
+    if (reviewRequired) go.disabled = true;
+  });
   actions.prepend(go);
   showExtras(dialog);
 }
@@ -306,6 +504,11 @@ function openNewMonthWizard() {
 /* ---------- Ayarları dışa / içe aktar (75) ---------- */
 
 function openSettingsTransfer() {
+  const existing = document.getElementById("settings-transfer-dialog");
+  if (existing?.open) {
+    existing.focus();
+    return;
+  }
   const dialog = extrasDialog("settings-transfer-dialog", "Ayarları aktar",
     "Bölümler, hızlı girişler, mesai kuralları, görünüm ve Excel ayarları başka bilgisayara taşınabilir. Personel ve puantaj verisi aktarılmaz.");
   const body = dialog.querySelector(".extras-body");
@@ -320,6 +523,22 @@ function openSettingsTransfer() {
     saveReportFile("/api/reports/settings-export", "json", `VardiyaPuantaj_Ayarlar_${dateKey(new Date())}.json`)));
   const preview = body.querySelector("#ws-settings-preview");
   let importCancelled = false;
+  let importBusy = false;
+  const preventClose = (event) => {
+    if (!importBusy || (event.type === "click" && !event.target.closest("[data-extras-close]"))) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    toast("Ayar aktarımı sürüyor. Gerekirse aşamaları durdurun ve mevcut grubun tamamlanmasını bekleyin.", true);
+  };
+  dialog.addEventListener("click", preventClose, true);
+  dialog.addEventListener("cancel", preventClose);
+  const releaseCloseGuard = () => {
+    if (dialog.open) return;
+    dialog.removeEventListener("click", preventClose, true);
+    dialog.removeEventListener("cancel", preventClose);
+    dialog.removeEventListener("close", releaseCloseGuard);
+  };
+  dialog.addEventListener("close", releaseCloseGuard);
   let settingsFileRevision = 0;
   body.querySelector("#ws-settings-file").addEventListener("change", async (event) => {
     const revision = ++settingsFileRevision;
@@ -342,7 +561,7 @@ function openSettingsTransfer() {
     let comparison;
     try {
       comparison = await request("/api/workspace/settings-import/preview", {
-        method: "POST", body: JSON.stringify({ data: parsed, keys: Object.keys(parsed.settings) }),
+        method: "POST", vpSuppressSaved: true, vpPreview: true, body: JSON.stringify({ data: parsed, keys: Object.keys(parsed.settings) }),
       });
     } catch (error) {
       if (revision !== settingsFileRevision) return;
@@ -351,17 +570,22 @@ function openSettingsTransfer() {
       return;
     }
     if (revision !== settingsFileRevision) return;
+    const groupRevisions = new Map(comparison.groups
+      .filter((group) => group.recognized && typeof group.revision === "string" && /^[a-f0-9]{64}$/.test(group.revision))
+      .map((group) => [group.key, group.revision]));
     preview.innerHTML = `<p class="dialog-help">Sürüm ${escapeHtml(parsed.app_version || "?")} · ${escapeHtml(parsed.exported_at || "")}
       · ${comparison.changed} grup farklı</p>
       <fieldset class="extras-choice"><legend>Uygulanacak gruplar</legend>${comparison.groups.map((group) =>
-        `<label><input type="checkbox" data-key="${escapeHtml(group.key)}"${group.recognized ? " checked" : " disabled"}>
+        `<label><input type="checkbox" data-key="${escapeHtml(group.key)}"${groupRevisions.has(group.key) ? " checked" : " disabled"}>
         ${escapeHtml(group.label)} · ${!group.recognized ? "bu sürümde tanınmıyor"
-          : group.changed === false ? "zaten aynı" : group.changed === true ? "değişecek" : "mevcut değer okunamadı"}</label>`).join("")}</fieldset>
+          : !groupRevisions.has(group.key) ? "karşılaştırma yapılamadı"
+          : group.changed === false ? "zaten aynı" : "değişecek"}</label>`).join("")}</fieldset>
       <p class="dialog-help" id="ws-settings-progress" role="status">İşlem başlamadan iptal edilebilir. Uygulama sırasında iptal, o anki ayar grubunu güvenle tamamlar ve sıradakileri başlatmaz.</p>
       <div class="dialog-footer"><button type="button" class="button button-primary" id="ws-settings-apply">Seçilenleri içe aktar</button>
       <button type="button" class="button button-outline" id="ws-settings-cancel" hidden>Aşamaları durdur</button></div>
       <div id="ws-settings-report"></div>`;
     preview.querySelector("#ws-settings-apply").addEventListener("click", (click) => extrasRun(click.currentTarget, async () => {
+      if (!parsed) throw new Error("Yeniden aktarmadan önce ayarları kontrol edin ve dosyayı tekrar seçin.");
       const chosen = [...preview.querySelectorAll("[data-key]:checked")].map((box) => box.dataset.key);
       if (!chosen.length) throw new Error("En az bir ayar grubu seçin.");
       if (state.scheduleDirty || state.attendanceDirty) throw new Error("Önce kaydedilmemiş vardiya ve puantaj değişikliklerini kaydedin.");
@@ -371,6 +595,7 @@ function openSettingsTransfer() {
       const report = preview.querySelector("#ws-settings-report");
       const cancel = preview.querySelector("#ws-settings-cancel");
       const apply = preview.querySelector("#ws-settings-apply");
+      importBusy = true;
       apply.disabled = true;
       body.querySelector("#ws-settings-file").disabled = true;
       for (const box of preview.querySelectorAll("[data-key]")) box.disabled = true;
@@ -397,7 +622,9 @@ function openSettingsTransfer() {
           progress.textContent = `Ayar grubu uygulanıyor: ${label} (${index + 1}/${chosen.length})…`;
           try {
             const result = await request("/api/workspace/settings-import", {
-              method: "POST", body: JSON.stringify({ data: importData, keys: [key], backup }),
+              method: "POST", body: JSON.stringify({
+                data: importData, keys: [key], backup, expected_revision: groupRevisions.get(key),
+              }),
             });
             if (result.applied.length) finished.push({ label, status: "uygulandı" });
             else if (result.skipped.length) finished.push({
@@ -413,9 +640,12 @@ function openSettingsTransfer() {
       } catch (error) {
         failure = error.message;
       } finally {
+        importBusy = false;
+        parsed = null;
         cancel.hidden = true;
         cancel.disabled = false;
         body.querySelector("#ws-settings-file").disabled = false;
+        body.querySelector("#ws-settings-file").value = "";
         for (const box of preview.querySelectorAll("[data-key]")) box.disabled = false;
       }
       const attempted = finished.length + (failedGroup ? 1 : 0);
@@ -439,6 +669,7 @@ function openSettingsTransfer() {
       if (!importCancelled && !failure && attempted === chosen.length) {
         progress.textContent += " Tamamlanan alt gruplar ve atlanan gruplar yukarıda listelendi.";
       }
+      progress.textContent += " Yeniden aktarmadan önce ayarları kontrol edip dosyayı tekrar seçin.";
     }));
   });
   showExtras(dialog);

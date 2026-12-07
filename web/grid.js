@@ -59,14 +59,20 @@ function gridCenter(node) {
 }
 
 function gridClearSelection() {
+  const table = grid.kind ? gridTable(grid.kind) : null;
   if (grid.kind) gridSelections.delete(grid.kind);
   grid.keys.clear();
   grid.anchor = null;
   grid.kind = null;
+  if (table?.dataset.virtualized === "true" && table.dataset.virtualFull === "true") {
+    table.__setVirtualFull?.(false);
+  }
   gridPaint();
 }
 
 function gridSelectRange(kind, anchorKey, toKey) {
+  const table = gridTable(kind);
+  if (table?.dataset.virtualized === "true") table.__setVirtualFull?.(true);
   const from = gridNode(kind, anchorKey);
   const to = gridNode(kind, toKey);
   if (!from || !to) return;
@@ -85,6 +91,12 @@ function gridSelectRange(kind, anchorKey, toKey) {
 }
 
 function gridPaint() {
+  if (grid.kind && grid.keys.size > 1) {
+    const table = gridTable(grid.kind);
+    if (table?.dataset.virtualized === "true" && table.dataset.virtualFull !== "true") {
+      table.__setVirtualFull?.(true);
+    }
+  }
   document.querySelectorAll(".grid-selected").forEach((node) => node.classList.remove("grid-selected"));
   if (grid.kind) {
     grid.keys.forEach((key) => gridCellOf(grid.kind, gridNode(grid.kind, key))?.classList.add("grid-selected"));
@@ -119,7 +131,7 @@ function gridRenderBar() {
   const days = new Set(rows.map((row) => row.day).filter(Boolean));
   const empty = rows.filter((row) => row.empty).length;
   const protectedCount = rows.filter((row) => row.protected).length;
-  const protectionText = grid.kind === "attendance" ? "0"
+  const protectionText = grid.kind === "attendance" ? String(protectedCount)
     : grid.protectionState === "ready" ? String(protectedCount)
       : grid.protectionState === "error" ? "bilinmiyor" : "yükleniyor";
   const buttons = grid.kind === "attendance"
@@ -134,7 +146,14 @@ function gridRenderBar() {
 
 /* ---------- Toplu uygulama ---------- */
 
+function gridRequireSafeAttendancePeople(personIds) {
+  if (personIds.some((id) => !Number.isSafeInteger(Number(id)) || Number(id) < 1)) {
+    throw new Error("Seçimde güvenle okunamayan personel kimliği var; puantaj değiştirilmedi.");
+  }
+}
+
 function gridSetAttendanceCode(personId, date, rawCode) {
+  gridRequireSafeAttendancePeople([personId]);
   const code = String(rawCode || "").trim().toLocaleUpperCase("tr-TR");
   const overrides = state.attendance.overrides;
   const person = state.attendance.rows.find((item) => String(item.employee_id) === String(personId));
@@ -183,14 +202,15 @@ function gridSelectedRows() {
     if (grid.kind === "attendance") {
       const input = node.matches(GRID_ATTENDANCE_SELECTOR) ? node : node.querySelector(GRID_ATTENDANCE_SELECTOR);
       if (!input) return null;
-      const person = state.attendance?.rows.find((item) => String(item.employee_id) === input.dataset.person);
+      const safe = Number.isSafeInteger(Number(input.dataset.person)) && Number(input.dataset.person) > 0;
+      const person = safe && state.attendance?.rows.find((item) => String(item.employee_id) === input.dataset.person);
       return {
         personId: input.dataset.person,
-        person: person?.name || "Personel",
+        person: safe ? person?.name || "Personel" : "Kimliği güvenle okunamayan personel",
         day: input.dataset.day,
         current: input.value.trim() || "Boş",
         empty: !input.value.trim(),
-        protected: false,
+        protected: !safe,
       };
     }
     const target = scheduleTargetForCell(node);
@@ -281,6 +301,7 @@ async function gridApplyNow(value) {
   const keys = [...grid.keys];
   if (grid.kind === "attendance") {
     if (!state.attendance) return;
+    gridRequireSafeAttendancePeople(keys.map((key) => key.split("|")[0]));
     keys.forEach((key) => {
       const [personId, date] = key.split("|");
       gridSetAttendanceCode(personId, date, value);
@@ -298,6 +319,9 @@ async function gridApplyNow(value) {
 
 async function gridApply(value) {
   if (!grid.kind || !grid.keys.size) return;
+  if (grid.kind === "attendance") {
+    gridRequireSafeAttendancePeople([...grid.keys].map((key) => key.split("|")[0]));
+  }
   if (grid.keys.size > 1) {
     gridOpenBulkPreview(value);
     return;
@@ -308,6 +332,25 @@ async function gridApply(value) {
 /* ---------- Puantaj: Excel gibi klavye ---------- */
 
 function gridAttendanceNeighbor(input, rowStep, columnStep) {
+  const people = state.displayAttendanceRows;
+  const dates = state.attendance?.dates || [];
+  if (Array.isArray(people) && dates.length) {
+    const personIndex = people.findIndex((person) => String(person.employee_id) === input.dataset.person);
+    const dateIndex = dates.indexOf(input.dataset.day);
+    if (personIndex < 0 || dateIndex < 0) return null;
+    let row = personIndex + rowStep;
+    let column = dateIndex + columnStep;
+    if (columnStep && (column < 0 || column >= dates.length)) {
+      row = personIndex + (column < 0 ? -1 : 1);
+      if (row < 0 || row >= people.length) return null;
+      column = column < 0 ? dates.length - 1 : 0;
+    }
+    if (row < 0 || row >= people.length) return null;
+    const personId = String(people[row].employee_id);
+    const table = gridTable("attendance");
+    table.__ensureVirtualRowIndex?.(table.__attendanceRowIndexByPerson?.get(personId));
+    return gridNode("attendance", `${personId}|${dates[Math.min(column, dates.length - 1)]}`);
+  }
   const rows = [...gridTable("attendance").querySelectorAll("tr")]
     .map((row) => [...row.querySelectorAll(GRID_ATTENDANCE_SELECTOR)])
     .filter((inputs) => inputs.length);
@@ -325,6 +368,9 @@ function gridAttendanceNeighbor(input, rowStep, columnStep) {
 }
 
 function gridFocusAttendance(key) {
+  const [personId] = key.split("|");
+  const table = gridTable("attendance");
+  table.__ensureVirtualRowIndex?.(table.__attendanceRowIndexByPerson?.get(personId));
   const input = gridNode("attendance", key);
   if (!input) return null;
   input.focus({ preventScroll: false });

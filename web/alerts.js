@@ -103,9 +103,11 @@ function alertsSchedule(delay = 500) {
 function alertItemRow(item, index) {
   const when = item.date ? `${item.date.slice(8, 10)}.${item.date.slice(5, 7)}` : "Ay geneli";
   const canGo = item.employee_id && item.date;
-  return `<li class="alert-item" data-severity="${item.severity}">
-      <span class="alert-dot" aria-label="${ALERT_SEVERITY[item.severity] || item.severity}"></span>
-      <div class="alert-text"><strong>${escapeHtml(item.name || "")}</strong> <span class="alert-when">${escapeHtml(when)}</span>
+  const severity = Object.hasOwn(ALERT_SEVERITY, item.severity) ? ALERT_SEVERITY[item.severity] : "Bilinmeyen önem";
+  const symbol = ({Hata: "!", Uyarı: "▲", Bilgi: "i"})[severity] || "?";
+  return `<li class="alert-item" data-severity="${escapeHtml(item.severity || "")}">
+      <span class="alert-symbol" aria-hidden="true">${escapeHtml(symbol)}</span>
+      <div class="alert-text"><strong>${escapeHtml(severity)}</strong> · <strong>${escapeHtml(item.name || "")}</strong> <span class="alert-when">${escapeHtml(when)}</span>
         <div>${escapeHtml(item.message || "")}</div></div>
       <div class="alert-actions">
         ${canGo ? `<button class="button button-light" type="button" data-alert-go="${index}">Git</button>` : ""}
@@ -138,8 +140,10 @@ function alertsRenderCenter(dialog) {
     ? attendanceScheduleMismatches(state.attendance.rows).length : 0;
   const [level, label] = alertStatus();
   const counts = report.counts || {};
+  const filterLabels = { all: "Tüm önem düzeyleri", error: "Hata", warning: "Uyarı", info: "Bilgi" };
   body.innerHTML = `<div class="alert-toolbar">
       <span class="month-status" data-level="${level}">${escapeHtml(extrasMonthLabel(ALERTS.month))} · ${escapeHtml(label)}</span>
+      <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">${items.length} uyarı gösteriliyor: ${filterLabels[ALERTS.filter] || "Seçili önem düzeyi"}</span>
       <div class="alert-filters" role="group" aria-label="Önem süzgeci">
         ${[["all", `Hepsi (${report.items.length})`], ["error", `Hata (${counts.error || 0})`], ["warning", `Uyarı (${counts.warning || 0})`], ["info", `Bilgi (${counts.info || 0})`]]
           .map(([key, text]) => `<button type="button" class="alert-chip${ALERTS.filter === key ? " active" : ""}" data-alert-filter="${key}" aria-pressed="${ALERTS.filter === key}">${text}</button>`).join("")}
@@ -257,6 +261,7 @@ async function alertsRevertToPlan(all = false) {
     }
     if (!window.confirm(`${targets.length} elle değiştirilmiş puantaj hücresi vardiya planındaki koda döndürülecek. Devam edilsin mi?`)) return;
   }
+  gridRequireSafeAttendancePeople(targets.map((item) => item.employee_id));
   for (const item of targets) gridSetAttendanceCode(String(item.employee_id), item.date, "");
   setAttendanceDirty();
   renderAttendance();

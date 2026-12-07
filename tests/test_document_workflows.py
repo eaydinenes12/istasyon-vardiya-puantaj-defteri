@@ -1,8 +1,11 @@
 import base64
+import errno
 import json
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from io import BytesIO
 from hashlib import sha256
@@ -209,6 +212,12 @@ class DocumentWorkflowTests(unittest.TestCase):
         self.assertEqual({row["employee_id"] for row in rows}, {1, 2})
         self.assertTrue(all(json.loads(row["exact_dates"]) in [["2026-03-02"], ["2026-03-05"]] for row in rows))
         self.assertTrue(all(row["status"] == "draft" for row in rows))
+        events = [entry for entry in self.store.history if entry[0] == "document.generated"]
+        self.assertEqual(len(events), 3)
+        batch_ids = {entry[2]["batch_id"] for entry in events}
+        self.assertEqual(len(batch_ids), 1)
+        self.assertRegex(next(iter(batch_ids)), r"^[a-f0-9]{32}$")
+        self.assertEqual(len({entry[2]["document_id"] for entry in events}), 3)
         with self.assertRaisesRegex(ValueError, "birden fazla puantaj kodu"):
             document_workflows.normalize_selection([
                 {"employee_id": 1, "date": "2026-03-02", "code": "G"},
@@ -225,6 +234,148 @@ class DocumentWorkflowTests(unittest.TestCase):
         self.assertEqual(document_workflows._advance_status("draft", "printed"), "printed")
         with self.assertRaisesRegex(ValueError, "sırası"):
             document_workflows._advance_status("draft", "signed")
+
+    def test_document_status_rechecks_after_snapshot_and_records_transition(self):
+        document_id = self.generate_batch()[0]["id"]
+        path = f"/api/document-workflows/documents/{document_id}/status"
+        self.handler._read_json = lambda *_: {"status": "printed"}
+
+        def finish_before_lock(store):
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE workflow_documents SET status='signed' WHERE id=?", (document_id,)
+                )
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=finish_before_lock):
+            with self.assertRaisesRegex(ValueError, "sırası"):
+                document_workflows.handle_write(self.handler, "PUT", path)
+        row = self.store.connection.execute(
+            "SELECT status FROM workflow_documents WHERE id=?", (document_id,)
+        ).fetchone()
+        self.assertEqual(row["status"], "signed")
+
+        with self.store.connection:
+            self.store.connection.execute(
+                "UPDATE workflow_documents SET status='draft' WHERE id=?", (document_id,)
+            )
+        self.assertTrue(document_workflows.handle_write(self.handler, "PUT", path))
+        details = self.store.history[-1][2]
+        self.assertEqual((details["previous_status"], details["status"]), ("draft", "printed"))
+
+    def test_signer_update_preserves_concurrent_changes_and_completed_document(self):
+        document_id = self.generate_batch()[0]["id"]
+        path = f"/api/document-workflows/documents/{document_id}/signers"
+        signers = [{"id": "a", "name": "Bir", "status": "pending"},
+                   {"id": "b", "name": "İki", "status": "pending"}]
+        with self.store.connection:
+            self.store.connection.execute(
+                "UPDATE workflow_documents SET status='printed',signers=? WHERE id=?",
+                (json.dumps(signers), document_id),
+            )
+        self.handler._read_json = lambda *_: {"signer_id": "b", "status": "signed"}
+
+        def update_first_before_lock(store):
+            changed = [{**signers[0], "status": "signed"}, signers[1]]
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE workflow_documents SET signers=? WHERE id=?",
+                    (json.dumps(changed), document_id),
+                )
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=update_first_before_lock):
+            self.assertTrue(document_workflows.handle_write(self.handler, "PUT", path))
+        self.assertEqual([signer["status"] for signer in self.handler.response["signers"]], ["signed", "signed"])
+        self.assertEqual(self.store.history[-1][2]["previous_status"], "pending")
+        count = len(self.store.history)
+        with mock.patch.object(document_workflows, "_snapshot_before_change") as snapshot:
+            self.assertTrue(document_workflows.handle_write(self.handler, "PUT", path))
+            snapshot.assert_not_called()
+        self.assertEqual(len(self.store.history), count)
+        self.handler._read_json = lambda *_: {"signer_id": "b", "status": "pending"}
+
+        def complete_before_lock(store):
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE workflow_documents SET status='signed' WHERE id=?", (document_id,)
+                )
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=complete_before_lock):
+            with self.assertRaisesRegex(ValueError, "Tamamlanan belgenin"):
+                document_workflows.handle_write(self.handler, "PUT", path)
+        row = self.store.connection.execute(
+            "SELECT signers FROM workflow_documents WHERE id=?", (document_id,)
+        ).fetchone()
+        self.assertEqual([signer["status"] for signer in json.loads(row["signers"])], ["signed", "signed"])
+
+    def test_attachment_status_rechecks_after_snapshot(self):
+        document_id = self.generate_batch()[0]["id"]
+        with self.store.connection:
+            self.store.connection.execute(
+                "INSERT INTO workflow_attachments VALUES (?,?,?,?,?,?,?,?,?)",
+                ("attachment", document_id, "test.pdf", "application/pdf", b"pdf",
+                 "hash", "draft", "2026-03-01", "2026-03-01"),
+            )
+        self.handler._read_json = lambda *_: {"status": "printed"}
+
+        def finish_before_lock(store):
+            with store.connection:
+                store.connection.execute(
+                    "UPDATE workflow_attachments SET status='signed' WHERE id='attachment'"
+                )
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=finish_before_lock):
+            with self.assertRaisesRegex(ValueError, "sırası"):
+                document_workflows.handle_write(
+                    self.handler, "PUT", "/api/document-workflows/attachments/attachment/status"
+                )
+        self.assertEqual(self.store.connection.execute(
+            "SELECT status FROM workflow_attachments WHERE id='attachment'"
+        ).fetchone()["status"], "signed")
+
+    def test_document_status_rolls_back_if_history_fails(self):
+        document_id = self.generate_batch()[0]["id"]
+        self.handler._read_json = lambda *_: {"status": "printed"}
+        with mock.patch.object(self.store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                document_workflows.handle_write(
+                    self.handler, "PUT", f"/api/document-workflows/documents/{document_id}/status"
+                )
+        self.assertEqual(self.store.connection.execute(
+            "SELECT status FROM workflow_documents WHERE id=?", (document_id,)
+        ).fetchone()["status"], "draft")
+
+    def test_concurrent_signers_preserve_both_updates(self):
+        from storage import Store
+
+        path = Path(self.temporary.name) / "concurrent.sqlite3"
+        signers = [{"id": "a", "name": "Bir", "status": "pending"},
+                   {"id": "b", "name": "İki", "status": "pending"}]
+        with Store(path) as store, store.connection:
+            store.connection.execute(
+                """INSERT INTO workflow_documents
+                   (id,employee_id,person_name,exact_dates,code,template_id,filename,content_type,
+                    content,status,source_revisions,app_version,code_revision,signers,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("doc", 1, "Sentetik", '["2026-03-02"]', "G", "x", "test.docx", "test",
+                 b"content", "printed", "{}", "1", "1", json.dumps(signers), "2026", "2026"),
+            )
+        barrier = threading.Barrier(2)
+
+        def mark(signer_id):
+            store = Store(path)
+            handler = WorkflowHandler(store)
+            handler._read_json = lambda *_: {"signer_id": signer_id, "status": "signed"}
+            document_workflows.handle_write(handler, "PUT", "/api/document-workflows/documents/doc/signers")
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=lambda store: barrier.wait(5)):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(mark, signer) for signer in ("a", "b")]
+                for future in futures:
+                    future.result(timeout=10)
+        with Store(path) as store:
+            row = store.connection.execute("SELECT signers FROM workflow_documents WHERE id='doc'").fetchone()
+            self.assertEqual([signer["status"] for signer in json.loads(row["signers"])], ["signed", "signed"])
+            self.assertEqual(len(store.change_history(action="document.signer_signed")), 2)
 
     def test_batch_results_separate_failures_and_allow_retrying_only_failed_cells(self):
         payload = {
@@ -243,9 +394,14 @@ class DocumentWorkflowTests(unittest.TestCase):
                 raise ValueError("Sentetik üretim hatası")
             return generate(template, person, start, end, code, section, description, event_time)
 
+        progress = []
         with mock.patch.object(document_workflows.forms, "generate", side_effect=fail_second_date):
-            result = document_workflows.create_documents_batch_result(self.handler, self.store, payload)
+            result = document_workflows.create_documents_batch_result(
+                self.handler, self.store, payload,
+                progress_callback=lambda completed, total: progress.append((completed, total)),
+            )
 
+        self.assertEqual(progress, [(1, 2), (2, 2)])
         self.assertEqual(len(result["documents"]), 1)
         self.assertEqual(len(result["failures"]), 1)
         self.assertEqual(result["failures"][0]["date"], "2026-03-05")
@@ -270,10 +426,22 @@ class DocumentWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(len(retried["documents"]), 1)
         self.assertEqual(retried["failures"], [])
+        events = [entry for entry in self.store.history if entry[0] == "document.generated"]
+        self.assertEqual(len(events), 2)
+        self.assertNotEqual(events[0][2]["batch_id"], events[1][2]["batch_id"])
         self.assertEqual(
             self.store.connection.execute("SELECT COUNT(*) FROM workflow_documents").fetchone()[0],
             2,
         )
+
+    def test_batch_documents_roll_back_when_history_write_fails(self):
+        with mock.patch.object(self.store, "record_change", side_effect=[
+                None, sqlite3.OperationalError("history failed")]):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                self.generate_batch()
+        self.assertEqual(self.store.connection.execute(
+            "SELECT COUNT(*) FROM workflow_documents"
+        ).fetchone()[0], 0)
 
     def test_rapor_code_generates_neutral_form_with_exact_fields(self):
         documents = document_workflows.create_documents_batch(
@@ -417,6 +585,32 @@ class DocumentWorkflowTests(unittest.TestCase):
         ).fetchone()["content"]
         self.assertEqual(persisted_template, template_content)
 
+    def test_attachment_status_audit_is_atomic_and_ignores_noop(self):
+        document_id = self.generate_batch()[0]["id"]
+        with self.store.connection:
+            self.store.connection.execute(
+                "INSERT INTO workflow_attachments VALUES (?,?,?,?,?,?,?,?,?)",
+                ("attachment", document_id, "test.pdf", "application/pdf", b"pdf",
+                 "hash", "draft", "2026-03-01", "2026-03-01"),
+            )
+        self.handler._read_json = lambda *_: {"status": "printed"}
+        path = "/api/document-workflows/attachments/attachment/status"
+        with mock.patch.object(self.store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                document_workflows.handle_write(self.handler, "PUT", path)
+        self.assertEqual(self.store.connection.execute(
+            "SELECT status FROM workflow_attachments WHERE id='attachment'"
+        ).fetchone()["status"], "draft")
+        document_workflows.handle_write(self.handler, "PUT", path)
+        self.assertEqual(self.store.history[-1], (
+            "document.attachment_status", "Belge eki durumu: Yazdırıldı",
+            {"document_id": document_id, "attachment_id": "attachment",
+             "previous_status": "draft", "status": "printed"},
+        ))
+        count = len(self.store.history)
+        document_workflows.handle_write(self.handler, "PUT", path)
+        self.assertEqual(len(self.store.history), count)
+
     def test_attachment_validates_type_and_stays_draft(self):
         document = self.generate_batch()[0]
         content = b"%PDF-1.7\nsafe test"
@@ -451,6 +645,59 @@ class DocumentWorkflowTests(unittest.TestCase):
                 document["id"],
                 {"filename": "fake.pdf", "content": base64.b64encode(b"not a pdf").decode("ascii")},
             )
+
+    def test_share_and_calendar_reject_unsafe_employee_ids_without_writes(self):
+        self.store.settings["published_plans"] = {"2026-03": {"entries": []}}
+        save_form = mock.Mock()
+        for employee_id in (2**53, 2**53 + 1):
+            with self.subTest(employee_id=employee_id):
+                with self.assertRaisesRegex(ValueError, "güvenle okunamıyor"):
+                    document_workflows.create_share(self.handler, self.store, {
+                        "employee_id": employee_id, "month": "2026-03", "days": 7,
+                    })
+                with self.assertRaisesRegex(ValueError, "güvenle okunamıyor"):
+                    document_workflows.save_personal_calendar(self.store, employee_id, "2026-03", save_form)
+                with self.assertRaisesRegex(ValueError, "güvenle okunamıyor"):
+                    document_workflows.handle_get(self.handler, "/api/document-workflows/calendar", {
+                        "employee_id": [str(employee_id)], "month": ["2026-03"],
+                    })
+        save_form.assert_not_called()
+        self.assertEqual(self.store.connection.execute("SELECT COUNT(*) FROM workflow_shares").fetchone()[0], 0)
+        self.assertEqual(self.store.connection.execute("SELECT COUNT(*) FROM personal_calendar_exports").fetchone()[0], 0)
+        safe_id = 2**53 - 1
+        self.store.people_data.append({"id": safe_id, "name": "Sınır", "active": True})
+        self.store.settings["published_plans"]["2026-03"]["entries"] = [{
+            "employee_id": safe_id,
+            "days": {"2026-03-02": {"kind": "work", "start": "08:00", "end": "16:00"}},
+        }]
+        share = document_workflows.create_share(self.handler, self.store, {
+            "employee_id": safe_id, "month": "2026-03", "days": 7,
+        })
+        self.assertEqual(share["employee_id"], safe_id)
+        self.assertIn(str(safe_id).encode(), document_workflows.personal_calendar(self.store, safe_id, "2026-03"))
+
+    def test_share_history_is_atomic_and_excludes_secret(self):
+        self.store.settings["published_plans"] = {"2026-03": {"entries": []}}
+        payload = {"employee_id": 1, "month": "2026-03", "days": 7}
+        with mock.patch.object(self.store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                document_workflows.create_share(self.handler, self.store, payload)
+        self.assertEqual(self.store.connection.execute("SELECT COUNT(*) FROM workflow_shares").fetchone()[0], 0)
+        share = document_workflows.create_share(self.handler, self.store, payload)
+        path = f"/api/document-workflows/shares/{share['id']}/revoke"
+        with mock.patch.object(self.store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                document_workflows.handle_write(self.handler, "POST", path)
+        self.assertTrue(document_workflows._share_summaries(self.store.connection)[0]["active"])
+        document_workflows.handle_write(self.handler, "POST", path)
+        events = [entry for entry in self.store.history if entry[0].startswith("document.share_")]
+        self.assertEqual([entry[0] for entry in events], ["document.share_created", "document.share_revoked"])
+        self.assertEqual(events[0][2]["previous_status"], None)
+        self.assertEqual(events[0][2]["status"], "not_revoked")
+        self.assertEqual(events[1][2]["previous_status"], "not_revoked")
+        self.assertEqual(events[1][2]["status"], "revoked")
+        self.assertNotIn(share["token"], json.dumps(events))
+        self.assertNotIn("token_hash", json.dumps(events))
 
     def test_share_contains_only_employee_published_schedule_and_revocation_works(self):
         self.store.settings["published_plans"] = {
@@ -857,6 +1104,28 @@ class DocumentWorkflowTests(unittest.TestCase):
             document_count,
         )
 
+    def test_retention_policy_rechecks_and_records_locked_previous_value(self):
+        self.handler._read_json = lambda *_: {"retention_days": 30}
+
+        def change_before_lock(store):
+            with store.connection:
+                store.connection.execute(
+                    "INSERT INTO workflow_retention_policy VALUES (1,20,'2026-03-01')"
+                )
+
+        with mock.patch.object(document_workflows, "_snapshot_before_change", side_effect=change_before_lock):
+            document_workflows.handle_write(self.handler, "PUT", "/api/document-workflows/retention")
+        self.assertEqual(self.store.history[-1][2], {"previous_retention_days": 20, "retention_days": 30})
+        self.assertEqual(self.handler.response["policy"]["retention_days"], 30)
+        with mock.patch.object(document_workflows, "_snapshot_before_change") as snapshot:
+            document_workflows.handle_write(self.handler, "PUT", "/api/document-workflows/retention")
+            snapshot.assert_not_called()
+        self.handler._read_json = lambda *_: {"retention_days": None}
+        with mock.patch.object(self.store, "record_change", side_effect=sqlite3.OperationalError("history failed")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "history failed"):
+                document_workflows.handle_write(self.handler, "PUT", "/api/document-workflows/retention")
+        self.assertEqual(document_workflows._retention_review(self.store)["policy"]["retention_days"], 30)
+
     def test_retention_policy_requires_admin_when_accounts_are_enabled(self):
         self.store.users_enabled = lambda: True
         self.handler.current_user = {"role": "viewer"}
@@ -1015,6 +1284,7 @@ class DocumentWorkflowTests(unittest.TestCase):
         self.assertEqual(sha256(backup.read_bytes()).hexdigest(), original_hash)
 
     def test_backup_rehearsal_restores_and_opens_both_workbooks_without_live_writes(self):
+        from datetime import datetime
         from threading import Thread
         from urllib.request import Request
         from server import create_server
@@ -1049,6 +1319,13 @@ class DocumentWorkflowTests(unittest.TestCase):
                 self.assertEqual(result["checks"]["schedule"]["records"], 1)
                 self.assertGreaterEqual(result["checks"]["schedule"]["sheets"], 4)
                 self.assertEqual(result["checks"]["attendance"], {"month": "2026-03", "records": 1, "sheets": 1})
+                self.assertEqual(result["backup_id"], backup["id"])
+                self.assertGreaterEqual(result["recovery_time_seconds"], 0)
+                self.assertGreaterEqual(result["backup_age_seconds"], 0)
+                self.assertLessEqual(
+                    datetime.fromisoformat(result["started_at"]),
+                    datetime.fromisoformat(result["completed_at"]),
+                )
                 for periods in ({"schedule": "2026-08"}, {"attendance": "bad"}, {"extra": "2026-03"}, None):
                     with self.assertRaises(HTTPError) as refused:
                         urlopen(Request(
@@ -1059,9 +1336,102 @@ class DocumentWorkflowTests(unittest.TestCase):
                     with refused.exception as response:
                         self.assertEqual(response.code, 400)
                 self.assertEqual([sha256(file.read_bytes()).hexdigest() for file in (path, backup_path)], before)
+                base_url = f"http://127.0.0.1:{server.server_address[1]}/api/document-workflows"
+                with urlopen(f"{base_url}/backup-rehearsal-history", timeout=20) as response:
+                    self.assertEqual(json.load(response)["history"], [])
+                for record_history in ("yes", 1, None):
+                    with self.assertRaises(HTTPError) as refused:
+                        urlopen(Request(
+                            f"{base_url}/backup-rehearsal",
+                            data=json.dumps({"id": backup["id"], "record_history": record_history}).encode(),
+                            headers={"Content-Type": "application/json"},
+                        ), timeout=20)
+                    with refused.exception as response:
+                        self.assertEqual(response.code, 400)
+                with urlopen(Request(
+                    f"{base_url}/backup-rehearsal",
+                    data=json.dumps({"id": backup["id"], "record_history": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                ), timeout=20) as response:
+                    saved = json.load(response)["rehearsal"]
+                self.assertTrue(saved["history_saved"])
+                with urlopen(f"{base_url}/backup-rehearsal-history", timeout=20) as response:
+                    history = json.load(response)["history"]
+                self.assertEqual(len(history), 1)
+                self.assertEqual(history[0]["backup_id"], backup["id"])
+                self.assertEqual(history[0]["recovery_time_seconds"], saved["recovery_time_seconds"])
+                self.assertEqual(sha256(backup_path.read_bytes()).hexdigest(), before[1])
+                import os
+                future = (datetime.now(timezone.utc) + timedelta(days=1)).timestamp()
+                os.utime(backup_path, (future, future))
+                with urlopen(Request(
+                    f"{base_url}/backup-rehearsal",
+                    data=json.dumps({"id": backup["id"], "record_history": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                ), timeout=20) as response:
+                    future_result = json.load(response)["rehearsal"]
+                self.assertIsNone(future_result["backup_age_seconds"])
+                with urlopen(f"{base_url}/backup-rehearsal-history", timeout=20) as response:
+                    self.assertIsNone(json.load(response)["history"][-1]["backup_age_seconds"])
+                self.assertEqual(sha256(backup_path.read_bytes()).hexdigest(), before[1])
+                with Store(path) as live:
+                    self.assertEqual(len(live.people()), 2)
+                    with live.connection:
+                        live._write_setting("backup_rehearsal_history", {"invalid": True})
+                with urlopen(Request(
+                    f"{base_url}/backup-rehearsal",
+                    data=json.dumps({"id": backup["id"], "record_history": True}).encode(),
+                    headers={"Content-Type": "application/json"},
+                ), timeout=20) as response:
+                    failed_history = json.load(response)["rehearsal"]
+                self.assertIn("geçmiş kaydedilemedi", failed_history["history_error"])
+                with Store(path) as live:
+                    self.assertEqual(live._setting("backup_rehearsal_history", []), {"invalid": True})
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_backup_rehearsal_history_keeps_latest_twenty(self):
+        from storage import Store
+
+        with tempfile.TemporaryDirectory() as directory:
+            with Store(Path(directory) / "live.sqlite3") as live:
+                for index in range(25):
+                    document_workflows.save_backup_rehearsal_history(live, {
+                        "backup_id": str(index), "checks": {}, "templates_restored": False,
+                        "started_at": "2026-03-01T00:00:00+00:00",
+                        "completed_at": "2026-03-01T00:00:01+00:00",
+                        "recovery_time_seconds": index, "backup_age_seconds": 0,
+                    })
+                history = document_workflows.backup_rehearsal_history(live)
+                self.assertEqual([item["backup_id"] for item in history], [str(i) for i in range(5, 25)])
+
+    def test_backup_rehearsal_history_requires_admin(self):
+        self.store.users_enabled = lambda: True
+        self.handler.current_user = {"role": "viewer"}
+        self.assertTrue(document_workflows.handle_get(
+            self.handler, "/api/document-workflows/backup-rehearsal-history", {},
+        ))
+        self.assertEqual(self.handler.status, 403)
+
+    def test_backup_rehearsal_rejects_low_temporary_disk_space_before_copy(self):
+        from storage import Store
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "live.sqlite3"
+            with Store(path) as live:
+                live.add_person("Sentetik prova personeli")
+                backup = live.create_backup("manual")
+                before = sha256(path.read_bytes()).hexdigest()
+                usage = SimpleNamespace(free=0)
+                with mock.patch("storage.shutil.disk_usage", return_value=usage) as disk_usage:
+                    with self.assertRaises(OSError) as failure:
+                        document_workflows.rehearse_backup(
+                            live, backup["id"], lambda *_args, **_kwargs: None,
+                        )
+                self.assertEqual(failure.exception.errno, errno.ENOSPC)
+                disk_usage.assert_called_once_with(tempfile.gettempdir())
+                self.assertEqual(sha256(path.read_bytes()).hexdigest(), before)
 
     def test_phone_view_serves_only_capability_route_readonly(self):
         database = Path(self.temporary.name) / "phone-share.sqlite3"

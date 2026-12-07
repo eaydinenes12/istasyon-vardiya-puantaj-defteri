@@ -1,7 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import main
 import prototype_launcher
@@ -28,13 +28,14 @@ class EasyLauncherTests(unittest.TestCase):
         with patch.object(prototype_launcher, "easy_data_file", return_value=target), \
                 patch.object(prototype_launcher, "run_application", return_value=0) as run:
             self.assertEqual(prototype_launcher.main(), 0)
-        run.assert_called_once_with(data_path=target, easy_mode=True)
+        run.assert_called_once_with(data_path=target, easy_mode=True,
+                                    module_import_seconds=prototype_launcher._MODULE_IMPORT_SECONDS)
 
     def test_desktop_uses_explicit_database_native_export_bridge_and_separate_browser_profile(self):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "vardiya_puantaj.sqlite3"
             server = Mock(data_path=target, server_address=("127.0.0.1", 18767), internal_token="test")
-            webview = Mock()
+            webview = MagicMock()
             with patch.object(main, "data_file", side_effect=AssertionError("Production path must not be used")), \
                     patch.object(main, "create_server", return_value=server) as create, \
                     patch.object(main.threading, "Thread"), \

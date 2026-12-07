@@ -5,7 +5,9 @@ import io
 import smtplib
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from email import policy
@@ -107,10 +109,12 @@ class MailAutomationTests(unittest.TestCase):
             market_id = store.connection.execute(
                 "INSERT INTO employees(name,active) VALUES('Synthetic Market Recipient',1)",
             ).lastrowid
+            store.connection.commit()
             store.save_employee_profile(market_id, {"home_section": "MARKET"})
             cleaning_id = store.connection.execute(
                 "INSERT INTO employees(name,active) VALUES('Synthetic Cleaning Recipient',1)",
             ).lastrowid
+            store.connection.commit()
             store.save_employee_profile(cleaning_id, {"home_section": "TEMİZLİK"})
             mail_automation.save_recipient_permission(store, {
                 "email": email, "employee_id": market_id,
@@ -129,6 +133,32 @@ class MailAutomationTests(unittest.TestCase):
                 "SELECT password_cipher FROM mail_delivery_settings WHERE id=1",
             ).fetchone()
             self.assertEqual(bytes(row["password_cipher"]), b"protected")
+
+    def test_pending_delay_only_reports_known_enabled_schedule(self):
+        job_id = self.prepare(self.job(), at(2026, 10, 12, 8))
+        row = self.job_row(job_id)
+        now = at(2026, 10, 12, 9, 17, 35)
+        with Store(self.path) as store:
+            job = mail_automation.get_configuration(store, now)["jobs"][0]
+        self.assertEqual(job["pending_since"], mail_automation._stamp(at(2026, 10, 12, 9)))
+        self.assertEqual(job["pending_minutes"], 17)
+        variants = [
+            ({**row, "active_since": mail_automation._stamp(at(2026, 10, 12, 9, 5))}, True),
+            ({**row, "active_since": ""}, True),
+            ({**row, "enabled": 0}, True),
+            ({**row, "last_occurrence": "weekly:2026-42"}, True),
+            ({**row, "last_status": "unknown"}, True),
+            ({**row, "last_status": "partial"}, True),
+            ({**row, "last_status": "sending", "last_attempt_at": mail_automation._stamp(now)}, True),
+            ({**row, "last_status": "retry", "next_retry_at": mail_automation._stamp(now + timedelta(minutes=5))}, True),
+            ({**row, "last_status": "retry", "next_retry_at": ""}, True),
+            (row, False),
+        ]
+        for variant, ready in variants:
+            with self.subTest(variant=variant, ready=ready):
+                result = mail_automation._job_view(variant, ready, now)
+                self.assertIsNone(result["pending_since"])
+                self.assertIsNone(result["pending_minutes"])
 
     def test_recipient_preview_contains_real_section_filtered_attachment(self):
         job_id = self.prepare(
@@ -554,11 +584,15 @@ class MailAutomationTests(unittest.TestCase):
         self.assertFalse(result["ready"])
 
     def test_rehearsal_route_uses_existing_share_gate_and_only_get(self):
-        handler = SimpleNamespace(server=SimpleNamespace(data_path=self.path, sessions={"s": {"username": "Operator"}}),
+        from personnel_views import account_guard
+        record = {"username": "Operator", "salt": "test", "hash": "test", "iterations": 1}
+        handler = SimpleNamespace(server=SimpleNamespace(data_path=self.path, sessions={"s": {
+                                      "username": "Operator", "_account_guard": account_guard(record)}}),
                                   _is_internal=lambda: False, _session_token=lambda: "s", _json=MagicMock(),
                                   path="/api/mail-automation?view=rehearsal", MAIL_KINDS=app_server.ScheduleRequestHandler.MAIL_KINDS)
         for permissions in ([], ["attendance.read"], ["share"]):
-            with patch.object(Store, "users", return_value=[{"username": "Operator", "role": "operator", "permissions": permissions}]):
+            with patch.object(Store, "_user_records", return_value=[record]), \
+                    patch.object(Store, "users", return_value=[{"username": "Operator", "role": "operator", "permissions": permissions}]):
                 self.assertEqual(access_services.authorize(handler, "GET", "/api/mail-automation", {"view": ["rehearsal"]}),
                                  permissions == ["share"])
         self.assertTrue(mail_automation.handle_request(handler, "GET", "/api/mail-automation"))
@@ -627,13 +661,16 @@ class MailAutomationTests(unittest.TestCase):
         self.assertFalse(list(Path(self.temp.name).rglob("*.eml")))
 
     def test_mail_automation_routes_require_share_permission(self):
+        from personnel_views import account_guard
         with Store(self.path) as store:
             access_services.initialize(store.connection)
             store.save_user("Admin", "abcdef", "admin")
             store.save_user("Operator", "abcdef", "operator")
+            guards = {user["username"]: account_guard(user) for user in store._user_records()}
         server = SimpleNamespace(
             data_path=self.path,
-            sessions={"session": {"username": "Operator", "role": "operator", "permissions": []}},
+            sessions={"session": {"username": "Operator", "role": "operator", "permissions": [],
+                                  "_account_guard": guards["Operator"]}},
         )
         handler = SimpleNamespace(
             server=server, current_user=None, _is_internal=lambda: False,
@@ -641,19 +678,24 @@ class MailAutomationTests(unittest.TestCase):
         )
         self.assertFalse(access_services.authorize(handler, "GET", "/api/mail-automation", {}))
         self.assertFalse(access_services.authorize(handler, "PUT", "/api/mail-automation", {}))
-        server.sessions["session"] = {"username": "Admin", "role": "admin", "permissions": []}
+        server.sessions["session"] = {"username": "Admin", "role": "admin", "permissions": [],
+                                      "_account_guard": guards["Admin"]}
         self.assertTrue(access_services.authorize(handler, "GET", "/api/mail-automation", {}))
         self.assertTrue(access_services.authorize(handler, "PUT", "/api/mail-automation", {}))
 
     def test_send_now_route_requires_share_permission(self):
-        server = SimpleNamespace(data_path=self.path, sessions={"session": {"username": "Operator"}})
+        from personnel_views import account_guard
+        record = {"username": "Operator", "salt": "test", "hash": "test", "iterations": 1}
+        server = SimpleNamespace(data_path=self.path, sessions={"session": {
+            "username": "Operator", "_account_guard": account_guard(record)}})
         handler = SimpleNamespace(
             server=server, current_user=None, _is_internal=lambda: False,
             _session_token=lambda: "session", _json=lambda result, status=200: None,
         )
         for permissions, allowed in (([], False), (["share"], True)):
             user = {"username": "Operator", "role": "operator", "permissions": permissions}
-            with self.subTest(permissions=permissions), patch.object(Store, "users", return_value=[user]):
+            with self.subTest(permissions=permissions), patch.object(Store, "_user_records", return_value=[record]), \
+                    patch.object(Store, "users", return_value=[user]):
                 self.assertEqual(
                     access_services.authorize(handler, "POST", "/api/mail-automation/send-now", {}), allowed,
                 )
@@ -982,6 +1024,64 @@ class MailAutomationTests(unittest.TestCase):
         self.assertEqual((row["attempts"], row["pending_occurrence"], row["last_status"]), (0, "", "sent"))
         self.assertEqual(mail_automation._job_kinds(row), ["schedule"])
         self.assertEqual(history_rows, 0)
+
+    def test_initialize_serializes_concurrent_job_migrations(self):
+        path = Path(self.temp.name) / "concurrent.sqlite3"
+        with closing(sqlite3.connect(path)) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE mail_automation_jobs (
+                    id TEXT PRIMARY KEY, updated_at TEXT NOT NULL
+                );
+                INSERT INTO mail_automation_jobs VALUES ('synthetic', '2026-10-01');
+                """
+            )
+        barrier = threading.Barrier(2)
+
+        class SynchronizedConnection(sqlite3.Connection):
+            synchronized = False
+
+            def execute(self, sql, *args):
+                result = super().execute(sql, *args)
+                if sql == "PRAGMA table_info(mail_automation_jobs)" and not self.synchronized:
+                    rows = result.fetchall()
+                    self.synchronized = True
+                    barrier.wait(timeout=10)
+                    return rows
+                return result
+
+        def initialize():
+            with closing(sqlite3.connect(path, timeout=10, factory=SynchronizedConnection)) as connection:
+                mail_automation.initialize(connection)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(initialize) for _ in range(2)]
+            for future in futures:
+                future.result(timeout=20)
+        with closing(sqlite3.connect(path)) as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(mail_automation_jobs)")}
+            self.assertTrue(mail_automation._JOB_COLUMNS.keys() <= columns)
+            self.assertEqual(connection.execute(
+                "SELECT active_since FROM mail_automation_jobs WHERE id='synthetic'"
+            ).fetchone()[0], "2026-10-01")
+            self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
+    def test_initialize_rolls_back_partial_job_migration(self):
+        path = Path(self.temp.name) / "failed-migration.sqlite3"
+
+        class FailingConnection(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith("ALTER TABLE mail_automation_jobs ADD COLUMN source_revisions "):
+                    raise sqlite3.OperationalError("synthetic migration failure")
+                return super().execute(sql, *args)
+
+        with closing(sqlite3.connect(path, factory=FailingConnection)) as connection:
+            connection.execute("CREATE TABLE mail_automation_jobs (id TEXT PRIMARY KEY, updated_at TEXT NOT NULL)")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "synthetic migration failure"):
+                mail_automation.initialize(connection)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(mail_automation_jobs)")}
+            self.assertEqual(columns, {"id", "updated_at"})
+            self.assertFalse(connection.in_transaction)
 
 
 if __name__ == "__main__":

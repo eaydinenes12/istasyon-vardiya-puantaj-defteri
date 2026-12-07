@@ -5,7 +5,7 @@ Varsayımlar (kullanıcıya bildirilir):
 - Gece vardiyası: 20:00–06:00 arasında en az 3 saat süren vardiya (yasal uyum kuralıyla aynı).
 - Hafta sonu vardiyası: cumartesi veya pazar başlayan vardiya.
 - Bayram/tatil vardiyası: resmî/dinî tatil veya arife öğleden sonrasına denk gelen vardiya.
-- Yetkinlik kontrolü gün + bölüm bazındadır: o gün o bölümde çalışan biri gerekli yetkiye sahip olmalı.
+- Yetkinlik kontrolü bölüm ve saat aralığı bazındadır: çalışan her aralıkta en az bir yetkin kişi bulunmalı.
 - Ödünç personel: personel kartındaki "asıl bölüm" dışındaki bir bölüm satırında çalıştığı gün.
   Asıl bölüm girilmemişse kişinin ay içinde en çok çalıştığı bölüm asıl kabul edilir.
 """
@@ -183,7 +183,14 @@ def fairness(
         employee_id: {"shifts": 0, "hours": 0.0, "night": 0, "weekend": 0, "holiday": 0}
         for employee_id in names
     }
+    monthly_stats: dict[int, dict[str, dict[str, float]]] = {
+        employee_id: {} for employee_id in names
+    }
     for month, entries in entries_by_month.items():
+        month_stats = {
+            employee_id: {"shifts": 0, "hours": 0.0, "night": 0, "weekend": 0, "holiday": 0}
+            for employee_id in names
+        }
         for employee_id, _, start, end in _work_shifts(entries, month):
             if employee_id not in stats:
                 continue
@@ -193,6 +200,14 @@ def fairness(
             row["night"] += _is_night(start, end)
             row["weekend"] += start.weekday() >= 5
             row["holiday"] += _is_holiday(start, end)
+            month_row = month_stats[employee_id]
+            month_row["shifts"] += 1
+            month_row["hours"] += (end - start).total_seconds() / 3600
+            month_row["night"] += _is_night(start, end)
+            month_row["weekend"] += start.weekday() >= 5
+            month_row["holiday"] += _is_holiday(start, end)
+        for employee_id in names:
+            monthly_stats[employee_id][month] = month_stats[employee_id]
     active = [row for row in stats.values() if row["shifts"]]
     keys = ("shifts", "hours", "night", "weekend", "holiday")
     averages = {key: round(sum(row[key] for row in active) / len(active), 2) if active else 0 for key in keys}
@@ -240,6 +255,10 @@ def fairness(
             "employee_id": employee_id, "name": names[employee_id],
             **{key: round(row[key], 2) for key in keys},
             "burden": round(burden, 2),
+            "monthly": [
+                {"month": month, **{key: round(monthly_stats[employee_id][month][key], 2) for key in keys}}
+                for month in sorted(entries_by_month)
+            ],
             "flags": [key for key in ("night", "weekend", "holiday")
                       if averages[key] and row[key] >= max(averages[key] * 1.5, averages[key] + 2)],
             "availability": {
@@ -263,18 +282,19 @@ def preference_items(month, entries, names, profiles) -> list[dict[str, Any]]:
             continue
         prefs = profiles.get(str(employee_id), {}).get("preferences") or {}
         reasons = []
-        if start.weekday() in prefs.get("unavailable_weekdays", []):
-            reasons.append(f"{WEEKDAYS[start.weekday()]} günü çalışamıyor")
-        if prefs.get("no_night") and _is_night(start, end):
-            reasons.append("gece çalışmak istemiyor")
-        if prefs.get("no_weekend") and start.weekday() >= 5:
-            reasons.append("hafta sonu çalışmak istemiyor")
         last_shift_day = end.date() - timedelta(days=1) if end.time() == time.min and end > start else end.date()
         shift_days = []
         current_day = start.date()
         while current_day <= last_shift_day:
             shift_days.append(current_day)
             current_day += timedelta(days=1)
+        unavailable_days = [day for day in shift_days if day.weekday() in prefs.get("unavailable_weekdays", [])]
+        if unavailable_days:
+            reasons.append(f"{', '.join(WEEKDAYS[day.weekday()] for day in unavailable_days)} günü çalışamıyor")
+        if prefs.get("no_night") and _is_night(start, end):
+            reasons.append("gece çalışmak istemiyor")
+        if prefs.get("no_weekend") and any(day.weekday() >= 5 for day in shift_days):
+            reasons.append("hafta sonu çalışmak istemiyor")
         unavailable = [
             item for item in prefs.get("unavailable_ranges", [])
             if any(date.fromisoformat(item["start"]) <= day <= date.fromisoformat(item["end"]) for day in shift_days)
@@ -293,25 +313,64 @@ def preference_items(month, entries, names, profiles) -> list[dict[str, Any]]:
 def skill_items(month, entries, names, profiles, requirements) -> list[dict[str, Any]]:
     if not requirements:
         return []
-    working: dict[str, list[tuple[int, str]]] = defaultdict(list)
-    for employee_id, section, start, _ in _work_shifts(entries, month):
-        if employee_id in names:
-            working[start.date().isoformat()].append((employee_id, section))
+    month = scheduling.validate_month(month)
+    year, month_number = (int(value) for value in month.split("-"))
+    month_start = datetime(year, month_number, 1)
+    next_month = datetime(year + (month_number == 12), month_number % 12 + 1, 1)
+    working: dict[str, dict[str, list[tuple[int, datetime, datetime]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    section_labels: dict[str, str] = {}
+    for employee_id, section, start, end in _work_shifts(entries):
+        if employee_id not in names or start >= next_month or end <= month_start:
+            continue
+        section_key = section.casefold()
+        section_labels.setdefault(section_key, section or "Bölümü belirtilmemiş")
+        cursor = max(start, month_start)
+        finish = min(end, next_month)
+        while cursor < finish:
+            day_end = min(datetime.combine(cursor.date() + timedelta(days=1), time.min), finish)
+            working[section_key][cursor.date().isoformat()].append((employee_id, cursor, day_end))
+            cursor = day_end
     skills = {
         int(key): {skill.casefold() for skill in profile.get("skills") or []}
         for key, profile in profiles.items() if str(key).isdigit()
     }
     items = []
-    for day in sorted(working):
-        for rule in requirements:
-            section = rule["section"].casefold()
-            staff = [employee_id for employee_id, name in working[day] if not section or name.casefold() == section]
-            if staff and not any(rule["skill"].casefold() in skills.get(employee_id, set()) for employee_id in staff):
-                where = f"{rule['section']} bölümünde" if rule["section"] else "Bu gün"
-                items.append(_item(
-                    "skill_coverage", "warning", None, rule["skill"], day,
-                    f"{where} çalışan {len(staff)} kişiden hiçbiri “{rule['skill']}” yetkisine sahip değil",
-                ))
+    for rule in requirements:
+        required_skill = rule["skill"].casefold()
+        configured_section = rule["section"].casefold()
+        sections = (
+            [configured_section] if configured_section in working
+            else [] if configured_section
+            else sorted(working)
+        )
+        for section in sections:
+            for day, shifts in sorted(working[section].items()):
+                boundaries = sorted({edge for _, start, end in shifts for edge in (start, end)})
+                gaps: list[tuple[datetime, datetime]] = []
+                for start, end in zip(boundaries, boundaries[1:]):
+                    active = [
+                        employee_id for employee_id, shift_start, shift_end in shifts
+                        if shift_start < end and shift_end > start
+                    ]
+                    if not active or any(
+                        required_skill in skills.get(employee_id, set()) for employee_id in active
+                    ):
+                        continue
+                    if gaps and gaps[-1][1] == start:
+                        gaps[-1] = (gaps[-1][0], end)
+                    else:
+                        gaps.append((start, end))
+                if gaps:
+                    ranges = ", ".join(
+                        f"{start.strftime('%H:%M')}–{end.strftime('%H:%M')}" for start, end in gaps
+                    )
+                    label = section_labels[section]
+                    items.append(_item(
+                        "skill_coverage", "warning", None, rule["skill"], day,
+                        f"{label} bölümünde “{rule['skill']}” yetkinliği şu vardiya aralıklarında kapsam dışı: {ranges}.",
+                    ))
     return items
 
 

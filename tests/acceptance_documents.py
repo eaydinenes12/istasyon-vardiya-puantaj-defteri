@@ -279,6 +279,68 @@ def run(folder):
     def scenario(page):
         until("application ready", lambda: page.js(
             "document.body.classList.contains('easy-mode') && !document.querySelector('#app-loader')"))
+        page.click('.main-nav [data-view="archive"]')
+        until("archive view opens", lambda: page.js("state.view === 'archive'"))
+        page.js("""(() => {
+          const fetch = window.fetch.bind(window);
+          let failOnce = true;
+          window.fetch = (input, options = {}) => {
+            if (failOnce && String(input) === "/api/backups" && options.method === "POST") {
+              failOnce = false;
+              return Promise.resolve(new Response(JSON.stringify({
+                error: "Yedek alınamadı: hedef diskte yeterli alan yok.",
+                error_code: "VP-TEST",
+                operation_id: "synthetic-backup-failure"
+              }), {status: 500, headers: {"Content-Type": "application/json"}}));
+            }
+            return fetch(input, options);
+          };
+          return true;
+        })()""")
+        page.click("#create-backup")
+        backup_failure = until("backup failure cause and retry action", lambda: page.js("""(() => {
+          const result = document.querySelector("#backup-operation-result");
+          return result?.innerText.includes("yeterli alan")
+            && result.querySelector("button")?.textContent === "Yeniden dene";
+        })()"""))
+        if not backup_failure:
+            raise AssertionError("Backup failure did not show its cause and retry action.")
+        page.click("#backup-operation-result button")
+        retry_result = until("backup retry succeeds", lambda: page.js(
+            "document.querySelector('#backup-operation-result')?.textContent.includes('Yedek oluşturuldu ve doğrulandı.')"))
+        if not retry_result:
+            raise AssertionError("The one-click backup retry did not complete successfully.")
+        page.js("window.documentWorkflows.openBackups(); true")
+        until("backup inspection and empty history", lambda: page.js(
+            "!!document.querySelector('[data-inspect-backup]') && "
+            "document.querySelector('#easy-backup-history')?.innerText.includes('Henüz kaydedilmiş')"))
+        page.click("[data-inspect-backup]")
+        until("backup rehearsal options", lambda: page.js("!!document.querySelector('[data-rehearsal-record]')"))
+        if page.js("document.querySelector('[data-rehearsal-record]').checked"):
+            raise AssertionError("Rehearsal history should be opt-in")
+        page.click("[data-rehearse-backup]")
+        until("read-only rehearsal result", lambda: page.js(
+            "document.querySelector('#easy-backup-rehearsal')?.innerText.includes('geçmişe kaydedilmedi')"))
+        page.click("[data-rehearsal-record]")
+        page.click("[data-rehearse-backup]")
+        until("saved rehearsal history", lambda: page.js(
+            "document.querySelector('#easy-backup-rehearsal')?.innerText.includes('geçmişe kaydedildi') && "
+            "!!document.querySelector('#easy-backup-history li')"))
+        page.js("""(() => {
+          window.__backupHistoryFetch = window.fetch;
+          window.fetch = (input, options) => String(input).endsWith('/backup-rehearsal-history')
+            ? Promise.resolve(new Response(JSON.stringify({error:'Sentetik geçmiş okuma hatası'}),
+                {status:500, headers:{'Content-Type':'application/json'}}))
+            : window.__backupHistoryFetch(input, options);
+          window.documentWorkflows.openBackups();
+          return true;
+        })()""")
+        until("history error does not block backups", lambda: page.js(
+            "document.querySelector('#easy-backup-history')?.innerText.includes('Sentetik geçmiş okuma hatası') && "
+            "!!document.querySelector('[data-inspect-backup]')"))
+        page.js("window.fetch = window.__backupHistoryFetch; true")
+        page.js("document.querySelector('#easy-document-workflows').close(); true")
+        print("PASS 150/149: backup rehearsal remains read-only by default and explicitly saved measurements appear in history.", flush=True)
         web_scripts = sorted(path.name for path in (ROOT / "web").glob("*.js"))
         page.js(f"""(() => {{
           window.__webScriptChecks = undefined;
@@ -296,6 +358,44 @@ def run(folder):
         if invalid_scripts:
             raise AssertionError(f"Web scripts failed to parse in WebView2: {invalid_scripts}")
         page.click('.main-nav [data-view="schedule"]')
+        until("schedule loaded for finding navigation", lambda: page.js(
+            "state.view === 'schedule' && state.schedule?.entries.some(row => row.row_id === 'acceptance-documents')"))
+
+        # #19: clicking a report finding focuses the exact schedule cell.
+        page.js(f"""(() => {{
+          window.__realAlertsRefresh = window.alertsRefresh;
+          if (typeof window.__realAlertsRefresh !== 'function') throw new Error("Missing alerts refresh handler");
+          window.alertsRefresh = async () => {{
+            ALERTS.report = {{
+              items: [{{
+                type: "legal_rest", severity: "warning", employee_id: {person},
+                section: "MARKET", date: {json.dumps(day)}, name: {json.dumps(NAME)},
+                message: "Synthetic finding navigation"
+              }}],
+              counts: {{error: 0, warning: 1, info: 0}}, ignored: 0
+            }};
+            ALERTS.month = {json.dumps(month)};
+            const dialog = document.querySelector("#alert-center");
+            if (dialog?.open) alertsRenderCenter(dialog);
+            return ALERTS.report;
+          }};
+          return true;
+        }})()""")
+        page.click("#alert-bell")
+        until("synthetic warning rendered", lambda: page.js(
+            "document.querySelector('#alert-center[open]')?.innerText.includes('Synthetic finding navigation')"
+            " && document.querySelector('#alert-center [data-alert-go=\"0\"]')?.textContent === 'Git'"))
+        page.click('#alert-center [data-alert-go="0"]', "Git")
+        until("warning navigates to exact schedule cell", lambda: page.js(f"""(() => {{
+          const cell = document.querySelector('#schedule-table td[data-shift-row="acceptance-documents"]'
+            + '[data-shift-day="{day}"][data-shift-section="MARKET"]');
+          return state.view === "schedule" && cell?.classList.contains("period-check-target");
+        }})()"""))
+        page.js("""(() => {
+          window.alertsRefresh = window.__realAlertsRefresh;
+          delete window.__realAlertsRefresh;
+          return true;
+        })()""")
 
         # #49: identical content under a new filename is recognized as unchanged.
         open_import(page, same)
@@ -576,6 +676,8 @@ def run(folder):
         page.fill('#print-wizard-form [name="fit_width"]', "2")
         if not page.js("document.querySelector('[data-pw-readability]').hidden"):
             raise AssertionError("A two-page setting still shows the single-page readability warning")
+        page.fill('#print-wizard-form [name="paper"]', "A3")
+        page.fill('#print-wizard-form [name="orientation"]', "landscape")
         page.click("#print-wizard .extras-actions button", "Önizle")
         until("two-page print preview", lambda: page.js(
             "!document.querySelector('[data-pw-preview]').hidden && document.querySelector('[data-pw-preview]').innerText.length > 0"))
@@ -585,8 +687,20 @@ def run(folder):
         try:
             if print_workbook.active.page_setup.fitToWidth != 2 or print_workbook.active.page_setup.fitToHeight != 0:
                 raise AssertionError("The chosen two-page width was not applied to the generated Excel output")
+            if str(print_workbook.active.page_setup.paperSize) != "8" or print_workbook.active.page_setup.orientation != "landscape":
+                raise AssertionError("Paper and orientation were not applied to the Excel output")
         finally:
             print_workbook.close()
+        page.js("document.querySelector('#print-wizard')?.close()")
+        page.js("openPrintWizard()")
+        until("paper profile restored", lambda: page.js(
+            "document.querySelector('#print-wizard-form [name=\"paper\"]')?.value === 'A3'"))
+        page.js("document.querySelector('#print-wizard-form [name=\"kind\"][value=\"attendance\"]').click()")
+        if page.js("document.querySelector('#print-wizard-form [name=\"paper\"]').value") == "A3":
+            raise AssertionError("Schedule paper setting leaked into the attendance profile")
+        page.js("document.querySelector('#print-wizard-form [name=\"kind\"][value=\"schedule\"]').click()")
+        if page.js("document.querySelector('#print-wizard-form [name=\"paper\"]').value") != "A3":
+            raise AssertionError("Switching reports did not restore the schedule paper setting")
         page.js("document.querySelector('#print-wizard')?.close()")
 
         # #59: output scope is explicit and independent of the active search filter.
@@ -756,10 +870,12 @@ def run(folder):
             raise AssertionError(f"Generation did not confirm staff visibility and internal-note separation: {generation_scope_prompt}")
         first_result = until("batch output result rendering", lambda: page.js("""(() => {
           const result = document.querySelector('#easy-document-generation-result');
-          return result?.innerText || '';
+          return result?.innerText.includes('1 başarılı, 1 başarısız') ? result.innerText : '';
         })()"""))
         if "1 başarılı, 1 başarısız" not in first_result:
             raise AssertionError(f"Partial output result did not preserve the successful and failed counts: {first_result}")
+        if "2/2 belge işlendi; 0 kaldı. İşlem tamamlandı." not in first_result:
+            raise AssertionError(f"Batch result omitted completed/remaining progress: {first_result}")
         if "Sentetik çıktı üretim hatası" not in first_result:
             raise AssertionError(f"Failed output does not show its reason: {first_result}")
         if not all(value in first_result for value in (NAME, day, next_day, "Yalnız başarısızları yeniden dene (1)")):
@@ -924,6 +1040,18 @@ def run(folder):
             && row.innerText.includes('Sorumlu: {NAME}')
             && row.innerText.includes('Son tarih: {next_day}');
         }})()"""))
+        if page.js(f"document.querySelector({json.dumps(handover_row)}).innerText.includes('Seçili güne göre gecikti')"):
+            raise AssertionError("A task was marked overdue on its due date")
+        page.click('#duty-board-dialog [data-duty="next"]')
+        until("open task marked overdue after due date", lambda: page.js(f"""(() => {{
+          const row = document.querySelector({json.dumps(handover_row)});
+          return row && row.innerText.includes('Seçili güne göre gecikti');
+        }})()"""))
+        page.click('#duty-board-dialog [data-duty="prev"]')
+        until("due date restored without overdue marker", lambda: page.js(f"""(() => {{
+          const row = document.querySelector({json.dumps(handover_row)});
+          return row && !row.innerText.includes('Seçili güne göre gecikti');
+        }})()"""))
         if page.js("!!document.querySelector('#duty-board-dialog [data-note-done]')"):
             raise AssertionError("Handover state is represented by a completion checkbox instead of distinct actions")
         page.js(f"""(() => {{
@@ -1006,6 +1134,20 @@ def run(folder):
         source_health = page.js("document.querySelector('#pdks-result').innerText")
         if "eksik" not in source_health.lower():
             raise AssertionError(f"Unpaired final punch is not surfaced as incomplete: {source_health}")
+        page.click("#pdks-result .controls-duration-details summary")
+        durations = page.js(f"""(() => {{
+          const section = document.querySelector("#pdks-result .controls-duration-details");
+          const row = [...(section?.querySelectorAll("tbody tr") || [])]
+            .find(item => item.cells[1]?.textContent.trim() === {json.dumps(NAME)});
+          return {{
+            summary: section?.querySelector("summary")?.textContent.trim(),
+            visible: section?.open && !!row?.getClientRects().length,
+            row: row ? [...row.cells].map(cell => cell.textContent.trim()) : []
+          }};
+        }})()""")
+        if durations["summary"] != "Günlük vardiya ve PDKS süreleri (1)" \
+                or not durations["visible"] or durations["row"][1:] != [NAME, "480", "600", "+120"]:
+            raise AssertionError(f"Planned and actual PDKS duration comparison is missing or incorrect: {durations!r}")
         page.click("#pdks-dialog .dialog-close")
 
         # #68: newly uploaded templates remain drafts until activated and may be retired once.
@@ -1119,7 +1261,8 @@ def run(folder):
                 raise AssertionError("Clearing retention deleted stored documents")
 
         print(
-            "PASS #49: renamed identical/changed content previews; #50: scope re-preview; "
+            "PASS #19: clicking a report finding focused its exact schedule cell; "
+            "#49: renamed identical/changed content previews; #50: scope re-preview; "
             "#51: only explicitly selected valid group applied; review group excluded; confirmation and result counts shown; "
             "#52: original file/page/row beside edited source, source file unchanged; "
             "#53: header confirmation; #54: OCR crop; "

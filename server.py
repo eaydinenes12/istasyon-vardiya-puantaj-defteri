@@ -29,6 +29,7 @@ from PIL import Image, UnidentifiedImageError
 
 import access
 import scheduling
+import attendance_snapshot
 import compliance
 import controls
 import payroll
@@ -588,87 +589,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _attendance_staff(store, month, entries, month_data, people=None, profiles=None):
-        """Puantaj satırları: o ayın vardiyasındaki kişiler + vardiya dışı personel + elle eklenenler."""
-        people = store.people() if people is None else people
-        profiles = store.employee_profiles() if profiles is None else profiles
-        by_id = {person["id"]: person for person in people}
-        year, month_number = map(int, month.split("-"))
-        first = date(year, month_number, 1)
-        last = date(year, month_number, calendar.monthrange(year, month_number)[1])
-        before_first = (first - timedelta(days=1)).isoformat()
-        roster = month_data.get("roster") or {}
-        removed = set(roster.get("removed") or [])
-        added = [item for item in roster.get("added") or [] if item in by_id]
-        order = {item: index for index, item in enumerate(roster.get("order") or [])}
-
-        scheduled: dict[int, tuple] = {}
-
-        def mark(entry):
-            employee_id = int(entry["employee_id"])
-            key = (scheduling._section_sort_key(str(entry.get("section", ""))), int(entry.get("slot") or 99))
-            scheduled[employee_id] = min(scheduled.get(employee_id, key), key)
-
-        for entry in store.schedule_month(month)["entries"]:
-            days = entry.get("days") or {}
-            if not days or any(day[:7] == month for day in days):
-                mark(entry)
-        for entry in entries:
-            for day, item in (entry.get("days") or {}).items():
-                overnight = (day == before_first and item.get("kind") == "work"
-                             and str(item.get("end", "")) < str(item.get("start", "")))
-                if day[:7] == month or overnight:
-                    mark(entry)
-                    break
-        records = {int(person_id) for values in (month_data.get("overrides") or {}).values()
-                   if isinstance(values, dict) for person_id in values}
-        records.update(int(person_id) for person_id in (month_data.get("deductions") or {}))
-        records.update(int(person_id) for person_id in (month_data.get("overtime") or {}))
-
-        def employed(profile):
-            hire, leave = profile.get("hire_date") or "", profile.get("exit_date") or ""
-            return not (hire and hire > last.isoformat()) and not (leave and leave < first.isoformat())
-
-        groups: dict[int, tuple] = {}
-        for employee_id, key in scheduled.items():
-            groups[employee_id] = (1, *key)
-        for person in people:
-            profile = profiles.get(str(person["id"]), {})
-            if (person["active"] and profile.get("staff_type") == "nonshift" and employed(profile)
-                    and person["id"] not in groups):
-                groups[person["id"]] = (2, 0, 0)
-        for employee_id in added:
-            if by_id[employee_id]["active"] or employee_id in records:
-                groups.setdefault(employee_id, (3, 0, 0))
-        for employee_id in records:
-            groups.setdefault(employee_id, (4, 0, 0))
-        staff = []
-        for employee_id, group in groups.items():
-            person = by_id.get(employee_id)
-            if person is None or (employee_id in removed and employee_id not in scheduled):
-                continue
-            item = {"id": employee_id, "name": person["name"], "active": person["active"]}
-            profile = profiles.get(str(employee_id), {})
-            if profile.get("daily_limit_hours"):
-                item["daily_limit_hours"] = profile["daily_limit_hours"]
-            if profile.get("break_exempt"):
-                item["break_exempt"] = True
-            if profile.get("staff_type") == "nonshift":
-                item["fixed_pattern"] = list(profile.get("fixed_pattern") or scheduling.DEFAULT_FIXED_PATTERN)
-                item["fixed_pattern_exceptions"] = list(profile.get("fixed_pattern_exceptions") or [])
-                item["fixed_pattern_changes"] = list(profile.get("fixed_pattern_changes") or [])
-                item["fixed_start"] = profile.get("fixed_start") or "08:00"
-                item["fixed_end"] = profile.get("fixed_end") or "16:00"
-            item["_key"] = (order.get(employee_id, len(order)), *group, person["name"].casefold(), employee_id)
-            staff.append(item)
-        staff.sort(key=lambda item: item["_key"])
-        labels = {1: "schedule", 2: "nonshift", 3: "added", 4: "records"}
-        month_data["sources"] = {
-            str(employee_id): labels[group[0]] for employee_id, group in groups.items()
-        }
-        for index, item in enumerate(staff):
-            item.pop("_key")
-            item["sort"] = index
-        return staff
+        return attendance_snapshot.staff_for(store, month, entries, month_data, people, profiles)
 
     @staticmethod
     def _attendance_missing(store, month, available, month_data):
@@ -688,18 +609,44 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         return missing
 
     def _attendance_for(self, store, month, entries=None, people=None, profiles=None, settings=None):
-        if entries is None:
-            entries = [
-                entry for period in scheduling.adjacent_months(month)
-                for entry in store.schedule_month(period)["entries"]
-            ]
-        month_data = store.attendance_month(month)
-        staff = self._attendance_staff(store, month, entries, month_data, people, profiles)
-        attendance = scheduling.calculate_attendance(
-            month, entries, month_data["overrides"], staff, month_data["deductions"],
-            store.overtime_settings(month) if settings is None else settings, month_data["overtime"],
-        )
-        return attendance, entries, month_data
+        return attendance_snapshot.calculate(store, month, entries, people, profiles, settings)
+
+    def _redacted_attendance(self, store, attendance):
+        payroll_visible = self._has_permission("payroll", store)
+        documents_visible = self._has_permission("documents", store)
+        if payroll_visible and documents_visible:
+            return attendance
+        attendance = json.loads(json.dumps(attendance))
+        for row in attendance["rows"]:
+            if not payroll_visible:
+                row["deduction_amount"] = None
+            if not documents_visible:
+                row["notes"] = {}
+        return attendance
+
+    def _attendance_preview(self, payload) -> None:
+        """Attendance for an unsaved schedule draft, from the same engine as saved attendance; nothing is stored."""
+        if (not isinstance(payload, dict) or set(payload) != {"month", "months"}
+                or not isinstance(payload["months"], dict)):
+            raise ValueError("Puantaj önizleme isteği geçersiz.")
+        month = scheduling.validate_month(payload["month"])
+        periods = scheduling.adjacent_months(month)
+        if month not in payload["months"] or not set(payload["months"]) <= set(periods):
+            raise ValueError("Puantaj önizlemesi yalnız seçili ayın ve komşu aylarının taslağını kabul eder.")
+        with self._store() as store:
+            people = store.people()
+            entries = []
+            for period in periods:
+                draft = payload["months"].get(period)
+                if draft is None:
+                    entries.extend(store.schedule_month(period)["entries"])
+                elif isinstance(draft, list):
+                    entries.extend(scheduling.normalize_schedule_entries(period, draft, people))
+                else:
+                    raise ValueError("Puantaj önizleme taslağı geçersiz.")
+            attendance, _, _ = self._attendance_for(store, month, entries=entries, people=people)
+            attendance = self._redacted_attendance(store, attendance)
+        self._json({"month": month, "attendance": attendance, "preview": True})
 
     def _assistant_record_answer(self, store, kind: str, message: str, context: dict) -> dict:
         month = context.get("month")
@@ -3361,7 +3308,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         "/api/import-mapped-preview", "/api/import-profile-headers", "/api/backups/verify", "/api/backups/verify-copy", "/api/backup-retention-preview",
         "/api/mail-draft", "/api/open-whatsapp",
         "/api/whats-new/seen", "/api/assistant/chat",
-        "/api/schedule/compare-plans",
+        "/api/schedule/compare-plans", "/api/attendance/preview",
     }
     AUTH_FREE = {"/api/environment", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
 
@@ -4379,7 +4326,12 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/people":
                 with self._store() as store:
-                    self._json({"people": store.people()})
+                    profiles = store.employee_profiles()
+                    self._json({"people": [
+                        {**person, **{key: profiles.get(str(person["id"]), {}).get(key, "")
+                                     for key in ("hire_date", "exit_date")}}
+                        for person in store.people()
+                    ]})
                 return
             if path == "/api/table-templates":
                 self._json({kind: scheduling.table_template_status(kind) for kind in scheduling.TEMPLATE_FILES})
@@ -4415,12 +4367,23 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                     people = store.people()
                     if path == "/api/schedule":
                         result = store.schedule_month(month)
+                        overtime_rules = store.overtime_settings(month)
+                        overtime_entries = [
+                            row for period in scheduling.adjacent_months(month)
+                            for row in store.schedule_month(period)["entries"]
+                        ]
                         self._json({
                             "month": month,
                             "entries": result["entries"],
                             "revision": result["revision"],
                             "personnel": people,
                             "week_totals": self._schedule_week_totals(store, month),
+                            "daily_overtime": scheduling.schedule_daily_overtime(
+                                overtime_entries, round(overtime_rules["daily_limit_hours"] * 60),
+                                overtime_rules["break_rules"], self._person_rules(store),
+                                round(overtime_rules["weekly_limit_hours"] * 60), overtime_rules["week_start"],
+                            ),
+                            "monthly_overtime": store.attendance_month(month)["overtime"],
                             "source_revisions": self._output_sources(store, month),
                             "leave_remaining": {
                                 str(key): value
@@ -4429,15 +4392,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         })
                     else:
                         attendance, _, month_data = self._attendance_for(store, month, people=people)
+                        attendance = self._redacted_attendance(store, attendance)
                         payroll_visible = self._has_permission("payroll", store)
-                        documents_visible = self._has_permission("documents", store)
-                        if not payroll_visible or not documents_visible:
-                            attendance = json.loads(json.dumps(attendance))
-                            for row in attendance["rows"]:
-                                if not payroll_visible:
-                                    row["deduction_amount"] = None
-                                if not documents_visible:
-                                    row["notes"] = {}
                         shown = {row["employee_id"] for row in attendance["rows"]}
                         available = [person for person in people if person["active"] and person["id"] not in shown]
                         self._json({
@@ -4469,6 +4425,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 "/": "index.html",
                 "/app.js": "app.js",
                 "/extras.js": "extras.js",
+                "/work-editor.js": "work-editor.js",
                 "/controls.js": "controls.js",
                 "/grid.js": "grid.js",
                 "/features.js": "features.js",
@@ -4669,6 +4626,9 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/schedule/compare-plans":
                 self._compare_schedule_plans(self._read_json())
+                return
+            if path == "/api/attendance/preview":
+                self._attendance_preview(self._read_json())
                 return
             if self._extra_write("POST", path):
                 return
@@ -5284,7 +5244,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             expected_keys = {"month", "revision", key}
             valid_keys = {frozenset(expected_keys)}
             if path == "/api/attendance":
-                optional = ("deductions", "roster", "overtime", "merge_independent")
+                optional = ("deductions", "roster", "overtime", "merge_independent", "overtime_confirmed")
                 if not (set(payload) - expected_keys) <= set(optional) or not expected_keys <= set(payload):
                     raise ValueError("Aylık çizelge kaydı geçersiz.")
                 valid_keys.add(frozenset(payload))
@@ -5322,6 +5282,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         scheduling.normalize_attendance_overtime(payload["overtime"], people)
                         if "overtime" in payload else None,
                         merge_independent=merge_attendance,
+                        overtime_confirmed=payload.get("overtime_confirmed"),
                     )
                     if merge_attendance and revision is None:
                         self._json({"error": "Puantajda çakışma var; hiçbir değişiklik kaydedilmedi.",

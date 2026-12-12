@@ -138,10 +138,10 @@ function parseTimeText(raw) {
   if (!text) return null;
   let hour;
   let minute = 0;
-  let match = text.match(/^(\d{1,2}):(\d{1,2})$/);
+  let match = text.match(/^(\d{1,2}):(\d{0,2})$/);
   if (match) {
     hour = Number(match[1]);
-    minute = Number(match[2]);
+    minute = match[2] ? Number(match[2]) : 0;
   } else if ((match = text.match(/^\d{1,4}$/))) {
     if (text.length <= 2) hour = Number(text);
     else {
@@ -156,6 +156,31 @@ function parseTimeText(raw) {
 
 function displayTime(value, isEnd = false) {
   return isEnd && value === "00:00" ? "24:00" : (value || "");
+}
+
+const TIME_ENTRY_SELECTOR = "input[data-time], #quick-entry-start, #quick-entry-end, "
+  + "input[data-type-field='from'], input[data-type-field='to']";
+
+// While typing, a two-digit hour gets its colon (07 → 07:) only when the caret is at the end of the text.
+function autoTimeColon(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !input.matches(TIME_ENTRY_SELECTOR)) return;
+  if (event.inputType !== "insertText" || !/^\d$/.test(event.data || "")) return;
+  const { value } = input;
+  if (!/^\d{2}$/.test(value) || Number(value) > 24) return;
+  if (input.selectionStart !== value.length || input.selectionEnd !== value.length) return;
+  input.value = `${value}:`;
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+// When entry finishes, valid short forms (7, 730, 0730, 7.30, 07:) become HH:MM; invalid text is left for validation.
+function finishTimeEntry(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || !input.matches(TIME_ENTRY_SELECTOR) || !input.value.trim()) return;
+  const parsed = parseTimeText(input.value);
+  if (!parsed) return;
+  const formatted = displayTime(parsed, input.dataset.time === "end" || input.id === "quick-entry-end");
+  if (input.value !== formatted) input.value = formatted;
 }
 
 function timeMinutes(value) {
@@ -392,10 +417,12 @@ function setScheduleDirty(dirty = true, preserveImportUndo = false) {
   setButtonDisabled(el("#save-schedule"), !dirty, "Kaydetmek için henüz değişiklik yok.");
   el("#schedule-count").textContent = dirty ? "Kaydedilmemiş değişiklik" : `${state.schedule?.entries.length || 0} vardiya satırı`;
   updateSaveState(dirty);
+  queueAttendancePreview();
 }
 
 function setAttendanceDirty(dirty = true) {
   if (dirty) recordEditChange("attendance");
+  if (!dirty) attendancePreview.baselineKey = "";
   state.attendanceDirty = dirty;
   setButtonDisabled(el("#save-attendance"), !dirty, "Kaydetmek için henüz değişiklik yok.");
   el("#attendance-count").textContent = dirty ? "Kaydedilmemiş puantaj değişikliği" : `${state.attendance?.rows.length || 0} personel`;
@@ -480,6 +507,7 @@ function editSnapshot(kind) {
     overrides: structuredClone(state.attendance?.overrides || {}),
     deductions: structuredClone(state.attendance?.deductions || {}),
     overtime: structuredClone(state.attendance?.overtime || {}),
+    overtimeConfirmed: structuredClone(state.attendance?.overtimeConfirmed || {}),
   };
 }
 
@@ -604,6 +632,7 @@ function applyEditSnapshot(kind, snapshot) {
       state.attendance.overrides = structuredClone(snapshot.overrides);
       state.attendance.deductions = structuredClone(snapshot.deductions);
       state.attendance.overtime = structuredClone(snapshot.overtime || {});
+      state.attendance.overtimeConfirmed = structuredClone(snapshot.overtimeConfirmed || {});
       state.attendance.rows.forEach((person) => {
         const personId = String(person.employee_id);
         person.codes = {};
@@ -911,7 +940,8 @@ function presetDefaultColor(entry) {
   const colors = { "work-0700": "#e2efda", "work-1500": "#ddebf7", "work-night": "#e4dfec",
     "work-middle": "#fce4d6", "weekly-off": "#fff2cc", "annual-leave": "#fff2cc",
     "sick-leave": "#f8d7da", "unpaid-leave": "#eadcf0" };
-  return colors[entry.id] || shiftTypeById(entry.shift_type || classifyShift(entry.start, entry.end))?.color || "#ffffff";
+  return (entry.start && shiftTypeById(entry.shift_type || classifyShift(entry.start, entry.end))?.color)
+    || colors[entry.id] || "#ffffff";
 }
 
 function quickEntryKey(entry) {
@@ -991,6 +1021,7 @@ async function persistQuickEntries(entries, message) {
   if (state.brush) state.brush = quickEntryByKey(quickEntryKey(state.brush)) || null;
   renderQuickEntryPalette();
   renderQuickEntrySettings();
+  document.dispatchEvent(new CustomEvent("quick-entries-changed"));
   if (message) toast(message);
 }
 
@@ -1103,6 +1134,7 @@ function scheduleItemForQuickEntry(entry) {
 
 async function applyQuickEntryToCell(row, day, entry) {
   if (!row || !day) return false;
+  if (entry?.start && !scheduleDayAllowed(row, day)) return false;
   const assignment = [...(state.displayScheduleAssignments || scheduleRowsByTemplate()).entries()]
     .find(([, slot]) => slot.entry === row);
   const weeks = weekStarts(state.scheduleMonth);
@@ -1128,8 +1160,15 @@ async function applyQuickEntryToCell(row, day, entry) {
     if (!item) return true;
     return false;
   }
-  if (item) owner.days[day] = item;
-  else delete owner.days[day];
+  if (item) {
+    const previous = owner.days[day];
+    if (previous && Object.hasOwn(previous, "overtime_hours")) {
+      item.overtime_hours = previous.overtime_hours;
+      if (previous.overtime_basis) item.overtime_basis = previous.overtime_basis;
+    }
+    owner.days[day] = item;
+  }
+  else clearScheduleItem(owner, day);
   if (day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(day.slice(0, 7));
   setScheduleDirty();
   renderSchedule();
@@ -1255,7 +1294,7 @@ function pasteScheduleDay() {
   if (current && !window.confirm("Hedef gündeki kayıt değiştirilecek. Devam edilsin mi?")) return;
   const owner = scheduleRowForDay(row, target.day, true);
   if (!owner) return;
-  owner.days[target.day] = structuredClone(state.scheduleClipboard.item);
+  owner.days[target.day] = copyScheduleItem(state.scheduleClipboard.item, owner.days[target.day]);
   if (target.day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(target.day.slice(0, 7));
   setScheduleDirty();
   renderSchedule();
@@ -1319,8 +1358,8 @@ function pasteScheduleWeek() {
     const item = state.scheduleClipboard.days[offset];
     const owner = scheduleRowForDay(row, day, Boolean(item));
     if (!owner) continue;
-    if (item) owner.days[day] = structuredClone(item);
-    else delete owner.days[day];
+    if (item) owner.days[day] = copyScheduleItem(item, owner.days[day]);
+    else clearScheduleItem(owner, day);
     if (day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(day.slice(0, 7));
   }
   setScheduleDirty();
@@ -1363,10 +1402,9 @@ function updateQuickEntryTypePreview() {
   }
   const minutes = ((timeMinutes(end) - timeMinutes(start) + 1440) % 1440) || 1440;
   const hours = minutes / 60;
-  const daily = Number(state.overtimeSettings?.daily_limit_hours || 8);
   output.style.setProperty("--type-color", type?.color || "#ffffff");
-  output.textContent = `${type ? type.label : "Tür yok"} · ${hours.toLocaleString("tr-TR", { maximumFractionDigits: 2 })} saat`
-    + (hours > daily ? ` · ${(hours - daily).toLocaleString("tr-TR", { maximumFractionDigits: 2 })} saat fazla mesai olarak sayılır` : "");
+  output.textContent = `${type ? type.label : "Tür yok"} · ${hours.toLocaleString("tr-TR", { maximumFractionDigits: 2 })} saat brüt süre. `
+    + "Mesai; gerçek tarih, personel, mola ve tatil kurallarıyla hesaplanır; son manuel karar korunur.";
 }
 
 function editQuickEntry(key) {
@@ -1469,17 +1507,17 @@ function scheduleMonthDays(month) {
   return Array.from({ length: count }, (_, index) => dateKey(localDate(year, number - 1, index + 1)));
 }
 
-function currentScheduleRow(source) {
+function currentScheduleRow(source, week = scheduleWeekKey()) {
   let row = state.schedule.entries.find((entry) =>
-    entry.employee_id === source.employee_id && entry.section === source.section);
+    entry.employee_id === source.employee_id && entry.section === source.section && scheduleEntryVisible(entry, week));
   if (row) return { row, created: false };
-  const sameSection = state.schedule.entries.filter((entry) => entry.section === source.section);
+  const sameSection = state.schedule.entries.filter((entry) => entry.section === source.section && scheduleEntryVisible(entry, week));
   if (sameSection.length >= SECTION_LIMITS[source.section]) return { row: null, created: false };
   const used = new Set(sameSection.map((entry) => entry.slot).filter(Number.isInteger));
   const free = Array.from({ length: SECTION_LIMITS[source.section] }, (_, index) => index + 1)
     .filter((slot) => !used.has(slot));
   const slot = free.includes(source.slot) ? source.slot : free[0];
-  row = { row_id: newRowId(), employee_id: source.employee_id, section: source.section, slot, days: {} };
+  row = { row_id: newRowId(), employee_id: source.employee_id, section: source.section, slot, days: {}, weeks: [week] };
   return { row, created: true };
 }
 
@@ -1502,22 +1540,20 @@ function copyPreviousMonth() {
   let skipped = 0;
   const additions = [];
   for (const sourceRow of sourceRows) {
-    const { row, created } = currentScheduleRow(sourceRow);
-    if (!row) { skipped += 1; continue; }
-    let changed = 0;
     for (const day of days) {
-      if (row.days[day]) continue;
       const from = shiftDateKey(day, -28);
-      const item = from.startsWith(previous) ? sourceRow.days[from] : row.days[from];
+      const item = from.startsWith(previous) ? sourceRow.days[from] : state.schedule.entries
+        .find((entry) => entry.employee_id === sourceRow.employee_id && entry.section === sourceRow.section
+          && scheduleEntryVisible(entry, scheduleWeekKey(from)))?.days[from];
       if (!item || !PATTERN_KINDS.has(item.kind)) continue;
-      row.days[day] = structuredClone(item);
-      changed += 1;
+      if (!schedulePersonAvailable(state.people.find((person) => person.id === sourceRow.employee_id), day)) continue;
+      const { row, created } = currentScheduleRow(sourceRow, scheduleWeekKey(day));
+      if (!row) { skipped += 1; continue; }
+      if (row.days[day]) continue;
+      row.days[day] = copyScheduleItem(item);
+      if (created) { state.schedule.entries.push(row); additions.push(row); }
+      filled += 1;
     }
-    if (created && changed) {
-      state.schedule.entries.push(row);
-      additions.push(row);
-    }
-    filled += changed;
   }
   if (!filled) {
     toast(skipped ? "Bölümlerde boş satır olmadığından kopyalama yapılamadı." : "Doldurulacak boş hücre bulunamadı.", true);
@@ -1525,7 +1561,7 @@ function copyPreviousMonth() {
   }
   setScheduleDirty();
   renderSchedule();
-  toast(`${filled} hücre önceki aydan dolduruldu${additions.length ? `, ${additions.length} satır eklendi` : ""}${skipped ? `; ${skipped} kişi için bölümde yer yok` : ""}. Kaydetmeyi unutmayın.`);
+  toast(`${filled} hücre önceki aydan dolduruldu${additions.length ? `, ${additions.length} haftalık satır eklendi` : ""}${skipped ? `; ${skipped} hücre için bölümde yer yok` : ""}. Kaydetmeyi unutmayın.`);
 }
 
 function suggestionOptionsFor(row, day) {
@@ -1732,6 +1768,11 @@ async function suggestWeek() {
     }
   };
   for (const [row, day, ranked] of rankedCandidates) {
+    if (!scheduleEntryVisible(row, scheduleWeekKey(day))
+        || !schedulePersonAvailable(state.people.find((person) => person.id === row.employee_id), day)) {
+      rejectWithContext("bu haftada veya çalışma tarihinde personel kapsam dışında", row, day);
+      continue;
+    }
     const candidateRow = candidateSchedule.entries.find((entry) => entry.row_id === row.row_id);
     if (!candidateRow) {
       rejectWithContext("çizelge satırı değişti", row, day);
@@ -1822,7 +1863,7 @@ async function suggestWeek() {
   });
   const prompt = `${people} personelin ${accepted.length} hücresi (${emptyCount} boş doldurulacak, ${replacedCount} mevcut hücre yeniden hesaplanacak), ${days.length} seçili tarih (${days.join(", ")}) ve geçerli personel/bölüm filtrelerinde önceki haftaların aynı günündeki veya kişinin sık kullandığı örüntülerden önerilecek. Personel satırları mevcut çizelgeden gelir; sistem çalışan seçmez. Kayıtlı tercihleri mümkün olduğunca karşılayan (tercih çatışması en az olan) örüntüler önce denenir; tercihler karşılanamasa da öneri engellenmez. Onaylı izin ve yasal dinlenme/çakışma kuralları korunur.\nÖneri gerekçeleri (personel · tarih → örüntü; kaynak ve tercih çatışması):\n${rationaleLines.join("\n")}${omittedRationales}\nSaatlik kadro uyarıları: ${planCheck.baseline.staffing} → ${planCheck.proposed.staffing}; yetkinlik kapsamı uyarıları: ${planCheck.baseline.skill_coverage} → ${planCheck.proposed.skill_coverage}; tercih uyarıları: ${planCheck.baseline.preferences} → ${planCheck.proposed.preferences}.${skipped ? `\nAtlanan: ${skipped}.` : ""}\nDevam edilsin mi?`;
   if (!window.confirm(prompt)) return;
-  for (const [row, day, item] of accepted) row.days[day] = item;
+  for (const [row, day, item] of accepted) row.days[day] = copyScheduleItem(item, row.days[day]);
   setScheduleDirty();
   renderSchedule();
   toast(`${accepted.length} hücre için öneri uygulandı${replacedCount ? ` (${replacedCount} dolu hücre değiştirildi)` : ""}. Kontrol edip kaydedin; geri almak için Ctrl+Z.`);
@@ -1831,10 +1872,12 @@ async function suggestWeek() {
 function copyPreviousWeek() {
   if (!state.schedule || state.weekIndex === 0) return;
   const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
-  const activeRows = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id));
   const weeks = weekStarts(state.scheduleMonth);
   const sourceMonday = weeks[state.weekIndex - 1];
   const targetMonday = weeks[state.weekIndex];
+  const sourceWeek = dateKey(sourceMonday), targetWeek = dateKey(targetMonday);
+  const activeRows = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id)
+    && scheduleEntryVisible(entry, sourceWeek));
   const daysToCopy = Array.from({ length: 7 }, (_, offset) => {
     const source = dateKey(localDate(sourceMonday.getFullYear(), sourceMonday.getMonth(), sourceMonday.getDate() + offset));
     const target = dateKey(localDate(targetMonday.getFullYear(), targetMonday.getMonth(), targetMonday.getDate() + offset));
@@ -1846,16 +1889,21 @@ function copyPreviousWeek() {
     toast("Önceki haftada kopyalanacak vardiya veya durum yok.", true);
     return;
   }
+  for (const entry of activeRows) {
+    for (const [source, target] of daysToCopy) {
+      if (scheduleRowForDay(entry, source, false)?.days[source]?.kind === "work" && !scheduleDayAllowed(entry, target)) return;
+    }
+  }
   const targetHasData = activeRows.some((entry) =>
     daysToCopy.some(([, target]) => scheduleRowForDay(entry, target, false)?.days[target]));
   if (targetHasData && !window.confirm("Önceki haftadaki kayıtlar seçili haftanın aynı günlerine kopyalanacak. Hedefteki bu günlerin mevcut kayıtları değiştirilsin mi?")) return;
-  for (const [period, data] of Object.entries(state.neighborSchedules)) {
+  for (const [period, data] of [[state.scheduleMonth, state.schedule], ...Object.entries(state.neighborSchedules)]) {
     for (const section of SECTIONS) {
       const missing = activeRows.filter((entry) => entry.section === section
-        && !data.entries.some((item) => item.employee_id === entry.employee_id && item.section === section)
+        && !data.entries.some((item) => item.employee_id === entry.employee_id && item.section === section && scheduleEntryVisible(item, targetWeek))
         && daysToCopy.some(([source, target]) => target.startsWith(`${period}-`)
           && scheduleRowForDay(entry, source, false)?.days[source])).length;
-      if (data.entries.filter((entry) => entry.section === section).length + missing > SECTION_LIMITS[section]) {
+      if (data.entries.filter((entry) => entry.section === section && scheduleEntryVisible(entry, targetWeek)).length + missing > SECTION_LIMITS[section]) {
         toast(`${period} ${section} bölümünde kopyalama için yeterli boş satır yok.`, true);
         return;
       }
@@ -1866,8 +1914,8 @@ function copyPreviousWeek() {
       const sourceItem = scheduleRowForDay(entry, source, false)?.days[source];
       const owner = scheduleRowForDay(entry, target, Boolean(sourceItem));
       if (!owner) continue;
-      if (sourceItem) owner.days[target] = structuredClone(sourceItem);
-      else delete owner.days[target];
+      if (sourceItem) owner.days[target] = copyScheduleItem(sourceItem, owner.days[target]);
+      else clearScheduleItem(owner, target);
       if (target.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(target.slice(0, 7));
     }
   }
@@ -1905,11 +1953,11 @@ async function saveScheduleTemplate(event) {
   const days = Array.from({ length: 7 }, (_, offset) =>
     dateKey(localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)));
   const activeEmployeeIds = new Set(state.people.filter((person) => person.active).map((person) => person.id));
-  const entries = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id)).map((entry) => {
+  const entries = state.schedule.entries.filter((entry) => activeEmployeeIds.has(entry.employee_id) && scheduleEntryVisible(entry)).map((entry) => {
     const shifts = {};
     days.forEach((day, offset) => {
       const owner = scheduleRowForDay(entry, day, false);
-      if (owner?.days[day]) shifts[String(offset)] = structuredClone(owner.days[day]);
+      if (owner?.days[day]) shifts[String(offset)] = copyScheduleItem(owner.days[day]);
     });
     return {
       employee_id: entry.employee_id,
@@ -1955,9 +2003,9 @@ function applyScheduleTemplate() {
   }
   const missingEmployees = entries.filter((saved) =>
     !state.schedule.entries.some((entry) =>
-      entry.employee_id === saved.employee_id && entry.section === saved.section));
+      entry.employee_id === saved.employee_id && entry.section === saved.section && scheduleEntryVisible(entry)));
   const currentCounts = Object.fromEntries(SECTIONS.map((section) => [
-    section, state.schedule.entries.filter((entry) => entry.section === section).length,
+    section, state.schedule.entries.filter((entry) => entry.section === section && scheduleEntryVisible(entry)).length,
   ]));
   const missingBySection = Object.fromEntries(SECTIONS.map((section) => [
     section, missingEmployees.filter((entry) => entry.section === section).length,
@@ -1979,9 +2027,14 @@ function applyScheduleTemplate() {
   const monday = weeks[state.weekIndex];
   const targetDays = Array.from({ length: 7 }, (_, offset) =>
     dateKey(localDate(monday.getFullYear(), monday.getMonth(), monday.getDate() + offset)));
+  for (const saved of entries) {
+    for (let offset = 0; offset < targetDays.length; offset += 1) {
+      if (saved.days[String(offset)]?.kind === "work" && !scheduleDayAllowed(saved, targetDays[offset])) return;
+    }
+  }
   const targetHasData = entries.some((saved) => {
     const entry = state.schedule.entries.find((item) =>
-      item.employee_id === saved.employee_id && item.section === saved.section);
+      item.employee_id === saved.employee_id && item.section === saved.section && scheduleEntryVisible(item));
     return entry && targetDays.some((day) => scheduleRowForDay(entry, day, false)?.days[day]);
   });
   if (targetHasData && !window.confirm(
@@ -2000,7 +2053,7 @@ function applyScheduleTemplate() {
         return;
       }
       const exists = data.entries.some((entry) =>
-        entry.employee_id === saved.employee_id && entry.section === saved.section);
+        entry.employee_id === saved.employee_id && entry.section === saved.section && scheduleEntryVisible(entry));
       if (!exists) {
         neighborNeeded[period] ||= new Set();
         neighborNeeded[period].add(`${saved.employee_id}:${saved.section}`);
@@ -2010,7 +2063,7 @@ function applyScheduleTemplate() {
   for (const [period, needed] of Object.entries(neighborNeeded)) {
     const data = state.neighborSchedules[period];
     for (const section of SECTIONS) {
-      const used = data.entries.filter((entry) => entry.section === section).length;
+      const used = data.entries.filter((entry) => entry.section === section && scheduleEntryVisible(entry)).length;
       const additional = [...needed].filter((key) => key.endsWith(`:${section}`)).length;
       if (used + additional > SECTION_LIMITS[section]) {
         toast(`${period} ${section} bölümünde şablon için yeterli boş satır yok.`, true);
@@ -2021,7 +2074,7 @@ function applyScheduleTemplate() {
 
   for (const saved of missingEmployees) {
     const usedSlots = new Set(state.schedule.entries
-      .filter((entry) => entry.section === saved.section)
+      .filter((entry) => entry.section === saved.section && scheduleEntryVisible(entry))
       .map((entry) => entry.slot));
     const slot = Array.from({ length: SECTION_LIMITS[saved.section] }, (_, index) => index + 1)
       .find((candidate) => !usedSlots.has(candidate));
@@ -2034,20 +2087,21 @@ function applyScheduleTemplate() {
       employee_id: saved.employee_id,
       section: saved.section,
       slot,
+      weeks: [scheduleWeekKey()],
       days: {},
     });
   }
 
   for (const saved of entries) {
     const row = state.schedule.entries.find((entry) =>
-      entry.employee_id === saved.employee_id && entry.section === saved.section);
+      entry.employee_id === saved.employee_id && entry.section === saved.section && scheduleEntryVisible(entry));
     for (let offset = 0; offset < targetDays.length; offset += 1) {
       const day = targetDays[offset];
       const item = saved.days[String(offset)];
       const owner = scheduleRowForDay(row, day, Boolean(item));
       if (owner) {
-        if (item) owner.days[day] = structuredClone(item);
-        else delete owner.days[day];
+        if (item) owner.days[day] = copyScheduleItem(item, owner.days[day]);
+        else clearScheduleItem(owner, day);
         if (day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(day.slice(0, 7));
       }
     }
@@ -2122,12 +2176,21 @@ function bulkScheduleDraft() {
   }
   const days = Array.from({ length: dayCount }, (_, index) =>
     dateKey(localDate(firstDay.getFullYear(), firstDay.getMonth(), firstDay.getDate() + index)));
-  const missing = employeeIds.filter((employeeId) =>
-    !state.schedule.entries.some((entry) =>
-      entry.employee_id === employeeId && entry.section === section));
-  const sectionCount = state.schedule.entries.filter((entry) => entry.section === section).length;
-  if (sectionCount + missing.length > SECTION_LIMITS[section]) {
-    return { error: `${section} bölümünde seçilen personeller için yeterli boş satır yok.` };
+  const weeks = [...new Set(days.map(scheduleWeekKey))];
+  const missing = employeeIds.filter((employeeId) => weeks.some((week) =>
+    !state.schedule.entries.some((entry) => entry.employee_id === employeeId
+      && entry.section === section && scheduleEntryVisible(entry, week))));
+  for (const week of weeks) {
+    const rows = state.schedule.entries.filter((entry) => entry.section === section && scheduleEntryVisible(entry, week));
+    const additional = employeeIds.filter((id) => !rows.some((entry) => entry.employee_id === id));
+    if (rows.length + additional.length > SECTION_LIMITS[section]) {
+      return { error: `${week} haftasında ${section} bölümünde yeterli boş satır yok.` };
+    }
+  }
+  for (const id of employeeIds) {
+    const person = state.people.find((item) => item.id === id);
+    const invalid = days.find((day) => !schedulePersonAvailable(person, day));
+    if (invalid) return { error: `${person?.name || "Personel"} · ${invalid}: işe giriş/son çalışma günü aralığı dışında.` };
   }
   const uniqueEmployees = new Set(state.schedule.entries.map((entry) => entry.employee_id));
   employeeIds.forEach((employeeId) => uniqueEmployees.add(employeeId));
@@ -2135,9 +2198,8 @@ function bulkScheduleDraft() {
     return { error: `Bir ayda en fazla ${SECTION_SETTINGS.max_personnel} farklı personel çizelgede yer alabilir.` };
   }
   const overwriteCount = employeeIds.reduce((total, employeeId) => {
-    const row = state.schedule.entries.find((entry) =>
-      entry.employee_id === employeeId && entry.section === section);
-    return total + days.filter((day) => row?.days[day]).length;
+    return total + days.filter((day) => state.schedule.entries.some((entry) =>
+      entry.employee_id === employeeId && entry.section === section && entry.days[day])).length;
   }, 0);
   return {
     section, start, end, employeeIds, preset, days, dayCount, missing, overwriteCount,
@@ -2202,28 +2264,12 @@ function applyBulkScheduleAssignment(event) {
     return;
   }
   item.fill_color = preset.color || "#ffffff";
-  for (const employeeId of missing) {
-    const usedSlots = new Set(state.schedule.entries
-      .filter((entry) => entry.section === section)
-      .map((entry) => entry.slot));
-    const slot = Array.from({ length: SECTION_LIMITS[section] }, (_, index) => index + 1)
-      .find((candidate) => !usedSlots.has(candidate));
-    if (!slot) {
-      toast(`${section} bölümünde boş personel satırı kalmadı.`, true);
-      return;
-    }
-    state.schedule.entries.push({
-      row_id: newRowId(),
-      employee_id: employeeId,
-      section,
-      slot,
-      days: {},
-    });
-  }
   for (const employeeId of employeeIds) {
-    const row = state.schedule.entries.find((entry) =>
-      entry.employee_id === employeeId && entry.section === section);
-    for (const day of days) row.days[day] = structuredClone(item);
+    for (const day of days) {
+      const { row, created } = currentScheduleRow({ employee_id: employeeId, section }, scheduleWeekKey(day));
+      if (created) state.schedule.entries.push(row);
+      row.days[day] = copyScheduleItem(item, row.days[day]);
+    }
   }
   setScheduleDirty();
   renderSchedule();
@@ -2558,12 +2604,23 @@ function renderWorkbookTable(
   const merges = mergeMap(template, unmerged);
   const realRowCount = template.rows.length - ghost.rows;
   const realColCount = template.columns.length - ghost.cols;
-  const columns = `<col style="width:35px">${template.columns.map((column) =>
-    `<col style="width:${column.hidden ? 0 : excelWidthPixels(column.width)}px">`).join("")}`;
-  const tableWidth = 35 + template.columns.reduce(
-    (total, column) => total + (column.hidden ? 0 : excelWidthPixels(column.width)),
-    0,
-  );
+  const display = tableDisplaySettings();
+  table.classList.toggle("screen-readable", !state.formatMode);
+  const columnPixels = template.columns.map((column, index) => {
+    if (column.hidden) return 0;
+    let pixels = excelWidthPixels(column.width);
+    const source = colOrigins[index];
+    if (!state.formatMode) {
+      if (source === (kind === "schedule" ? 3 : 2)) pixels = Math.max(pixels, display.name_width);
+      if (kind === "schedule" && source >= 4 && source <= 17) pixels = Math.max(pixels, display.day_width / 2, display.size * 2.9 + 15);
+      if (kind === "attendance" && source >= 3 && source <= 33) pixels = Math.max(pixels, 58);
+      if (kind === "attendance" && source >= 34 && source <= 36) pixels = Math.max(pixels, 132);
+      if (kind === "schedule" && [18, 20, 21, 22].includes(source)) pixels = Math.max(pixels, 80);
+    }
+    return pixels;
+  });
+  const columns = `<col style="width:35px">${columnPixels.map((pixels) => `<col style="width:${pixels}px">`).join("")}`;
+  const tableWidth = 35 + columnPixels.reduce((sum, pixels) => sum + pixels, 0);
   const headers = `<thead><tr class="excel-column-headers"><th class="excel-corner"></th>${template.columns.map((_, index) =>
     `<th scope="col" data-format-column="${index + 1}" data-layout-column="${colPositions[index] ?? ""}"${colInsertionIndexes[index] === null ? "" : ` data-insert-operation-index="${colInsertionIndexes[index]}"`}>${excelColumnName(index + 1)}</th>`).join("")}</tr></thead>`;
   let hiddenRun = 0;
@@ -2578,7 +2635,10 @@ function renderWorkbookTable(
     else hiddenRun = 0;
     return {
       row, rowNumber: rowIndex + 1, sourceRow, hidden, hiddenBefore,
-      height: Math.round(template.rows[rowIndex].height * 96 / 72),
+      height: state.formatMode ? Math.round(template.rows[rowIndex].height * 96 / 72)
+        : kind === "attendance" && sourceRow === 3 ? 44
+          : Math.max(kind === "attendance" && (sourceRow >= 4 && sourceRow <= 24 || sourceRow < 0) ? 64 : 32,
+            Math.round(template.rows[rowIndex].height * 96 / 72)),
     };
   });
   const foregrounds = new Map();
@@ -2635,7 +2695,7 @@ function renderWorkbookTable(
         ? ` tabindex="0" aria-label="${escapeHtml(rendered.shiftLabel || `${rendered.shiftSection} ${rendered.shiftSlot}. sıra ${rendered.shiftDay} vardiya hücresi`)}"`
         : "";
       const html = Object.prototype.hasOwnProperty.call(custom, "text") ? escapeHtml(custom.text) : rendered.html;
-      const content = custom.text_rotation && html
+      const content = !state.formatMode ? html : custom.text_rotation && html
         ? rotatedContent(html, custom.text_rotation)
         : cell.rotation === 90 && html
           ? `<span class="rotated-cell-value">${html}</span>`
@@ -2669,7 +2729,7 @@ function renderWorkbookTable(
   const virtualized = virtualRowIndexes.length > 80;
   const frame = table.closest(".table-frame");
   const savedScrollTop = frame?.scrollTop ?? 0;
-  const zoomScale = Number(settings.zoom) / 100 || 1;
+  const zoomScale = Number(state.formatMode ? settings.zoom : display.zoom[kind]) / 100 || 1;
   const virtualPositionByRow = new Map(virtualRowIndexes.map((rowIndex, index) => [rowIndex, index]));
   const virtualPrefix = [0];
   virtualRowIndexes.forEach((rowIndex) => {
@@ -2688,7 +2748,7 @@ function renderWorkbookTable(
   const spacer = (height) => height > 0
     ? `<tr class="workbook-virtual-spacer" aria-hidden="true"><td colspan="${template.columns.length + 1}" style="height:${height}px;padding:0;border:0;line-height:0;font-size:0;"></td></tr>`
     : "";
-  table.style.zoom = String(settings.zoom / 100);
+  table.style.zoom = String(zoomScale);
   table.style.width = `${tableWidth}px`;
   table.dataset.realRows = String(realRowCount);
   table.dataset.realCols = String(realColCount);
@@ -2812,7 +2872,7 @@ function scheduleRowsByTemplate() {
   for (const section of SECTIONS) {
     const rows = sectionTemplateRows(section);
     const entries = state.schedule.entries
-      .filter((entry) => entry.section === section)
+      .filter((entry) => entry.section === section && scheduleEntryVisible(entry))
       .sort((a, b) => a.employee_id - b.employee_id || a.row_id.localeCompare(b.row_id));
     const taken = new Set();
     for (const entry of entries) {
@@ -2848,6 +2908,7 @@ function scheduleRowsByTemplate() {
 function scheduleAssignmentIndex(entries) {
   const sections = new Map();
   for (const entry of entries) {
+    if (!scheduleEntryVisible(entry)) continue;
     if (!sections.has(entry.section)) sections.set(entry.section, new Map());
     const people = sections.get(entry.section);
     if (!people.has(entry.employee_id)) people.set(entry.employee_id, new Set());
@@ -2863,15 +2924,19 @@ function schedulePersonAssigned(index, section, employeeId, rowId) {
 
 function schedulePersonOption(person, section, rowId, selectedId, assignmentIndex) {
   const alreadyAssigned = schedulePersonAssigned(assignmentIndex, section, person.id, rowId);
-  const disabled = (!person.active && person.id !== selectedId) || alreadyAssigned;
-  const suffix = !person.active ? " · pasif" : alreadyAssigned ? " · çizelgede" : "";
+  const week = scheduleWeekKey();
+  const end = new Date(`${week}T12:00:00`); end.setDate(end.getDate() + 6);
+  const employed = (!person.exit_date || person.exit_date >= week)
+    && (!person.hire_date || person.hire_date <= dateKey(end)) && (person.active || person.exit_date);
+  const disabled = (!employed && person.id !== selectedId) || alreadyAssigned;
+  const suffix = !employed ? " · bu hafta çalışmıyor" : alreadyAssigned ? " · çizelgede" : "";
   return `<option value="${person.id}" ${person.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(person.name + suffix)}</option>`;
 }
 
 function schedulePersonOptions(select, selectedId) {
   const assignmentIndex = scheduleAssignmentIndex(state.schedule?.entries || []);
   return state.people
-    .filter((person) => person.active || person.id === selectedId)
+    .filter((person) => person.active || person.exit_date || person.id === selectedId)
     .map((person) => schedulePersonOption(
       person, select.dataset.section, select.dataset.row || "", selectedId, assignmentIndex,
     )).join("");
@@ -2962,7 +3027,7 @@ const openedExtraSlots = new Set();
 // Rows shown beyond the Excel template: section rows inside their own block plus whole custom-section blocks.
 function visibleExtraSlots() {
   const occupied = new Set((state.schedule?.entries || [])
-    .filter((entry) => Number.isInteger(entry.slot))
+    .filter((entry) => Number.isInteger(entry.slot) && scheduleEntryVisible(entry))
     .map((entry) => `${entry.section}:${entry.slot}`));
   const items = [];
   let chainEnd = 33;
@@ -3024,6 +3089,7 @@ function scheduleSlotForRow(rowNumber) {
 }
 
 function scheduleEntryMatchesFilters(entry, weekDays) {
+  if (!scheduleEntryVisible(entry)) return false;
   const filters = state.scheduleFilters;
   const person = state.people.find((item) => item.id === entry.employee_id);
   if (filters.query && !person?.name.toLocaleLowerCase("tr-TR").includes(filters.query)) return false;
@@ -3114,11 +3180,11 @@ function resolveScheduleTarget(target) {
   }
   if (!target.employeeId) return null;
   const existing = state.schedule.entries.find((entry) =>
-    entry.section === target.section && entry.slot === target.slot);
+    entry.section === target.section && entry.slot === target.slot && scheduleEntryVisible(entry));
   if (existing) return existing.employee_id === target.employeeId ? existing : null;
   if (!addScheduleRow(target.employeeId, target.section, target.slot)) return null;
   return state.schedule.entries.find((entry) =>
-    entry.section === target.section && entry.slot === target.slot) || null;
+    entry.section === target.section && entry.slot === target.slot && scheduleEntryVisible(entry)) || null;
 }
 
 function scheduleKindLabel(item) {
@@ -3288,6 +3354,7 @@ function refreshScheduleAccessibleLabels() {
 
 function renderSchedule() {
   if (!state.schedule) return;
+  if (attendancePreview.open && attendancePreview.week !== state.weekIndex) renderAttendancePreview();
   const weeks = weekStarts(state.scheduleMonth);
   const week = weeks[state.weekIndex] || weeks[0];
   const sourceIndex = state.weekIndex >= 5 ? 1 : state.weekIndex;
@@ -3472,6 +3539,9 @@ function renderSchedule() {
         className: "easy-schedule-date",
       };
     }
+    if ([4, 15, 21].includes(rowNumber) && columnNumber >= 4 && columnNumber <= 16 && columnNumber % 2 === 0) {
+      return { html: weekDays[(columnNumber - 4) / 2].toLocaleDateString("tr-TR", { weekday: "long" }).toLocaleUpperCase("tr-TR") };
+    }
     const totalIndex = { 18: 0, 20: 1, 21: 2, 22: 3 }[columnNumber];
     if (templateSlot && totalIndex !== undefined && rowNumber !== 2 && rowNumber !== 13 && rowNumber !== 19) {
       if (!slot) return { html: "" };
@@ -3491,11 +3561,14 @@ function renderSchedule() {
         "Kalan yıllık izin (gün)",
       ];
       const value = values[totalIndex];
+      const stale = state.schedule.calculationsStale;
       return {
         className: "schedule-total-cell",
-        html: value === undefined || value === null
+        html: (value === undefined || value === null) && !stale
           ? ""
-          : `<span title="${escapeHtml(titles[totalIndex])}">${escapeHtml(formatHours(value))}</span>`,
+          : totalIndex === 0
+            ? `<button type="button" class="schedule-overtime-open" data-schedule-overtime="${escapeHtml(slot.entry.row_id)}" title="${escapeHtml(titles[totalIndex])} · günlük/haftalık manuel düzelt" aria-label="Bu haftanın mesaisini düzenle">${stale ? "Yenile" : `${escapeHtml(formatHours(value))} · Düzenle${state.scheduleDirty ? " *" : ""}`}</button>`
+            : `<span title="${escapeHtml(stale ? "Hesap yenilenemedi; FM düğmesiyle yeniden deneyin." : titles[totalIndex])}">${stale ? "—" : escapeHtml(formatHours(value))}</span>`,
       };
     }
     if (cell.type === "formula") {
@@ -3686,15 +3759,17 @@ async function loadSchedule(weekIndex = 0) {
 
 function scheduleRowForDay(row, day, create) {
   const period = day.slice(0, 7);
-  if (period === state.scheduleMonth) return row;
-  const data = state.neighborSchedules[period];
+  const week = scheduleWeekKey(day);
+  if (period === state.scheduleMonth && scheduleEntryVisible(row, week)) return row;
+  const data = period === state.scheduleMonth ? state.schedule : state.neighborSchedules[period];
   if (!data) {
     toast("Komşu ayın vardiya verisi yüklenemedi.", true);
     return null;
   }
-  let match = data.entries.find((item) => item.employee_id === row.employee_id && item.section === row.section);
+  let match = data.entries.find((item) => item.employee_id === row.employee_id && item.section === row.section
+    && scheduleEntryVisible(item, week));
   if (!match && create) {
-    const sameSection = data.entries.filter((item) => item.section === row.section);
+    const sameSection = data.entries.filter((item) => item.section === row.section && scheduleEntryVisible(item, week));
     if (sameSection.length >= SECTION_LIMITS[row.section]) {
       toast(`${period} ${row.section} bölümünde boş personel satırı yok.`, true);
       return null;
@@ -3705,7 +3780,7 @@ function scheduleRowForDay(row, day, create) {
     // Reserve slots for older records that have not yet been assigned one.
     const free = available.slice(sameSection.filter((item) => !Number.isInteger(item.slot)).length);
     const slot = free.includes(row.slot) ? row.slot : free[0];
-    match = { row_id: newRowId(), employee_id: row.employee_id, section: row.section, slot, days: {} };
+    match = { row_id: newRowId(), employee_id: row.employee_id, section: row.section, slot, days: {}, weeks: [week] };
     data.entries.push(match);
   }
   return match || null;
@@ -3714,10 +3789,12 @@ function scheduleRowForDay(row, day, create) {
 function updateDay(row, day, kind, value, field) {
   const original = state.schedule.entries.find((entry) => entry.row_id === row);
   if (!original) return;
+  if (kind === "work" && !scheduleDayAllowed(original, day)) return;
   const target = scheduleRowForDay(original, day, Boolean(kind));
   if (!target) return;
+  const previous = target.days[day];
   if (kind === "") {
-    delete target.days[day];
+    clearScheduleItem(target, day);
   } else if (kind === "work") {
     const existing = target.days[day] || {};
     target.days[day] = { kind, start: existing.start || "09:00", end: existing.end || "18:00" };
@@ -3726,6 +3803,10 @@ function updateDay(row, day, kind, value, field) {
     target.days[day] = { kind, custom_code: existing.custom_code || "" };
   } else {
     target.days[day] = { kind };
+  }
+  if (target.days[day] && previous && Object.hasOwn(previous, "overtime_hours")) {
+    target.days[day].overtime_hours = previous.overtime_hours;
+    if (previous.overtime_basis) target.days[day].overtime_basis = previous.overtime_basis;
   }
   if (field) target.days[day][field] = value;
   if (day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(day.slice(0, 7));
@@ -3747,17 +3828,25 @@ function handleScheduleChange(event) {
     if (!item) return;
     const field = action === "shift-custom" ? "custom_code" : control.dataset.field;
     if (action === "shift-time") {
+      const label = `${state.people.find((person) => person.id === row.employee_id)?.name || "Personel"} · ${control.dataset.day}`;
       const parsed = parseTimeText(control.value);
       if (!parsed) {
-        toast("Saati 07:00, 0700, 7 veya 24:00 biçiminde yazın.", true);
-        control.value = displayTime(item[field], field === "end");
+        toast(`${label}: saati 07:00, 0700, 7 veya 24:00 biçiminde yazın. Diğer girişler korundu.`, true);
+        control.setAttribute("aria-invalid", "true");
+        control.setCustomValidity("Geçerli saat yazın.");
+        queueAttendancePreview();
         return;
       }
       if (parsed === (field === "start" ? item.end : item.start)) {
-        toast("Giriş ve çıkış saati aynı olamaz.", true);
-        control.value = displayTime(item[field], field === "end");
+        toast(`${label}: giriş ve çıkış saati aynı olamaz.`, true);
+        control.setAttribute("aria-invalid", "true");
+        control.setCustomValidity("Giriş ve çıkış aynı olamaz.");
+        queueAttendancePreview();
         return;
       }
+      if (!scheduleDayAllowed(row, control.dataset.day)) return;
+      control.removeAttribute("aria-invalid");
+      control.setCustomValidity("");
       item[field] = parsed;
       control.value = displayTime(parsed, field === "end");
       if (state.uiSettings.auto_type_color) {
@@ -3780,14 +3869,35 @@ function handleScheduleChange(event) {
       const duplicate = state.schedule.entries.some((entry) =>
         entry.row_id !== row.row_id
         && entry.section === row.section
-        && entry.employee_id === employeeId);
+        && entry.employee_id === employeeId && scheduleEntryVisible(entry));
       if (duplicate) {
         toast("Bu personel aynı bölümde zaten çizelgede.", true);
         renderSchedule();
         return;
       }
-      row.employee_id = employeeId;
-      row.slot = Number(control.dataset.slot);
+      if (row.employee_id === employeeId) return;
+      if (!confirm("Yalnız seçili haftanın personeli değiştirilsin mi? Önceki haftalar korunur. Bu haftanın vardiyaları yeni personele aktarılır; eski kişinin manuel mesai kararı aktarılmaz.")) {
+        renderSchedule();
+        return;
+      }
+      const before = editSnapshot("schedule");
+      const copied = detachScheduleWeek(row);
+      if (copied.some(({ day, item }) => item.kind === "work" && !scheduleDayAllowed({ employee_id: employeeId }, day))) {
+        applyEditSnapshot("schedule", before);
+        return;
+      }
+      if (!addScheduleRow(employeeId, row.section, Number(control.dataset.slot))) {
+        applyEditSnapshot("schedule", before);
+        return;
+      }
+      const replacement = state.schedule.entries.find((entry) => entry.employee_id === employeeId
+        && entry.section === row.section && scheduleEntryVisible(entry));
+      for (const { day, item } of copied) {
+        const owner = scheduleRowForDay(replacement, day, true);
+        if (!owner) { applyEditSnapshot("schedule", before); return; }
+        delete item.overtime_hours; delete item.overtime_basis;
+        owner.days[day] = item;
+      }
       setScheduleDirty();
       renderSchedule();
     }
@@ -3805,38 +3915,16 @@ function handleScheduleChange(event) {
 }
 
 function removeSchedulePerson(rowId) {
-  const row = state.schedule?.entries.find((entry) => entry.row_id === rowId);
-  if (!row) return;
-  const name = state.people.find((person) => person.id === row.employee_id)?.name || "Personel";
-  const filled = Object.keys(row.days || {}).filter((day) => day.startsWith(state.scheduleMonth)).length;
-  const others = state.schedule.entries.filter((entry) =>
-    entry.employee_id === row.employee_id && entry.row_id !== rowId);
-  let message = `${name} ${row.section} bölümünden çıkarılsın mı?`;
-  message += filled ? `\n\nBu satırdaki ${filled} günlük vardiya/izin kaydı da silinecek.` : "";
-  if (others.length) {
-    message += `\n\n${name} bu ay ${others.map((entry) => entry.section).join(", ")} bölümünde de var.`
-      + "\nArdından diğer bölümlerden de çıkarılıp çıkarılmayacağı ayrıca sorulacak.";
-  }
-  if (!window.confirm(message)) return;
-  const removed = new Set([rowId]);
-  const otherFilled = others.reduce((total, entry) =>
-    total + Object.keys(entry.days || {}).filter((day) => day.startsWith(state.scheduleMonth)).length, 0);
-  if (others.length && window.confirm(`${name} diğer bölümlerden de (${others.map((entry) => entry.section).join(", ")}) çıkarılsın mı?${otherFilled ? `\n\nOralardaki ${otherFilled} günlük kayıt da silinecek.` : ""}`)) {
-    others.forEach((entry) => removed.add(entry.row_id));
-  }
-  for (const entry of state.schedule.entries.filter((item) => removed.has(item.row_id))) {
-    openedExtraSlots.delete(`${state.scheduleMonth}:${entry.section}:${entry.slot}`);
-  }
-  state.schedule.entries = state.schedule.entries.filter((entry) => !removed.has(entry.row_id));
-  setScheduleDirty();
-  renderSchedule();
-  toast(removed.size > 1
-    ? `${name} ${removed.size} bölümden çıkarıldı. Kaydetmeyi unutmayın.`
-    : `${name} ${row.section} bölümünden çıkarıldı. Kaydetmeyi unutmayın.`);
+  openSchedulePersonRemoval(rowId);
 }
 
 function handleScheduleClick(event) {
   if (state.formatMode) return;
+  const overtime = event.target.closest("[data-schedule-overtime]");
+  if (overtime) {
+    openScheduleOvertime(overtime.dataset.scheduleOvertime).catch((error) => toast(error.message, true));
+    return;
+  }
   const hourlyDay = event.target.closest("[data-hourly-day]");
   if (hourlyDay) {
     event.preventDefault();
@@ -4208,8 +4296,8 @@ function scheduleCellAction(cell, action) {
   }
   const owner = scheduleRowForDay(row, target.day, action === "paste");
   if (!owner) return;
-  if (action === "paste") owner.days[target.day] = structuredClone(state.scheduleClipboard.item);
-  else delete owner.days[target.day];
+  if (action === "paste") owner.days[target.day] = copyScheduleItem(state.scheduleClipboard.item, owner.days[target.day]);
+  else clearScheduleItem(owner, target.day);
   if (target.day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(target.day.slice(0, 7));
   setScheduleDirty();
   renderSchedule();
@@ -4285,7 +4373,7 @@ function handleScheduleDrop(event) {
 }
 
 function activeAssignments() {
-  return new Set(state.schedule.entries.map((row) => `${row.employee_id}:${row.section}`));
+  return new Set(state.schedule.entries.filter((row) => scheduleEntryVisible(row)).map((row) => `${row.employee_id}:${row.section}`));
 }
 
 function addScheduleRow(employeeId, section, requestedSlot) {
@@ -4295,7 +4383,7 @@ function addScheduleRow(employeeId, section, requestedSlot) {
     return false;
   }
   const sectionRows = sectionTemplateRows(section);
-  const occupied = state.schedule.entries.filter((row) => row.section === section).length;
+  const occupied = state.schedule.entries.filter((row) => row.section === section && scheduleEntryVisible(row)).length;
   if (occupied >= SECTION_LIMITS[section]) {
     toast(`${section} bölümünde en fazla ${SECTION_LIMITS[section]} satır olabilir. Satır sayısını Araçlar › Bölümler ve satırlar'dan artırabilirsiniz.`, true);
     return false;
@@ -4327,6 +4415,7 @@ function addScheduleRow(employeeId, section, requestedSlot) {
     section,
     slot,
     days: {},
+    weeks: [scheduleWeekKey()],
   });
   setScheduleDirty();
   renderSchedule();
@@ -4365,12 +4454,158 @@ function scheduleEntryChanges(baseline, entries) {
   return changes;
 }
 
+// ----- Live attendance preview of the unsaved schedule draft (read-only; never saved) -----
+const attendancePreview = {
+  open: false, timer: 0, sequence: 0, pending: false, week: -1, baseline: null, baselineKey: "", result: null,
+};
+const PREVIEW_WEEKDAYS = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+
+function attendancePreviewDays() {
+  const weeks = weekStarts(state.scheduleMonth);
+  const week = weeks[state.weekIndex] || weeks[0];
+  if (!week) return [];
+  return Array.from({ length: 7 }, (_, index) =>
+    dateKey(localDate(week.getFullYear(), week.getMonth(), week.getDate() + index)))
+    .filter((day) => day.slice(0, 7) === state.scheduleMonth);
+}
+
+function attendancePreviewBaselineKey() {
+  const neighbors = Object.entries(state.neighborSchedules || {})
+    .map(([month, data]) => `${month}:${data?.revision || ""}`).sort().join(",");
+  return `${state.scheduleMonth}|${state.schedule?.revision || ""}|${neighbors}`;
+}
+
+function setAttendancePreviewStatus(text, busy = false) {
+  const panel = el("#schedule-attendance-preview");
+  if (!panel) return;
+  panel.setAttribute("aria-busy", String(busy));
+  panel.classList.toggle("is-stale", busy);
+  el("#attendance-preview-status").textContent = text;
+}
+
+function previewHours(value) {
+  return Number(value || 0).toFixed(2).replace(".", ",");
+}
+
+function renderAttendancePreview() {
+  const table = el("#attendance-preview-table");
+  if (!table || !attendancePreview.open) return;
+  attendancePreview.week = state.weekIndex;
+  const draft = attendancePreview.result;
+  el("#attendance-preview-badge").textContent = state.scheduleDirty ? "Taslak · kaydedilmedi" : "Kayıtlı vardiyayla aynı";
+  el("#attendance-preview-badge").classList.toggle("is-draft", Boolean(state.scheduleDirty));
+  if (!draft) {
+    table.replaceChildren();
+    table.hidden = true;
+    return;
+  }
+  table.hidden = false;
+  const days = attendancePreviewDays();
+  const savedRows = new Map((attendancePreview.baseline?.rows || []).map((row) => [row.employee_id, row]));
+  const head = days.map((day) => {
+    const date = new Date(`${day}T12:00:00`);
+    return `<th scope="col">${PREVIEW_WEEKDAYS[(date.getDay() + 6) % 7]} ${day.slice(8)}</th>`;
+  }).join("");
+  let changed = 0;
+  const cell = (value, saved, text) => {
+    const differs = saved !== undefined && saved !== value;
+    if (differs) changed += 1;
+    return `<td${differs ? ` class="is-changed" title="Kayıtlı puantaj: ${escapeHtml(saved === "" ? "boş" : String(saved))}"` : ""}>${escapeHtml(text)}</td>`;
+  };
+  const body = draft.rows.map((row) => {
+    const saved = savedRows.get(row.employee_id);
+    const codes = days.map((day) => cell(row.codes?.[day] || "", saved ? saved.codes?.[day] || "" : undefined, row.codes?.[day] || "")).join("");
+    const totals = ["worked_hours", "overtime_hours", "night_hours"].map((key) =>
+      cell(previewHours(row[key]), saved ? previewHours(saved[key]) : undefined, previewHours(row[key]))).join("");
+    const label = saved ? "" : ' <span class="attendance-preview-new">yeni</span>';
+    return `<tr><th scope="row">${escapeHtml(row.name)}${label}</th>${codes}${totals}</tr>`;
+  }).join("");
+  const draftIds = new Set(draft.rows.map((row) => row.employee_id));
+  const leaving = [...savedRows.values()].filter((row) => !draftIds.has(row.employee_id)).map((row) => row.name);
+  table.innerHTML = `<thead><tr><th scope="col">Personel</th>${head}<th scope="col">Çalışma (sa)</th><th scope="col">Fazla mesai (sa)</th><th scope="col">Gece (sa)</th></tr></thead>
+    <tbody>${body || `<tr><td colspan="${days.length + 4}">Bu ayın puantajında personel yok.</td></tr>`}</tbody>`;
+  const parts = [`${draft.rows.length} personel`];
+  parts.push(changed ? `${changed} hücre kayıtlı puantajdan farklı` : "kayıtlı puantajla aynı");
+  if (leaving.length) parts.push(`puantajdan çıkacak: ${leaving.join(", ")}`);
+  setAttendancePreviewStatus(attendancePreview.pending ? "Hesaplanıyor…" : parts.join(" · "), attendancePreview.pending);
+}
+
+function queueAttendancePreview(delay = 350) {
+  if (!attendancePreview.open) return;
+  clearTimeout(attendancePreview.timer);
+  attendancePreview.sequence += 1;
+  attendancePreview.pending = true;
+  setAttendancePreviewStatus("Hesaplanıyor…", true);
+  attendancePreview.timer = setTimeout(runAttendancePreview, delay);
+}
+
+async function runAttendancePreview() {
+  if (!attendancePreview.open || !state.schedule) return;
+  const sequence = ++attendancePreview.sequence;
+  const month = state.scheduleMonth;
+  if (el("#schedule-table").querySelector('[aria-invalid="true"]')) {
+    attendancePreview.pending = false;
+    attendancePreview.result = null;
+    renderAttendancePreview();
+    setAttendancePreviewStatus("Tabloda geçersiz bir saat var. Düzeltilene kadar önizleme hesaplanmaz.");
+    return;
+  }
+  const months = { [month]: state.schedule.entries };
+  for (const [period, data] of Object.entries(state.neighborSchedules || {})) {
+    if (Array.isArray(data?.entries)) months[period] = data.entries;
+  }
+  const flags = { vpPreview: true, vpSuppressSaved: true };
+  const baselineKey = attendancePreviewBaselineKey();
+  try {
+    const [draft, baseline] = await Promise.all([
+      request("/api/attendance/preview", { method: "POST", body: JSON.stringify({ month, months }), ...flags }),
+      attendancePreview.baselineKey === baselineKey && attendancePreview.baseline
+        ? attendancePreview.baseline
+        : request(`/api/attendance?month=${encodeURIComponent(month)}`, flags).then((result) => result.attendance),
+    ]);
+    if (sequence !== attendancePreview.sequence || month !== state.scheduleMonth) return;
+    attendancePreview.pending = false;
+    attendancePreview.baseline = baseline;
+    attendancePreview.baselineKey = baselineKey;
+    attendancePreview.result = draft.attendance;
+    renderAttendancePreview();
+  } catch (error) {
+    if (sequence !== attendancePreview.sequence || month !== state.scheduleMonth) return;
+    attendancePreview.pending = false;
+    attendancePreview.result = null;
+    renderAttendancePreview();
+    setAttendancePreviewStatus(`Önizleme hesaplanamadı: ${error.message}`);
+  }
+}
+
+function setAttendancePreviewOpen(open) {
+  attendancePreview.open = open;
+  const panel = el("#schedule-attendance-preview");
+  const toggle = el("#toggle-attendance-preview");
+  if (!panel || !toggle) return;
+  panel.hidden = !open;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.classList.toggle("active", open);
+  if (open) {
+    attendancePreview.baselineKey = "";
+    queueAttendancePreview(0);
+  } else {
+    clearTimeout(attendancePreview.timer);
+    attendancePreview.sequence += 1;
+    attendancePreview.pending = false;
+  }
+}
+
 async function saveSchedule(options = {}) {
   if (!state.scheduleDirty) return;
+  const invalid = el("#schedule-table").querySelector('[aria-invalid="true"]');
+  if (invalid) { invalid.focus(); invalid.reportValidity(); return; }
   if (window.easyAssistant && !options.assistantConfirmed &&
       !(await window.easyAssistant.confirmChanges("schedule"))) return;
   const button = el("#save-schedule");
   button.disabled = true;
+  state.scheduleSaving = true;
+  el("#save-state-label").textContent = "Kaydediliyor…";
   const saveStarted = performance.now();
   try {
     const months = { [state.scheduleMonth]: {
@@ -4410,13 +4645,10 @@ async function saveSchedule(options = {}) {
       ? "Vardiya kaydedildi. Diğer oturumun çakışmayan değişiklikleri korundu."
       : "Vardiya listesi kaydedildi. Puantaj eşitlendi.");
     try {
-      const fresh = await request(`/api/schedule?month=${encodeURIComponent(editingMonth)}`);
-      if (state.scheduleMonth === editingMonth && state.schedule.revision === fresh.revision) {
-        state.schedule.week_totals = fresh.week_totals;
-        state.schedule.source_revisions = fresh.source_revisions;
-        state.schedule.leave_remaining = fresh.leave_remaining;
-      }
-    } catch (_) { /* toplamlar bir sonraki yüklemede yenilenir */ }
+      await refreshScheduleCalculations();
+    } catch (error) {
+      toast(`Vardiya kaydedildi ancak mesai toplamları yenilenemedi: ${error.message}`, true);
+    }
     if (state.view === "attendance") await loadAttendance();
     else renderSchedule();
     if (result.linked_leave_conflicts?.length) {
@@ -4432,6 +4664,7 @@ async function saveSchedule(options = {}) {
     if (error.scheduleConflicts?.length) showScheduleSaveConflicts(error.scheduleConflicts);
     toast(error.message, true);
   } finally {
+    state.scheduleSaving = false;
     window.easyUsability?.recordSave("schedule", saveStarted);
   }
 }
@@ -4655,7 +4888,8 @@ function renderAttendance() {
       const day = byDay.get(dayIndex);
       const fullDate = day ? dateLabel(new Date(`${day}T12:00:00`), "full") : "";
       return {
-        html: day ? dateLabel(new Date(`${day}T12:00:00`), "compact") : "",
+        html: day ? `<span>${day.slice(8)}.${day.slice(5, 7)}<br>${["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"][new Date(`${day}T12:00:00`).getDay()]}</span>` : "",
+        className: "easy-attendance-date",
         title: fullDate,
         ariaLabel: fullDate,
         fillColor: day ? ATTENDANCE_CATEGORY_COLORS[state.attendance.calendar?.[day]] : null,
@@ -4706,11 +4940,18 @@ function renderAttendance() {
         const computed = Number(person.overtime_computed_hours || 0).toFixed(2).replace(".", ",");
         const value = Number(person.overtime_hours || 0);
         const title = manual
-          ? `Elle girildi. Vardiyadan hesaplanan: ${computed} saat. Silerseniz hesaplanan değere döner.`
-          : "Vardiyadan otomatik hesaplandı (günlük sınırı aşan süre). Değiştirmek için yazın.";
+          ? `Manuel karar korunuyor. Otomatik toplam: ${computed} saat. Kutuyu silmek mesaiyi sıfırlar; otomatiğe dönüş ayrı düğmedir.`
+          : "Vardiyadan, uygulanan personel ve dönem mesai kurallarıyla hesaplandı. Değiştirmek için yazın.";
         const explain = `${title}\nÇift tıklayın: gün gün hesap dökümü.`;
         return {
-          html: `<input class="workbook-cell-editor attendance-overtime-editor${manual ? " manual" : ""}" type="text" maxlength="8" inputmode="decimal" aria-label="${escapeHtml(person.name)} fazla mesai saati" title="${escapeHtml(safePersonId ? explain : unsafePersonHint)}" value="${safePersonId && value ? value.toFixed(2).replace(".", ",") : ""}" placeholder="${safePersonId ? "0,00" : "—"}" data-action="attendance-overtime" data-person="${person.employee_id}"${safePersonId ? "" : " disabled"}>`,
+          html: `<input class="workbook-cell-editor attendance-overtime-editor${manual ? " manual" : ""}" type="text" maxlength="8" inputmode="decimal" aria-label="${escapeHtml(person.name)} fazla mesai saati" title="${escapeHtml(safePersonId ? explain : unsafePersonHint)}" value="${safePersonId ? value.toFixed(2).replace(".", ",") : ""}" placeholder="${safePersonId ? "0,00" : "—"}" data-action="attendance-overtime" data-person="${person.employee_id}"${safePersonId ? "" : " disabled"}>
+            ${safePersonId ? `<button type="button" class="overtime-auto-button" data-overtime-auto="${person.employee_id}" title="Aylık düzeltmeyi kaldır; vardiyadaki günlük kararlar varsa korunur">Otomatiğe dön</button>
+            ${person.overtime_monthly_manual && person.overtime_monthly_review
+              ? state.attendance.overtimeConfirmed?.[String(person.employee_id)]
+                ? '<span class="overtime-review">Yeniden onay taslakta · kaydedin</span>'
+                : `<button type="button" class="overtime-auto-button overtime-review" data-overtime-confirm="${person.employee_id}">Kaynak değişti · aynı değeri onayla</button>`
+              : !person.overtime_monthly_manual && person.overtime_review_days?.length
+                ? '<span class="overtime-review">Günlük kaynak değişti · vardiyada kontrol edin</span>' : ""}` : ""}`,
         };
       }
       if (columnNumber === 36) {
@@ -5442,23 +5683,38 @@ function parseBreakRules(text) {
 
 function overtimeExplanation(person) {
   const details = person.overtime_details || {};
-  const days = Object.keys(details).sort();
+  const weekly = !person.daily_limit_hours && Number(state.overtimeSettings?.weekly_limit_hours || 0) > 0;
+  const days = [...new Set([...Object.keys(weekly ? person.overtime_computed_days || {} : details),
+    ...Object.keys(person.overtime_daily_manual || {})])].sort();
   const hours = (value) => Number(value || 0).toFixed(2).replace(".", ",");
   const lines = days.map((day) => {
-    const item = details[day];
-    const parts = [`${day.split("-").reverse().slice(0, 2).join(".")}: çalışma ${hours(item.worked)}`];
-    if (item.break) parts.push(`− mola ${hours(item.break)}`);
-    if (item.holiday) parts.push(`− resmî tatil ${hours(item.holiday)}`);
-    parts.push(`− sınır ${hours(item.limit)} = FM ${hours(item.overtime)}`);
+    const item = details[day] || {};
+    const label = day.split("-").reverse().slice(0, 2).join(".");
+    const parts = weekly
+      ? [`${label}: haftalık aşımın bu güne otomatik payı ${hours(person.overtime_computed_days?.[day])}`]
+      : [`${label}: çalışma ${hours(item.worked)}`];
+    if (!weekly) {
+      if (item.break) parts.push(`− mola ${hours(item.break)}`);
+      if (item.holiday) parts.push(`− resmî tatil ${hours(item.holiday)}`);
+      parts.push(`· sınır ${hours(item.limit)} → FM ${hours(item.overtime)} (en az 0)`);
+    }
+    if (Object.hasOwn(person.overtime_daily_manual || {}, day)) {
+      parts.push(`→ manuel karar ${hours(person.overtime_daily_manual[day])}`);
+    }
+    if (person.overtime_review_days?.includes(day)) parts.push("(kaynak vardiya değişti; kontrol edin)");
     return parts.join(" ");
   });
-  const head = `${person.name} · fazla mesai dökümü (günlük sınır ${hours(person.daily_limit_hours)} sa)`;
-  const total = `Hesaplanan toplam: ${hours(person.overtime_computed_hours)} sa${person.overtime_manual ? ` · puantaja elle yazılan: ${hours(person.overtime_hours)} sa` : ""}`;
+  const head = `${person.name} · fazla mesai dökümü (${weekly
+    ? `haftalık sınır ${hours(state.overtimeSettings.weekly_limit_hours)} sa; haftanın başlangıç ayına yazılır`
+    : person.daily_limit_hours ? `günlük sınır ${hours(person.daily_limit_hours)} sa` : "otomatik mesai hesabı kapalı"})`;
+  const total = `Otomatik toplam: ${hours(person.overtime_computed_hours)} sa · Son karar: ${hours(person.overtime_hours)} sa`
+    + (person.overtime_monthly_manual ? " (aylık manuel düzeltme)" : person.overtime_manual ? " (günlük manuel kararlar dahil)" : "")
+    + (person.overtime_monthly_review ? " · Kaynak değişti; aylık karar korunuyor, kontrol edin." : "");
   const splits = (person.cross_month_shifts || []).map((shift) => {
     const label = (stamp) => `${stamp.slice(0, 10).split("-").reverse().join(".")} ${stamp.slice(11)}`;
     return `${label(shift.start)} → ${label(shift.end)}: ${shift.start.slice(0, 7)} içinde ${shift.before_minutes} dk + ${shift.end.slice(0, 7)} içinde ${shift.after_minutes} dk = ${shift.total_minutes} dk`;
   });
-  return [head, ...(lines.length ? lines : ["Bu ay vardiyadan gelen çalışma yok."]), total,
+  return [head, ...(lines.length ? lines : [weekly ? "Bu dönem için haftalık sınır aşımı yok." : "Bu dönemde günlük hesap ayrıntısı yok."]), total,
     ...(splits.length ? ["", "İki aya yayılan vardiyalar (mola düşülmeden):", ...splits] : [])].join("\n");
 }
 
@@ -5832,8 +6088,9 @@ async function renderAttendancePeriodComparison() {
 
 function applyAttendanceOvertime(person) {
   const manual = state.attendance.overtime?.[String(person.employee_id)];
-  person.overtime_manual = manual !== undefined;
-  const value = manual !== undefined ? Number(manual) : Number(person.overtime_computed_hours || 0);
+  person.overtime_monthly_manual = manual !== undefined;
+  person.overtime_manual = manual !== undefined || Boolean(Object.keys(person.overtime_daily_manual || {}).length);
+  const value = manual !== undefined ? Number(manual) : Number(person.overtime_scheduled_hours ?? person.overtime_computed_hours ?? 0);
   person.overtime_hours = Math.round(value * 100) / 100;
 }
 
@@ -5852,12 +6109,13 @@ function handleAttendanceEdit(event) {
     const raw = control.value.trim();
     const hours = Number(raw.replace(",", "."));
     if (raw && (!/^\d+(?:[.,]\d{0,2})?$/.test(raw) || !Number.isFinite(hours) || hours > 744)) {
-      toast("Fazla mesai saatini 0 ile 744 arasında girin; otomatik hesaba dönmek için kutuyu boşaltın.", true);
+      toast("Fazla mesai saatini 0 ile 744 arasında girin; otomatik hesap için ayrı düğmeyi kullanın.", true);
       renderAttendance();
       return;
     }
-    if (raw) state.attendance.overtime[personId] = Math.round(hours * 100) / 100;
-    else delete state.attendance.overtime[personId];
+    state.attendance.overtime[personId] = raw ? Math.round(hours * 100) / 100 : 0;
+    state.attendance.overtimeConfirmed ||= {};
+    state.attendance.overtimeConfirmed[personId] = true;
     if (person) applyAttendanceOvertime(person);
     setAttendanceDirty();
     renderAttendance();
@@ -5933,6 +6191,8 @@ async function saveAttendance(options = {}) {
       !(await window.easyAssistant.confirmChanges("attendance"))) return;
   const button = el("#save-attendance");
   button.disabled = true;
+  state.attendanceSaving = true;
+  el("#save-state-label").textContent = "Kaydediliyor…";
   const saveStarted = performance.now();
   try {
     const editingMonth = state.attendanceMonth;
@@ -5946,6 +6206,8 @@ async function saveAttendance(options = {}) {
         overrides: state.attendance.overrides,
         deductions: state.attendance.deductions,
         overtime: state.attendance.overtime || {},
+        overtime_confirmed: Object.keys(state.attendance.overtimeConfirmed || {})
+          .filter((id) => Object.hasOwn(state.attendance.overtime || {}, id)),
         ...(window.easyUsability ? { merge_independent: true } : {}),
       }),
     });
@@ -5962,6 +6224,7 @@ async function saveAttendance(options = {}) {
     if (error.attendanceConflicts?.length) showAttendanceSaveConflicts(error.attendanceConflicts);
     toast(error.message, true);
   } finally {
+    state.attendanceSaving = false;
     window.easyUsability?.recordSave("attendance", saveStarted);
   }
 }
@@ -8695,9 +8958,9 @@ function installFormatToolbars() {
           toast("Seçili hücrelerde temizlenecek vardiya yok.", true);
           return;
         }
-        if (!window.confirm(`${targets.length} günlük vardiya veya durum temizlenecek. Devam edilsin mi?`)) return;
+        if (!window.confirm(`${targets.length} günlük vardiya veya durum temizlenecek. Manuel mesai kararları korunur; mesai ekranından ayrıca değiştirilebilir. Devam edilsin mi?`)) return;
         for (const { owner, day } of targets) {
-          delete owner.days[day];
+          clearScheduleItem(owner, day);
           if (day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(day.slice(0, 7));
         }
         setScheduleDirty();
@@ -10161,7 +10424,9 @@ function registerEvents() {
     resetQuickEntryForm();
     state.quickEntryColorDraft = { ...state.workbookSettings.quick_colors };
     renderQuickEntrySettings();
+    renderTableDisplaySettings();
     el("#quick-entry-settings-dialog").showModal();
+    installStickyFormActions(el("#quick-entry-settings-dialog"));
   });
   el("#quick-entry-settings-dialog").addEventListener("close", discardQuickEntryColorDraft);
   el("#quick-entry-form").addEventListener("submit", saveQuickEntry);
@@ -10178,6 +10443,8 @@ function registerEvents() {
   });
   ["#quick-entry-start", "#quick-entry-end", "#quick-entry-shift-type"].forEach((selector) =>
     el(selector).addEventListener("input", updateQuickEntryTypePreview));
+  document.addEventListener("input", autoTimeColon, true);
+  document.addEventListener("change", finishTimeEntry, true);
   ["#quick-entry-start", "#quick-entry-end"].forEach((selector) =>
     el(selector).addEventListener("change", (event) => {
       const parsed = parseTimeText(event.target.value);
@@ -10236,6 +10503,11 @@ function registerEvents() {
   document.addEventListener("keydown", handleGlobalShortcuts);
   el("#user-name-form").addEventListener("submit", saveUserName);
   el("#open-schedule-check").addEventListener("click", () => openPeriodCheck("schedule"));
+  el("#toggle-attendance-preview").addEventListener("click", () => setAttendancePreviewOpen(!attendancePreview.open));
+  el("#close-attendance-preview").addEventListener("click", () => {
+    setAttendancePreviewOpen(false);
+    el("#toggle-attendance-preview").focus();
+  });
   el("#open-attendance-check").addEventListener("click", () => openPeriodCheck("attendance"));
   el("#period-check-content").addEventListener("click", handlePeriodCheckClick);
   el("#schedule-period-check-flow").addEventListener("click", handlePeriodCheckFlowClick);

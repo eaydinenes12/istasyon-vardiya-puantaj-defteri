@@ -15,7 +15,7 @@ const accessEditSelectors = {
   "schedule.write": "#schedule-table, #shift-palette .palette-options, #shift-palette [data-action], #shift-palette [data-free-edit], #open-bulk-schedule-dialog, #copy-previous-week, #copy-previous-month, #suggest-week, #save-schedule, #undo-schedule, #redo-schedule, #open-extra-personnel, #apply-schedule-template, #open-quick-entry-settings, #apply-import, #undo-import, #save-import-profile, #delete-import-profile",
   "attendance.write": "#attendance-table, #save-attendance, #undo-attendance, #redo-attendance, #open-attendance-roster, #attendance-roster-dialog",
 };
-const accessAdminOnlySelectors = "#open-bulk-person-dialog, #add-person-form, #deactivate-person, #activate-person, #delete-person, #schedule-template-form, #delete-schedule-template, #save-overtime-settings, #open-attendance-events";
+const accessAdminOnlySelectors = "#open-bulk-person-dialog, #add-person-form, [data-personnel-add], #deactivate-person, #activate-person, #delete-person, #schedule-template-form, #delete-schedule-template, #save-overtime-settings, #open-attendance-events";
 
 function applyAccessPermissions() {
   document.querySelectorAll(accessAdminOnlySelectors).forEach((node) => {

@@ -23,7 +23,8 @@ import planning
 import forms
 import scheduling
 
-SCHEMA_VERSION = 10
+# Version 11 also guards the week-scoped and manual-overtime JSON record format.
+SCHEMA_VERSION = 11
 
 
 class PersonDeletionChanged(ValueError):
@@ -1576,6 +1577,7 @@ class Store:
             raise ValueError("Kişiye özel günlük sınır 0-24 saat arasında olmalıdır (0 = genel kural).")
         clean["daily_limit_hours"] = round(float(limit), 2)
         clean["break_exempt"] = bool(profile.get("break_exempt", False))
+        self.assert_employment_dates_unlocked(saved_profile, clean)
         profiles = self.employee_profiles()
         profiles[str(employee_id)] = clean
         self._write_setting("employee_profiles", profiles)
@@ -1590,6 +1592,22 @@ class Store:
             {"employee_id": employee_id, **({"changes": changes} if changes else {})},
         )
         return self.employee_profile(employee_id)
+
+    def assert_employment_dates_unlocked(self, before, after) -> None:
+        changed = [key for key in ("hire_date", "exit_date") if before.get(key, "") != after.get(key, "")]
+        if not changed:
+            return
+        affected = []
+        for period in self.locked_periods():
+            if any((profile.get(key) or "")[:7] == period for key in changed for profile in (before, after)):
+                affected.append(period)
+                continue
+            def employed(profile, day):
+                return (profile.get("hire_date") or "0001-01-01") <= day <= (profile.get("exit_date") or "9999-12-31")
+            if any(employed(before, day.isoformat()) != employed(after, day.isoformat())
+                   for day in scheduling.month_dates(period)):
+                affected.append(period)
+        self.assert_periods_unlocked(affected)
 
     def planning_settings(self) -> dict[str, Any]:
         try:
@@ -2806,8 +2824,96 @@ class Store:
             "roster": {key: [int(item) for item in roster.get(key, []) if isinstance(item, int)]
                        for key in ("added", "removed", "order")},
             "overtime": overtime if isinstance(overtime, dict) else {},
+            "overtime_sources": payload.get("overtime_sources", {}) if isinstance(payload, dict) else {},
             "revision": result["revision"],
         }
+
+    def attendance_overtime_source(self, month: str, employee_id: int) -> str:
+        profile = self.employee_profile(employee_id)
+        values = {
+            "entries": [
+                row for period in scheduling.adjacent_months(month)
+                for row in self.schedule_month(period)["entries"] if row["employee_id"] == employee_id
+            ],
+            "rules": self.overtime_settings(month),
+            "profile": {key: profile.get(key) for key in (
+                "daily_limit_hours", "break_exempt", "fixed_pattern", "fixed_start", "fixed_end",
+                "fixed_pattern_changes", "fixed_pattern_exceptions", "hire_date", "exit_date",
+            )},
+        }
+        return hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def _record_schedule_overtime(self, month, before, after):
+        def manual(entries):
+            return {(row["employee_id"], day): (item["overtime_hours"], item.get("overtime_basis"))
+                    for row in entries for day, item in row.get("days", {}).items()
+                    if "overtime_hours" in item}
+        previous = manual(before)
+        confirmed = set()
+        sources = [row for period in scheduling.adjacent_months(month)
+                   for row in (after if period == month else self.schedule_month(period)["entries"])]
+        profiles = self.employee_profiles()
+        rules = self.overtime_settings(month)
+        for row in after:
+            employee_id = row["employee_id"]
+            for day, item in list(row.get("days", {}).items()):
+                key = (employee_id, day)
+                acknowledged = item.pop("overtime_confirmed", False)
+                if acknowledged:
+                    confirmed.add(key)
+                if "overtime_hours" not in item:
+                    if not item.get("kind"):
+                        del row["days"][day]
+                    continue
+                if (acknowledged or not item.get("overtime_basis")
+                        or previous.get(key) != (item["overtime_hours"], item.get("overtime_basis"))):
+                    item["overtime_basis"] = scheduling.overtime_source(
+                        sources, employee_id, day, rules, profiles.get(str(employee_id), {}))
+        current = manual(after)
+        changes = [
+            {"employee_id": key[0], "date": key[1],
+             "before": previous.get(key, (None, None))[0], "after": current.get(key, (None, None))[0],
+             "before_source": previous.get(key, (None, None))[1], "after_source": current.get(key, (None, None))[1],
+             "confirmed": key in confirmed}
+            for key in sorted(previous.keys() | current.keys() | confirmed)
+            if previous.get(key) != current.get(key) or key in confirmed
+        ]
+        if not changes:
+            return
+        affected_periods = {}
+        profiles = self.employee_profiles()
+        for period in scheduling.adjacent_months(month):
+            rules = self.overtime_settings(period)
+            affected = {str(item["employee_id"]) for item in changes
+                        if scheduling.overtime_period(item["date"], rules, profiles.get(str(item["employee_id"]), {})) == period}
+            if affected:
+                affected_periods[period] = affected
+        self.assert_periods_unlocked(affected_periods)
+        replacements = {}
+        for period, affected in affected_periods.items():
+            attendance = self.attendance_month(period)
+            replaced = {key: hours for key, hours in attendance["overtime"].items() if key in affected}
+            if not replaced:
+                continue
+            replacements[period] = replaced
+            stored = self.connection.execute(
+                "SELECT payload,revision FROM attendance_months WHERE period=?", (period,),
+            ).fetchone()
+            self.connection.execute(
+                "INSERT INTO archive_revisions(kind,period,payload,revision,recorded_at) VALUES ('attendance',?,?,?,?)",
+                (period, stored["payload"], stored["revision"], datetime.now(timezone.utc).isoformat()),
+            )
+            payload = json.loads(stored["payload"])
+            payload["overtime"] = {key: hours for key, hours in attendance["overtime"].items() if key not in affected}
+            payload["overtime_sources"] = {
+                key: value for key, value in attendance["overtime_sources"].items() if key not in affected
+            }
+            self.connection.execute("UPDATE attendance_months SET payload=?,revision=? WHERE period=?",
+                                    (json.dumps(payload, ensure_ascii=False), secrets.token_hex(16), period))
+        self.record_change("schedule.overtime", f"{month} manuel mesai kararı kaydedildi", {
+            "month": month, "changes": changes, "replaced_monthly": replacements.get(month, {}),
+            "replaced_monthly_periods": replacements,
+        })
 
     def archive_months(self) -> list[dict[str, Any]]:
         schedules = list(self.connection.execute("SELECT period, payload, revision FROM schedule_months"))
@@ -3203,7 +3309,27 @@ class Store:
                 prepared = linked_leave.prepare_schedule_save(self, month, payload)
                 payload = prepared["entries"]
                 self.linked_leave_conflicts = prepared["conflicts"]
-                operations.validate_schedule_in_transaction(self, month, payload)
+                before_entries = json.loads(row["payload"]) if row else []
+                operations.validate_schedule_in_transaction(self, month, payload, before_entries)
+                self._record_schedule_overtime(month, before_entries, payload)
+            elif table == "attendance_months":
+                previous = self.attendance_month(month)
+                confirmed = set(payload.pop("overtime_confirmed", []))
+                payload["overtime_sources"] = {
+                    key: (previous["overtime_sources"].get(key) if key in previous["overtime"]
+                          and hours == previous["overtime"][key] and key not in confirmed
+                          else self.attendance_overtime_source(month, int(key)))
+                    for key, hours in payload.get("overtime", {}).items()
+                }
+                changes = [
+                    {"employee_id": int(key), "before": previous["overtime"].get(key),
+                     "after": payload.get("overtime", {}).get(key), "confirmed": key in confirmed}
+                    for key in sorted(previous["overtime"].keys() | payload.get("overtime", {}).keys())
+                    if previous["overtime"].get(key) != payload.get("overtime", {}).get(key) or key in confirmed
+                ]
+                if changes:
+                    self.record_change("attendance.overtime", f"{month} aylık manuel mesai kararı kaydedildi",
+                                       {"month": month, "changes": changes})
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             kind = "schedule" if table == "schedule_months" else "attendance"
             if row:
@@ -3282,6 +3408,7 @@ class Store:
                 self.connection.rollback()
                 return None
             months = resolved
+            before_months = {month: self.schedule_month(month)["entries"] for month in months}
             if merged or exact:
                 periods = {period for month in months for period in scheduling.adjacent_months(month)}
                 previous = [entry for period in sorted(periods) for entry in self.schedule_month(period)["entries"]]
@@ -3316,7 +3443,13 @@ class Store:
                     {"month": month, **item} for item in prepared["conflicts"]
                 )
             for month in months:
-                operations.validate_schedule_in_transaction(self, month, self.schedule_month(month)["entries"])
+                saved = self.schedule_month(month)["entries"]
+                operations.validate_schedule_in_transaction(self, month, saved, before_months[month])
+                self._record_schedule_overtime(month, before_months[month], saved)
+                self.connection.execute(
+                    "UPDATE schedule_months SET payload=? WHERE period=?",
+                    (json.dumps(saved, ensure_ascii=False, separators=(",", ":")), month),
+                )
             if merged or exact:
                 combined = [entry for period in sorted(periods) for entry in self.schedule_month(period)["entries"]]
                 controls.assert_no_new_overlaps(previous, combined, {p["id"]: p["name"] for p in self.people()})
@@ -3370,17 +3503,22 @@ class Store:
         overtime: dict[str, float] | None = None,
         *,
         merge_independent: bool = False,
+        overtime_confirmed: list[str] | None = None,
     ) -> str | None:
         if roster is None or overtime is None:
             current = self.attendance_month(month)
             roster = current["roster"] if roster is None else roster
             overtime = current["overtime"] if overtime is None else overtime
+        if overtime_confirmed is not None and (not isinstance(overtime_confirmed, list)
+                or len(overtime_confirmed) > 300 or any(
+                    not isinstance(key, str) or key not in overtime for key in overtime_confirmed)):
+            raise ValueError("Yeniden onaylanan mesai kaydı geçersiz.")
         payload = {"overrides": overrides, "deductions": deductions,
-                   "roster": roster, "overtime": overtime}
+                   "roster": roster, "overtime": overtime, "overtime_confirmed": overtime_confirmed or []}
         self.attendance_merge_conflicts = []
         self.attendance_merged = False
         return self._save_month("attendance_months", month, payload, expected_revision,
-                                merge_attendance_codes=merge_independent)
+                                merge_attendance_codes=merge_independent and not overtime_confirmed)
 
     def attendance_events(self, month_start: str, month_end: str) -> list[dict[str, Any]]:
         return [

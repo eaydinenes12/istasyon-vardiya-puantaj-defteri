@@ -1,11 +1,14 @@
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import tempfile
 import threading
 from datetime import date, timedelta
+from html import unescape
+from io import BytesIO
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -13,6 +16,8 @@ from urllib.parse import urlencode
 
 import access
 import access_services
+import attendance_snapshot
+import mobile_manager
 import mobile_service
 import operations
 import open_shifts
@@ -76,6 +81,15 @@ class MobileServiceTests(unittest.TestCase):
         for attribute in ("Secure", "HttpOnly", "SameSite=Strict"):
             self.assertIn(attribute, header)
         return page, header.split(";")[0], re.search(r'name="csrf" value="([^"]+)', page)[1]
+
+    def manager_form(self, cookie, screen, action):
+        status, page, _ = self.exchange(screen, cookie=cookie)
+        self.assertEqual(status, 200, page)
+        form = re.search(r'<form method="post" action="' + re.escape(action) + r'\?[^"]*">(.*?)</form>', page, re.S)
+        self.assertIsNotNone(form, page)
+        inputs = [dict(re.findall(r'([\w-]+)="([^"]*)"', tag)) for tag in re.findall(r"<input\b[^>]*>", form[1])]
+        fields = {item["name"]: unescape(item.get("value", "")) for item in inputs if "name" in item}
+        return fields, page
 
     def test_browser_manager_login_sends_same_origin_without_manual_headers(self):
         import ipaddress
@@ -142,6 +156,7 @@ class MobileServiceTests(unittest.TestCase):
                           catch { return false; }
                         }"""))
                         self.assertFalse(cross_origin)
+                        self._check_browser_manager_workflow(page, browser_context, service.origin)
                         with service.guard:
                             service.sessions.clear()
                         with page.expect_response(lambda response: response.url == service.origin + "/session",
@@ -167,6 +182,225 @@ class MobileServiceTests(unittest.TestCase):
         for origin in ("null", "https://other.invalid"):
             self.assertEqual(self.exchange("/admin-login", {"username": "test-admin", "password": self.password},
                                            origin=origin)[0], 403)
+
+    def _check_browser_manager_workflow(self, page, browser_context, origin):
+        from server import create_server
+        from openpyxl import load_workbook
+        desktop = create_server(self.path, Path(__file__).resolve().parents[1] / "web")
+        worker = threading.Thread(target=desktop.serve_forever, daemon=True)
+        worker.start()
+        connection = http.client.HTTPConnection("127.0.0.1", desktop.server_port, timeout=10)
+        try:
+            connection.request("POST", "/api/auth/login",
+                               json.dumps({"username": "test-admin", "password": self.password}),
+                               {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(response.status, 200)
+            cookie = response.getheader("Set-Cookie").split(";")[0]
+
+            def desktop_attendance():
+                connection.request("GET", "/api/attendance?month=2026-10", headers={"Cookie": cookie})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())["attendance"]
+
+            before = desktop_attendance()
+            self.assertEqual(next(r for r in before["rows"] if r["employee_id"] == self.employee_id)["worked_hours"], 8)
+            page.set_viewport_size({"width": 360, "height": 800})
+            page.goto(origin + "/manager/schedule?month=2026-10&week=2")
+            cell = page.locator(f'tr[data-person="{self.employee_id}"] td[data-day="{self.day}"]')
+            cell.locator("summary").click()
+            cell.locator('input[name="start"]').fill("09:00")
+            with page.expect_response(lambda r: "/manager/schedule-cell?" in r.url) as saved:
+                cell.get_by_role("button", name="Günü kaydet").click()
+            self.assertEqual(saved.value.status, 303)
+            page.get_by_role("status").filter(has_text="Vardiya kaydedildi").wait_for()
+            after = desktop_attendance()
+            self.assertEqual(next(r for r in after["rows"] if r["employee_id"] == self.employee_id)["worked_hours"], 7)
+            page.goto(origin + "/manager/attendance?month=2026-10")
+            for expected in after["rows"]:
+                row = page.locator(f'tr[data-person="{expected["employee_id"]}"]')
+                actual = {cell.get_attribute("data-day"): cell.get_attribute("data-code")
+                          for cell in row.locator("td[data-day]").all()}
+                self.assertEqual(actual, {day: expected["codes"].get(day, "") for day in after["dates"]})
+                for key in ("worked_hours", "overtime_hours", "night_hours", "ubgt_hours"):
+                    self.assertEqual(float(row.locator(f'[data-total="{key}"]').inner_text()), expected[key])
+            with page.expect_download() as downloaded:
+                page.get_by_role("link", name="Puantaj Excel dosyasını indir").click()
+            with open(downloaded.value.path(), "rb") as stream:
+                exported = load_workbook(stream).active
+            self.assertIn("Mobil Deneme", str(list(exported.values)))
+            page.goto(origin + "/manager/publish?month=2026-10")
+            page.get_by_role("checkbox").check()
+            with page.expect_response(lambda r: "/manager/publish-plan?" in r.url) as published:
+                page.get_by_role("button", name="Onaylanan planı yayımla").click()
+            self.assertEqual(published.value.status, 303)
+            with Store(self.path) as store:
+                self.assertEqual(store._setting("published_plans", {})[self.month]["entries"][0]["days"][self.day]["start"], "09:00")
+            page.goto(origin + "/manager/templates?month=2026-10&kind=attendance")
+            page.locator('select[name="orientation"]').select_option("portrait")
+            with page.expect_response(lambda r: "/manager/template-print?" in r.url) as printed:
+                page.get_by_role("button", name="Genel şablonun baskı ayarlarını kaydet").click()
+            self.assertEqual(printed.value.status, 303)
+            page.get_by_role("status").filter(has_text="baskı ayarları kaydedildi").wait_for()
+            self.assertIn("kind=attendance", page.url)
+            with page.expect_download() as template_download:
+                page.get_by_role("link", name="Excel şablonunu indir", exact=True).click()
+            with open(template_download.value.path(), "rb") as stream:
+                book = load_workbook(stream)
+                self.assertEqual(book.active.page_setup.orientation, "portrait")
+                book.close()
+            artifacts = os.environ.get("VARDIYA_TEST_ARTIFACT_DIR")
+            for label, size in (("phone", {"width": 360, "height": 800}), ("tablet", {"width": 1280, "height": 800})):
+                page.set_viewport_size(size)
+                for path in mobile_manager.PAGES:
+                    page.goto(origin + path + "?month=2026-10&week=2")
+                    self.assertEqual(page.get_by_role("heading", level=1).inner_text(), mobile_manager.PAGES[path])
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                    heights = page.locator("input:not([type=checkbox]):visible, select:visible, button:visible, summary:visible, .check-label:visible").evaluate_all(
+                        "nodes => nodes.map(node => node.getBoundingClientRect().height)")
+                    self.assertTrue(all(height >= 48 for height in heights))
+                    if artifacts:
+                        page.screenshot(path=str(Path(artifacts) / f'manager-{label}-{path.rsplit("/", 1)[1]}.png'),
+                                        full_page=True)
+            page.goto(origin + "/manager/attendance?month=2026-10")
+            page.set_viewport_size({"width": 360, "height": 800})
+            page.evaluate("document.documentElement.style.fontSize='24px';document.body.style.fontSize='24px'")
+            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        finally:
+            connection.close()
+            desktop.shutdown()
+            desktop.server_close()
+            worker.join(timeout=3)
+
+    def test_manager_publish_rechecks_source_previous_publication_and_employee_view(self):
+        _, admin, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        _, employee, employee_csrf = self.login("/employee-login", {"code": self.token})
+        fields, _ = self.manager_form(admin, "/manager/publish?month=" + self.month, "/manager/publish-plan")
+        edit = {"csrf": csrf, "day": self.day, "row_id": "mobile-first", "revision": self.revision,
+                "kind": "work", "start": "09:00", "end": "16:00", "custom_code": ""}
+        self.assertEqual(self.exchange("/manager/schedule-cell", edit, admin)[0], 303)
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin)[0], 400)
+        fields, page = self.manager_form(admin, "/manager/publish?month=" + self.month, "/manager/publish-plan")
+        self.assertIn("09:00", page)
+        self.assertEqual(self.exchange("/manager/publish-plan", {**fields, "csrf": employee_csrf}, employee)[0], 400)
+        self.assertEqual(self.exchange("/manager/publish-plan", {**fields, "csrf": "wrong"}, admin)[0], 403)
+        self.assertEqual(self.exchange("/manager/publish-plan", {**fields, "confirm": ""}, admin)[0], 400)
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin, origin="https://other.invalid")[0], 403)
+        with Store(self.path) as store:
+            operations.publish_in_transaction(store, self.month, store.schedule_month(self.month)["revision"])
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin)[0], 400)
+        fields, _ = self.manager_form(admin, "/manager/publish?month=" + self.month, "/manager/publish-plan")
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin)[0], 303)
+        self.assertIn("09:00", self.exchange("/", cookie=employee)[1])
+        with Store(self.path) as store:
+            self.assertEqual(store._setting("published_plans", {})[self.month]["source_revision"], fields["revision"])
+
+    def test_manager_publish_requires_current_explicit_retention(self):
+        _, admin, _ = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        plans = {f"{year}-{month:02d}": {"at": f"{year}-{month:02d}-01T00:00:00+00:00", "entries": []}
+                 for year in (2024, 2025) for month in range(1, 13)}
+        with Store(self.path) as store, store.connection:
+            store._write_setting("published_plans", plans)
+        fields, page = self.manager_form(admin, "/manager/publish?month=" + self.month, "/manager/publish-plan")
+        self.assertIn("2024-01", page)
+        self.assertEqual(self.exchange("/manager/publish-plan", {**fields, "retention": "null"}, admin)[0], 400)
+        with Store(self.path) as store, store.connection:
+            plans["2024-02"]["at"] = "2025-02-01T00:00:00+00:00"
+            store._write_setting("published_plans", plans)
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin)[0], 400)
+        fields, _ = self.manager_form(admin, "/manager/publish?month=" + self.month, "/manager/publish-plan")
+        self.assertEqual(self.exchange("/manager/publish-plan", fields, admin)[0], 303)
+        with Store(self.path) as store:
+            saved = store._setting("published_plans", {})
+            self.assertEqual(len(saved), 24)
+            self.assertNotIn("2024-01", saved)
+            self.assertIn(self.month, saved)
+            self.assertEqual(store.schedule_month(self.month)["revision"], self.revision)
+
+    def test_manager_archive_compares_records_and_requires_fresh_confirmed_lock(self):
+        _, admin, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        edit = {"csrf": csrf, "day": self.day, "row_id": "mobile-first", "revision": self.revision,
+                "kind": "work", "start": "09:00", "end": "16:00", "custom_code": ""}
+        self.assertEqual(self.exchange("/manager/schedule-cell", edit, admin)[0], 303)
+        route = f"/manager/archive?month={self.month}&kind=schedule&revision={self.revision}"
+        fields, page = self.manager_form(admin, route, "/manager/period-lock")
+        self.assertIn("09:00", page)
+        self.assertIn("08:00", page)
+        self.assertIn("Tam kayıt ayrıntısı", page)
+        self.assertEqual(self.exchange("/manager/period-lock", {**fields, "confirm": ""}, admin)[0], 400)
+        self.assertEqual(self.exchange("/manager/period-lock", fields, admin)[0], 303)
+        self.assertEqual(self.exchange("/manager/period-lock", fields, admin)[0], 400)
+        with Store(self.path) as store:
+            self.assertIn(self.month, store.locked_periods())
+            edit["revision"] = store.schedule_month(self.month)["revision"]
+        self.assertEqual(self.exchange("/manager/schedule-cell", edit, admin)[0], 400)
+        fields, _ = self.manager_form(admin, "/manager/archive?month=" + self.month, "/manager/period-lock")
+        fields["reason"] = ""
+        self.assertEqual(self.exchange("/manager/period-lock", fields, admin)[0], 400)
+        self.assertEqual(self.exchange("/manager/period-lock", {**fields, "reason": "Sentetik kontrol"}, admin)[0], 303)
+        with Store(self.path) as store:
+            self.assertNotIn(self.month, store.locked_periods())
+
+    def test_manager_template_settings_preserve_other_settings_and_reject_stale_write(self):
+        from openpyxl import load_workbook
+        _, admin, _ = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        with Store(self.path) as store:
+            settings = store.workbook_settings()
+            settings["sheets"]["schedule:template:4"] = {
+                "cells": {}, "hide_notes": False, "zoom": 55, "page_setup": {"header_text": "Sentetik başlık"}}
+            settings["sheets"][f"schedule:{self.month}:4"] = {
+                "cells": {}, "hide_notes": False, "zoom": 55, "page_setup": {"orientation": "landscape"}}
+            store.save_workbook_settings(settings)
+        fields, page = self.manager_form(admin, "/manager/templates?month=2027-02&week=4", "/manager/template-print")
+        self.assertIn("Genel şablon", page)
+        fields.update(orientation="portrait", paper="A5", fit_width="1", fit_height="0")
+        self.assertEqual(self.exchange("/manager/template-print", fields, admin)[0], 303)
+        self.assertEqual(self.exchange("/manager/template-print", fields, admin)[0], 400)
+        with Store(self.path) as store:
+            saved = store.workbook_settings()["sheets"]
+            self.assertEqual(saved[f"schedule:{self.month}:4"], settings["sheets"][f"schedule:{self.month}:4"])
+            self.assertEqual(saved["schedule:template:4"]["page_setup"]["header_text"], "Sentetik başlık")
+            data, _ = mobile_manager.template_excel(store, "schedule", "2027-02", 4)
+        book = load_workbook(BytesIO(data))
+        self.addCleanup(book.close)
+        self.assertEqual(book.active.page_setup.orientation, "portrait")
+        self.assertEqual(book.active.page_setup.paperSize, 11)
+        self.assertEqual(book.active.page_setup.fitToWidth, 1)
+        self.assertEqual(book.active.page_setup.fitToHeight, 0)
+
+    def test_manager_new_actions_recheck_authorization_and_fail_on_backup_error(self):
+        original_session = mobile_service.MobileHandler._session
+        with Store(self.path) as store:
+            store.save_user("backup-admin", self.password, "admin")
+        for screen, action in (("publish", "publish-plan"), ("archive", "period-lock"), ("templates", "template-print")):
+            with self.subTest(action=action):
+                with Store(self.path) as store:
+                    store.save_user("test-admin", self.password, "admin")
+                _, admin, _ = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+                fields, _ = self.manager_form(admin, f"/manager/{screen}?month={self.month}", "/manager/" + action)
+                if action == "period-lock":
+                    fields["reason"] = "Sentetik deneme"
+                if action == "template-print":
+                    fields.update(orientation="portrait", paper="A4", fit_width="1", fit_height="1")
+                with patch.object(Store, "_backup_before_change", side_effect=OSError("synthetic backup failure")):
+                    with self.assertLogs("mobile_service", level="ERROR"):
+                        self.assertEqual(self.exchange("/manager/" + action, fields, admin)[0], 503)
+
+                def revoke(handler, store):
+                    result = original_session(handler, store)
+                    store.save_user("test-admin", self.password, "viewer")
+                    return result
+
+                with patch.object(mobile_service.MobileHandler, "_session", revoke):
+                    self.assertEqual(self.exchange("/manager/" + action, fields, admin)[0], 400)
+                with Store(self.path) as store:
+                    self.assertEqual(next(user for user in store._user_records() if user["username"] == "test-admin")["role"], "viewer")
+                    self.assertEqual(store.schedule_month(self.month)["revision"], self.revision)
+                    self.assertNotIn(self.month, store.locked_periods())
+                    self.assertNotEqual(store.workbook_settings().get("sheets", {}).get("schedule:template:0", {})
+                                        .get("page_setup", {}).get("orientation"), "portrait")
 
     def test_manager_login_does_not_inherit_changed_account(self):
         _, old_cookie, _ = self.login("/admin-login", {"username": "test-admin", "password": self.password})
@@ -635,7 +869,7 @@ class MobileServiceTests(unittest.TestCase):
         _, cookie, csrf = self.login("/admin-login?mode=tablet", {"username": "test-admin", "password": self.password})
         status, page, _ = self.exchange(f"/?mode=tablet&day={self.day}", cookie=cookie)
         self.assertEqual(status, 200)
-        self.assertIn('body class="tablet"', page)
+        self.assertIn('body class="tablet manager"', page)
         fields = {"csrf": csrf, "day": self.day, "row_id": "mobile-first",
                   "revision": self.revision, "start": "09:00", "end": "16:00"}
         self.assertEqual(self.exchange("/edit", {**fields, "csrf": "wrong"}, cookie)[0], 403)
@@ -650,6 +884,171 @@ class MobileServiceTests(unittest.TestCase):
             current = store.schedule_month(self.month)["revision"]
             store.set_period_locked(self.month, True)
         self.assertEqual(self.exchange("/edit", {**fields, "revision": current}, cookie)[0], 400)
+
+    def test_weekly_cell_and_monthly_attendance_share_desktop_results(self):
+        from server import ScheduleRequestHandler
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        path = "/manager/schedule?month=2026-10&week=2"
+        status, page, _ = self.exchange(path, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn('data-day="2026-10-12"', page)
+        self.assertIn("08:00–16:00", page)
+        fields = {"csrf": csrf, "day": self.day, "row_id": "mobile-first", "revision": self.revision,
+                  "kind": "work", "start": "09:00", "end": "16:00", "custom_code": ""}
+        status, _, _ = self.exchange("/manager/schedule-cell?month=2026-10&week=2", fields, cookie)
+        self.assertEqual(status, 303)
+        with Store(self.path) as store:
+            desktop = ScheduleRequestHandler._attendance_for(None, store, self.month)[0]
+            mobile = attendance_snapshot.calculate(store, self.month)[0]
+            self.assertEqual(desktop, mobile)
+            row = next(r for r in desktop["rows"] if r["employee_id"] == self.employee_id)
+            self.assertEqual(row["worked_hours"], 7)
+            self.assertEqual(row["codes"][self.day], "X")
+            self.assertEqual(store._setting("published_plans", {})[self.month]["entries"][0]["days"][self.day]["start"],
+                             "08:00")
+            revision = store.schedule_month(self.month)["revision"]
+        status, page, _ = self.exchange("/manager/attendance?month=2026-10", cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertIn('data-total="worked_hours">7.0</td>', page)
+        self.assertIn('data-day="2026-10-12" data-code="X"', page)
+        self.assertEqual(self.exchange("/manager/schedule-cell", fields, cookie)[0], 400)
+        fields.update(day="2026-10-13", revision=revision, kind="sick_leave", start="", end="")
+        self.assertEqual(self.exchange("/manager/schedule-cell", fields, cookie)[0], 303)
+        with Store(self.path) as store:
+            row = next(r for r in attendance_snapshot.calculate(store, self.month)[0]["rows"]
+                       if r["employee_id"] == self.employee_id)
+            self.assertEqual(row["codes"]["2026-10-13"], "R")
+            self.assertEqual(row["worked_hours"], 7)
+
+    def test_manager_cells_keep_authorization_backups_locks_and_overlaps(self):
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        _, employee_cookie, employee_csrf = self.login("/employee-login", {"code": self.token})
+        fields = {"csrf": csrf, "day": self.day, "row_id": "mobile-first", "revision": self.revision,
+                  "kind": "work", "start": "09:00", "end": "16:00", "custom_code": ""}
+        route = "/manager/schedule-cell"
+        for path in (*mobile_manager.PAGES, mobile_manager.EXPORT):
+            self.assertEqual(self.exchange(path + "?month=2026-10")[0], 403)
+            self.assertEqual(self.exchange(path + "?month=2026-10", cookie=employee_cookie)[0], 403)
+        self.assertEqual(self.exchange(route, {**fields, "csrf": employee_csrf}, employee_cookie)[0], 400)
+        self.assertEqual(self.exchange(route, {**fields, "csrf": "wrong"}, cookie)[0], 403)
+        self.assertEqual(self.exchange(route, fields, cookie, origin="https://other.invalid")[0], 403)
+        with patch.object(Store, "_backup_before_change", side_effect=OSError("synthetic backup failure")):
+            with self.assertLogs("mobile_service", level="ERROR"):
+                self.assertEqual(self.exchange(route, fields, cookie)[0], 503)
+        with Store(self.path) as store:
+            self.assertEqual(store.schedule_month(self.month)["revision"], self.revision)
+            store.set_period_locked(self.month, True)
+        self.assertEqual(self.exchange(route, fields, cookie)[0], 400)
+        with Store(self.path) as store:
+            store.set_period_locked(self.month, False)
+            data = store.schedule_month(self.month)
+            data["entries"].append({"row_id": "other-section", "employee_id": self.employee_id,
+                                    "section": "TEMİZLİK",
+                                    "days": {self.day: {"kind": "work", "start": "16:00", "end": "18:00"}}})
+            fields["revision"] = store.save_schedule_month(self.month, data["entries"], data["revision"])
+        self.assertEqual(self.exchange(route, {**fields, "end": "17:00"}, cookie)[0], 400)
+        original = Store._backup_before_change
+
+        def revoke_during_backup(store):
+            original(store)
+            store.save_user("backup-admin", self.password, "admin")
+            store.save_user("test-admin", "", "viewer")
+
+        with patch.object(Store, "_backup_before_change", revoke_during_backup):
+            self.assertEqual(self.exchange(route, fields, cookie)[0], 400)
+        with Store(self.path) as store:
+            self.assertEqual(store.schedule_month(self.month)["revision"], fields["revision"])
+        self.assertEqual(self.exchange("/manager/attendance?month=2026-10", cookie=cookie)[0], 403)
+
+    def test_attendance_override_is_atomic_and_excel_preserves_template(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        with Store(self.path) as store:
+            original = store.attendance_month(self.month)
+        fields = {"csrf": csrf, "day": self.day, "employee_id": self.employee_id,
+                  "revision": original["revision"], "code": "R", "action": "save"}
+        route = "/manager/attendance-cell"
+        self.assertEqual(self.exchange(route, fields, cookie)[0], 303)
+        with Store(self.path) as store:
+            saved = store.attendance_month(self.month)
+            self.assertEqual(saved["overrides"][self.day][str(self.employee_id)], "R")
+            self.assertEqual(saved["deductions"], original["deductions"])
+            result = attendance_snapshot.calculate(store, self.month)[0]
+            content, filename = mobile_manager.attendance_excel(store, self.month)
+            self.assertEqual(filename, "PUANTAJ_2026-10.xlsx")
+            with tempfile.TemporaryDirectory() as folder:
+                reference = Path(folder) / "desktop.xlsx"
+                scheduling.export_attendance_xlsx(reference, self.month, result,
+                    scheduling.repair_workbook_settings(store.workbook_settings()))
+                expected = load_workbook(reference).active
+            actual = load_workbook(BytesIO(content)).active
+            self.assertEqual(list(actual.values), list(expected.values))
+            self.assertEqual(str(actual.page_setup), str(expected.page_setup))
+        self.assertEqual(self.exchange(route, fields, cookie)[0], 400)
+        self.assertEqual(self.exchange(route, {**fields, "revision": saved["revision"], "action": "automatic"}, cookie)[0], 303)
+        with Store(self.path) as store:
+            self.assertNotIn(self.day, store.attendance_month(self.month)["overrides"])
+
+    def test_mobile_overnight_change_cannot_enter_a_locked_next_month(self):
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        with Store(self.path) as store:
+            store.set_period_locked("2026-11", True)
+        fields = {"csrf": csrf, "day": "2026-10-31", "row_id": "mobile-first", "revision": self.revision,
+                  "kind": "work", "start": "22:00", "end": "06:00", "custom_code": ""}
+        self.assertEqual(self.exchange("/manager/schedule-cell", fields, cookie)[0], 400)
+        with Store(self.path) as store:
+            self.assertEqual(store.schedule_month(self.month)["revision"], self.revision)
+
+    def test_mobile_task_checklist_requires_current_state_and_receipt(self):
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        with Store(self.path) as store:
+            note = store.add_handover_note({
+                "kind": "task", "date": self.day, "section": "MARKET", "shift": "Sabah",
+                "assignee_id": self.employee_id, "due_date": self.day, "text": "Kontrol",
+                "checklist": ["Sentetik adım"],
+            })
+        fields = {"csrf": csrf, "id": note["id"]}
+        route = "/manager/task-state"
+        self.assertEqual(self.exchange(route, {**fields, "action": "claimed"}, cookie)[0], 303)
+        self.assertEqual(self.exchange(route, {**fields, "action": "completed"}, cookie)[0], 400)
+        step = {**fields, "action": "check", "index": "0", "expected": "0"}
+        self.assertEqual(self.exchange(route, step, cookie)[0], 303)
+        self.assertEqual(self.exchange(route, step, cookie)[0], 400)
+        self.assertEqual(self.exchange(route, {**fields, "action": "completed"}, cookie)[0], 400)
+        self.assertEqual(self.exchange(route, {**fields, "action": "receive"}, cookie)[0], 303)
+        self.assertEqual(self.exchange(route, {**fields, "action": "completed"}, cookie)[0], 303)
+        with Store(self.path) as store:
+            saved = store.handover_notes()[0]
+            self.assertEqual(saved["status"], "completed")
+            self.assertEqual(saved["received_by"], "test-admin")
+
+    def test_manager_add_person_schedule_row_and_task_state_use_domain_rules(self):
+        _, cookie, csrf = self.login("/admin-login", {"username": "test-admin", "password": self.password})
+        self.assertEqual(self.exchange("/manager/people-add", {"csrf": csrf, "name": "Yeni Sentetik"}, cookie)[0], 303)
+        with Store(self.path) as store:
+            person = next(p for p in store.people() if p["name"] == "Yeni Sentetik")
+        row = {"csrf": csrf, "month": self.month, "revision": self.revision,
+               "employee_id": person["id"], "section": "MARKET"}
+        self.assertEqual(self.exchange("/manager/schedule-row", row, cookie)[0], 303)
+        with Store(self.path) as store:
+            saved = store.schedule_month(self.month)
+            self.assertIn(person["id"], [e["employee_id"] for e in saved["entries"]])
+        task = {"csrf": csrf, "date": self.day, "section": "MARKET", "shift": "Sabah",
+                "assignee_id": person["id"], "due_date": self.day, "text": "Sentetik raf kontrolü"}
+        self.assertEqual(self.exchange("/manager/task-add", task, cookie)[0], 303)
+        with Store(self.path) as store:
+            note = store.handover_notes()[0]
+        state = {"csrf": csrf, "id": note["id"], "action": "completed"}
+        self.assertEqual(self.exchange("/manager/task-state", state, cookie)[0], 400)
+        self.assertEqual(self.exchange("/manager/task-state", {**state, "action": "claimed"}, cookie)[0], 303)
+        self.assertEqual(self.exchange("/manager/task-state", state, cookie)[0], 303)
+        with Store(self.path) as store:
+            self.assertEqual(store.handover_notes()[0]["status"], "completed")
+        for path in ("/manager/people", "/manager/tasks"):
+            status, page, _ = self.exchange(path + "?month=2026-10", cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertIn("Yeni Sentetik", page)
 
     def test_manager_client_is_admin_only_and_preserves_mode_through_logout(self):
         status, page, _ = self.exchange("/?mode=tablet&client=manager")

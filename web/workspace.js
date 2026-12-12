@@ -747,6 +747,23 @@ function wsOfferSample() {
   document.body.append(box);
 }
 
+// The offer is only for an empty list; once a person is added from any screen it no longer applies.
+function wsRetireSampleOffer() {
+  const box = document.getElementById("ws-sample-offer");
+  if (!box || !state.people.length) return;
+  box.remove();
+  document.dispatchEvent(new Event("vp-sample-offer-dismissed"));
+}
+
+if (typeof window.loadPeople === "function") {
+  const wsLoadPeople = window.loadPeople;
+  window.loadPeople = async function loadPeopleAndRetireSampleOffer(...args) {
+    const result = await wsLoadPeople.apply(this, args);
+    wsRetireSampleOffer();
+    return result;
+  };
+}
+
 /* ---------- Şubeler (55) ---------- */
 
 async function openBranches() {

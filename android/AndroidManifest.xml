@@ -6,7 +6,9 @@
     <application android:label="Vardiya Yönetici" android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false"
         android:networkSecurityConfig="@xml/network_security">
-        <activity android:name=".MainActivity" android:label="Vardiya Yönetici" android:exported="true">
+        <activity android:name=".MainActivity" android:label="Vardiya Yönetici" android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|fontScale"
+            android:windowSoftInputMode="adjustResize" android:enableOnBackInvokedCallback="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

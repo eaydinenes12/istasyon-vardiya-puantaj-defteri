@@ -204,6 +204,7 @@
           <button class="icon-button" id="redo-schedule" type="button" aria-label="Vardiya değişikliğini yinele" title="Yinele" disabled>↷</button>
           <span class="history-action-description" id="schedule-history-action" role="status" aria-live="polite"></span>
           <button class="button button-light" id="open-schedule-check" type="button" aria-haspopup="dialog">Dönem kontrolü</button>
+          <button class="button button-light" id="toggle-attendance-preview" type="button" aria-expanded="false" aria-controls="schedule-attendance-preview" title="Kaydetmeden, taslak vardiyanın puantaja yansımasını gösterir">Puantaj önizlemesi</button>
           <button class="button button-outline" id="export-schedule" type="button">
             <span class="button-icon" aria-hidden="true">↓</span> Excel indir
           </button>
@@ -345,6 +346,16 @@
           <span class="workbook-status-spacer"></span>
           <span>Hücreye tıklayın, hızlı giriş seçin veya sürükleyin</span>
         </div>
+        <section id="schedule-attendance-preview" class="attendance-preview" aria-labelledby="attendance-preview-title" hidden>
+          <div class="attendance-preview-head">
+            <h2 id="attendance-preview-title">Puantaj önizlemesi</h2>
+            <span class="attendance-preview-badge" id="attendance-preview-badge">Taslak · kaydedilmedi</span>
+            <p class="attendance-preview-status" id="attendance-preview-status" role="status" aria-live="polite"></p>
+            <button class="icon-button" id="close-attendance-preview" type="button" aria-label="Puantaj önizlemesini kapat" title="Kapat">×</button>
+          </div>
+          <div class="attendance-preview-frame"><table class="attendance-preview-table" id="attendance-preview-table"></table></div>
+          <p class="attendance-preview-note">Seçili haftanın puantaj kodları ve ay toplamları, puantajın kendi hesabıyla gösterilir. Hiçbir şey kaydedilmez; puantaj, vardiya listesini Kaydet ile kaydettiğinizde değişir. Kayıtlı puantajdan farklı hücreler işaretlenir.</p>
+        </section>
         <div class="table-footer">
           <div class="legend">
             <span class="legend-title">Vardiya türü</span>
@@ -897,13 +908,14 @@
         <select id="quick-entry-shift-type"></select>
       </label>
       <p class="quick-entry-type-preview" id="quick-entry-type-preview" aria-live="polite"></p>
-      <p class="dialog-help">Saatleri 0700, 7, 7:30 veya gece yarısı için 24:00 olarak yazabilirsiniz. Saatleri boş bırakırsanız seçenek yalnızca puantaj kodu işler. 8 saati aşan süre fazla mesai olarak hesaplanır.</p>
+      <p class="dialog-help">Saatleri 0700, 7, 7:30 veya gece yarısı için 24:00 olarak yazabilirsiniz. Saatleri boş bırakırsanız seçenek yalnızca puantaj kodu işler. Mesai, kayıtlı dönem ve personel kurallarına göre hesaplanır. Tanım değişikliği daha önce girilmiş vardiyaları değiştirmez.</p>
       <p class="dialog-help" id="quick-entry-preset-hint" hidden>Hazır izin/durum girişlerinde yalnızca ad ve tür değiştirilebilir; puantaj kodu sabittir.</p>
       <div class="dialog-actions">
         <button class="button button-primary" id="save-quick-entry" type="submit">Hızlı girişi ekle</button>
         <button class="button button-light" id="reset-quick-entry-form" type="button">Temizle</button>
       </div>
     </form>
+    <section id="quick-table-display" class="custom-entry-section"></section>
     <div class="custom-entry-section">
       <h3>Hızlı giriş renkleri</h3>
       <p class="dialog-help">Renk seçimi sonraki hücre girişlerine uygulanır; mevcut vardiyalar değişmez.</p>
@@ -966,6 +978,7 @@
   <script src="/live-assistant.js" defer></script>
   <script src="/format-tools.js" defer></script>
   <script src="/extras.js" defer></script>
+  <script src="/work-editor.js" defer></script>
   <script src="/easy-usability.js" defer></script>
   <script src="/access.js" defer></script>
   <script src="/access-services.js" defer></script>

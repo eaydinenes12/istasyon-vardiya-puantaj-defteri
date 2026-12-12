@@ -445,7 +445,8 @@ function gridAttendanceKeydown(event) {
 /* ---------- Vardiya: harfle hızlı giriş ---------- */
 
 function gridScheduleKeydown(event) {
-  if (state.formatMode || document.querySelector("dialog[open]")) return;
+  if (state.formatMode || event.isComposing
+      || document.querySelector("dialog[open]:not(#cell-quick-entry-dialog.easy-cell-panel)")) return;
   const cell = event.target.closest?.(GRID_SCHEDULE_SELECTOR);
   if (!cell || event.target !== cell) return;
   const mod = event.ctrlKey || event.metaKey;
@@ -492,7 +493,10 @@ function gridScheduleKeydown(event) {
   const keys = multi ? [...grid.keys] : [gridKey("schedule", cell)];
   grid.active = gridKey("schedule", cell);
   gridApplySchedule(keys, matches[0])
-    .then((applied) => { if (multi) toast(`${applied} hücreye “${matches[0].label}” uygulandı.`); })
+    .then((applied) => {
+      if (multi) toast(`${applied} hücreye “${matches[0].label}” uygulandı.`);
+      if (applied && el("#cell-quick-entry-dialog").open) el("#cell-quick-entry-dialog").close();
+    })
     .catch((error) => toast(error.message, true));
 }
 

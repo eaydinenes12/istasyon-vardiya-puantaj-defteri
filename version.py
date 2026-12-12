@@ -1,10 +1,49 @@
 """Uygulama sürümü ve 'Yenilikler' listesi."""
 
-APP_VERSION = "3.8.0"
+APP_VERSION = "3.9.3"
 
 WHATS_NEW = [
     {
         "version": APP_VERSION,
+        "items": [
+            "Renk ve görünüm ayarları Tablo ve görünüm sayfasında doğrudan açık; tema, vurgu rengi, yazı boyutu ve okunabilirlik seçimi hemen uygulanır. Varsayılana dön tek tıkla eski görünüme getirir.",
+            "Diğer menüsündeki Görünüm ve renkler girişi bu ayarlara götürür. Tema örnekleri artık gerçek renklerini gösterir; kayıtlı görünüm tercihleri korunur.",
+            "Başlık sayfaları sadeleşti: araç şeridi yalnız bir araç açıkken görünür, kısayol etiketi araç adının altına iner. Kayıtlı aylar sayfası tek kart düzeninde, koyu temada yüzeyler saf siyah yerine yumuşak koyu tondadır.",
+            "Personel eklenince 'Henüz personel yok' örnek veri bildirimi kalkar. Tablo dışı sayfalarda açılan araçlar kişi sayısını 'vardiya çizelgesinde N personel' olarak açıkça yazar. Vardiya ve Puantaj ekranları değişmedi.",
+        ],
+    },
+    {
+        "version": "3.9.2",
+        "items": [
+            "Üst menüdeki Personel sayfası tüm personel işlerini ayrı başlıklarda toplar: Yeni personel ekle, Liste ve arama, Kişi özeti ve kartı, İzin ve rapor, Talepler ve bağlantılar, Kadro kuralları ve ödünç personel, Kimlik denetimi.",
+            "Yeni personel doğrudan Personel sayfasından eklenir; boş veya kayıtlı ad kaydedilmez, eklenen kişinin kartı tek tıkla açılır.",
+            "Menü, arama ve kısayol halkasındaki personel araçları Personel sayfasının ilgili bölümünde açılır; üstteki yol göstergesinden bölüme veya genel görünüme dönülür.",
+            "Personel ana sayfası artık Personel özeti adını taşır; kayıtlı menü ve halka tercihleri korunur. Personel kartındaki seçenek etiketleri harf harf alt satıra kırılmaz.",
+        ],
+    },
+    {
+        "version": "3.9.1",
+        "items": [
+            "Saat kutularına kısa yazım yeterli: 0730 yazarken 07:30, 17 yazınca 17: olur ve kutudan çıkınca 17:00'a tamamlanır. Geçersiz saat başka bir saate çevrilmez.",
+            "Kısayol halkası küçük boyutta gerçekten küçülür; en küçük halka 160 piksel, düğmeler 28 piksel. Dokunmatik ekranda düğmeler büyük kalır.",
+            "Menüyü özelleştir veya Tüm araçlar içinden sayfa adlarını menü şeridinde gösterebilir ya da yalnız simgeye indirebilirsiniz. Seçim saklanır.",
+            "Vardiya ekranındaki Puantaj önizlemesi, kaydedilmemiş taslağın haftalık puantaj kodlarını ve saatlerini anında gösterir. Hiçbir kayıt değişmez.",
+            "Personel listesinin başında ayrı Yeni personel ekle bölümü var; boş ad kaydedilmez, eklenen kişi listede işaretlenir.",
+        ],
+    },
+    {
+        "version": "3.9.0",
+        "items": [
+            "Gece vardiyası başladığı güne çalışma olarak yazılır; ertesi güne otomatik G.Ç. eklenmez. Ayı aşan çalışma saatleri kaybolmaz.",
+            "Ayrılış tarihi son çalışma günüdür ve dahildir. Haftalık personel çıkarma veya değiştirme önceki haftaları korur; kapsam önce gösterilir.",
+            "Haftalık mesai hücresinden günlük/haftalık manuel karar verilebilir. Sıfır kalıcıdır; otomatik hesaba dönüş ayrıdır. Puantaj ve Excel son kararı kullanır.",
+            "Personel listesine ekleme formu, uzun formlara üst Kaydet düğmesi eklendi. H kısayolu yalnız seçili vardiya hücresinde haftalık tatil uygular.",
+            "Ortak hızlı giriş ayarlarından ekran yazı tipi, boyutu, kalınlığı ve sütun genişliği seçilir. Bu tercihler Excel/yazdırmayı değiştirmez; gün başlıkları yataydır.",
+            "Veri biçimi sürüm 11, eski EXE'nin haftalık kapsam ve manuel mesai kayıtlarını yanlış yorumlamasını engeller. Eski sürüme dönüş için geçiş öncesi yedek gerekir.",
+        ],
+    },
+    {
+        "version": "3.8.0",
         "items": [
             "Vardiya çizelgesi istasyon müdürünün imzasında biter. Ek personel kendi bölümünde, imzadan önce listelenir.",
             "Biçimlendirme modunda seçili satırı veya sütunu onayla kaldırabilirsiniz. Geri al, sıradaki işlemi belirtir; Excel çıktısı ekrandaki düzeni izler.",

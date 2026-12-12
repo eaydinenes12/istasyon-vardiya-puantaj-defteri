@@ -2564,7 +2564,7 @@ class OperationsTests(unittest.TestCase):
             "revision": preview["revision"], "confirm": True,
         })
         self.assertTrue(result["applied"])
-        self.assertEqual(result["future_work"][0]["date"], day)
+        self.assertEqual(result["future_work"], [])
         self.assertEqual(self.store.schedule_month("2026-10")["entries"][0]["days"][day], original)
         self.assertFalse(next(person for person in self.store.people() if person["id"] == self.people[0]["id"])["active"])
 
@@ -2627,7 +2627,8 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(operations.process_due_lifecycle(
             self.store, (date.fromisoformat(effective) - timedelta(days=1)).isoformat(),
         ), [])
-        due = operations.process_due_lifecycle(self.store, effective)
+        self.assertEqual(operations.process_due_lifecycle(self.store, effective), [])
+        due = operations.process_due_lifecycle(self.store, (date.fromisoformat(effective) + timedelta(days=1)).isoformat())
         self.assertEqual(due[0]["action"], "exit")
         self.assertFalse(next(person for person in self.store.people() if person["id"] == employee_id)["active"])
         self.assertIsInstance(self.store.connection.execute(
@@ -2679,7 +2680,7 @@ class OperationsTests(unittest.TestCase):
         preview = operations.lifecycle_preview(self.store, {
             "employee_id": employee_id, "action": "exit", "effective_date": effective,
         })
-        self.assertEqual(preview["future_work"][0]["date"], effective)
+        self.assertEqual(preview["future_work"], [])
         checklist = preview["offboarding_checklist"]
         self.assertEqual([item["item"] for item in checklist["open_assets"]], ["Giriş kartı"])
         self.assertEqual([item["filename"] for item in checklist["pending_documents"]], ["teslim.pdf"])

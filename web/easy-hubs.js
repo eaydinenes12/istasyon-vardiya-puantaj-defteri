@@ -52,11 +52,11 @@
   };
   // Hub pages use different icons from the main views they sit next to (Vardiya planla / Puantaj / Tablo şablonları).
   const HUB_INFO = {
-    "Personel": { short: "Personel", icon: "users", text: "Personel kartları, izinler, raporlar ve kişisel vardiya kartları." },
+    "Personel": { short: "Personel", icon: "users", text: "Personel ekleme, liste ve arama, kişi özeti, izinler, talepler ve kadro kuralları." },
     "Vardiya planlama": { short: "Plan araçları", icon: "planner", text: "Yeni ay, otomatik vardiya, değişimler, tatil takvimi ve plan kontrolleri." },
     "Puantaj ve bordro": { short: "Bordro", icon: "money", text: "PDKS aktarımı, puantaj kontrolleri, SGK ve bordro ekleri." },
     "Raporlar ve çıktılar": { short: "Raporlar", icon: "chart", text: "Raporlar, grafikler, PDF ve Excel çıktıları, e-posta gönderimi." },
-    "Tablo ve görünüm": { short: "Görünüm", icon: "palette", text: "Tablo düzeni, şablonlar, vardiya türleri ve görünüm ayarları." },
+    "Tablo ve görünüm": { short: "Görünüm", icon: "palette", text: "Renk ve tema ayarları, tablo düzeni, şablonlar ve vardiya türleri." },
     "Yedekleme ve veri": { short: "Veri", icon: "database", text: "Yedekler, güvenli veri aktarımı, veri sağlığı ve çevrimdışı paketler." },
     "Yönetim ve kontroller": { short: "Yönetim", icon: "shield", text: "Kullanıcılar, kayıt kilidi, şubeler, uyarılar ve yasal uyum." },
     "Yardım ve güncelleme": { short: "Yardım", icon: "help", text: "Rehberler, klavye kısayolları, güncellemeler ve sorun bildirimi." },
@@ -64,12 +64,44 @@
     "Diğer araçlar": { short: "Diğer", icon: "grid", text: "Başka bir başlığa girmeyen yardımcı araçlar." },
   };
   const VIEW_ICONS = { schedule: "calendar", attendance: "clock", archive: "archive", templates: "table" };
+  // The Personel page groups every personnel tool under its own heading; menu and ring shortcuts open them there.
+  const HUB_SECTIONS = {
+    "Personel": [
+      { key: "liste", title: "Liste ve arama", tools: ["Personel listesi", "Personel / komut ara", "Personel ara"],
+        text: "Tüm personeli süzün, kayıtlı listeleri ve toplu işlemleri kullanın ya da bir kişiyi adıyla bulun." },
+      { key: "ozet", title: "Kişi özeti ve kartı", tools: ["Personel özeti", "Personel kartı", "Kişisel vardiya kartı"],
+        text: "Seçilen çalışanın özeti, kart bilgileri ve paylaşılabilir kişisel vardiya kartı." },
+      { key: "izin", title: "İzin ve rapor", tools: ["Bağlantılı izinler", "İzin talep takvimi", "Yıllık izin devri", "Rapor (R) belgeleri"],
+        text: "İzin kayıtları, izin talepleri, yıllık izin devri ve rapor (R) belgeleri." },
+      { key: "talepler", title: "Talepler ve bağlantılar", tools: ["Personel talepleri", "Personel bağlantıları"],
+        text: "Personelden gelen talepleri inceleyin; kişiye özel erişim bağlantılarını yönetin." },
+      { key: "kadro", title: "Kadro kuralları ve ödünç personel", tools: ["Yetkinlik ve izin kuralları", "Bölümler arası ödünç"],
+        text: "Planlamada kullanılan yetkinlik ve izin kuralları ile başka bölümden gelen personel." },
+      { key: "kimlik", title: "Kimlik denetimi", tools: ["Personel kimlik incelemesi"],
+        text: "Benzer adları ve yinelenen sicil veya bordro kodlarını inceleyin." },
+    ],
+    "Tablo ve görünüm": [
+      { key: "renk", title: "Renkler ve tablo görünümü", tools: ["Görünüm:", "Vardiya türleri", "Sıkı / rahat", "Örnek tablo"],
+        text: "Görünüm penceresi, vardiya türlerinin renkleri, sıkı / rahat tablo ve örnek tablo görünümü." },
+      { key: "duzen", title: "Tablo düzeni ve giriş", tools: ["Toplu giriş çalışma", "Bölümler ve satırlar", "Çalışma düzenleri", "Kaydetmeden önce"],
+        text: "Toplu giriş, bölüm ve satır düzeni, çalışma düzenleri ve kaydetmeden önceki değişiklikler." },
+      { key: "sablon", title: "Şablon ve biçim", tools: ["Şablon kitaplığı", "Biçimi şablona"],
+        text: "Kayıtlı tablo şablonları ve tablo biçimini şablona döndürme." },
+    ],
+  };
+  // Only these pages take over their tools' menu and ring shortcuts; other sectioned pages just group their tiles.
+  const ROUTED_HUBS = new Set(["Personel"]);
+  const APPEARANCE_HUB = "Tablo ve görünüm";
+  const OTHER_SECTION = { key: "diger", title: "Diğer araçlar", tools: [], text: "Bu başlıktaki diğer araçlar." };
+  // Renamed tools keep working from saved menu order, ring items and usage counts.
+  const LEGACY_IDS = { "tool:Personel ana sayfası": "tool:Personel özeti" };
+  const canonicalId = (id) => LEGACY_IDS[id] || id;
   const ICON_RULES = [
     [/ay sonu kontrol/, "check"],
     [/klavye|rehber|yardım|başlangıç|göreve göre|kullanım ve hız|sorun raporu|yenilikler/, "help"],
     [/kısayol/, "ring"],
     [/menüyü/, "edit"],
-    [/personel ana sayfa|kişisel/, "user"],
+    [/personel ana sayfa|personel özeti|kişisel/, "user"],
     [/personel|kadro|yetkinlik/, "users"],
     [/izin|rapor \(r\)/, "leave"],
     [/otomatik|döngü/, "sparkle"],
@@ -143,7 +175,13 @@
   function usage() {
     try {
       const value = JSON.parse(readStore(USAGE_KEY, "{}"));
-      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+      if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+      for (const [old, now] of Object.entries(LEGACY_IDS)) {
+        if (!(old in value)) continue;
+        value[now] = Math.min(1e6, (Number(value[now]) || 0) + (Number(value[old]) || 0));
+        delete value[old];
+      }
+      return value;
     } catch {
       return {};
     }
@@ -152,7 +190,8 @@
   function trackUsage(id) {
     if (!id) return;
     const data = usage();
-    data[id] = Math.min(1e6, (Number(data[id]) || 0) + 1);
+    const key = canonicalId(id);
+    data[key] = Math.min(1e6, (Number(data[key]) || 0) + 1);
     writeStore(USAGE_KEY, JSON.stringify(data));
   }
 
@@ -162,6 +201,7 @@
   const bound = new WeakSet();
   const dirty = new WeakSet();
   let pending = null;
+  let passThrough = null;
   let lastTableView = TABLE_VIEWS.has(state.view) ? state.view : "schedule";
   const nativeShowModal = HTMLDialogElement.prototype.showModal;
   const nativeShow = HTMLDialogElement.prototype.show;
@@ -190,11 +230,21 @@
     });
   }
 
+  function setSectionCrumb(hub, section) {
+    if (!hub.sectionCrumb) return;
+    hub.sectionCrumb.hidden = !section;
+    hub.sectionSep.hidden = !section;
+    hub.sectionCrumb.textContent = section?.title || "";
+    hub.sectionCrumb.dataset.section = section?.key || "";
+    if (section) hub.sectionCrumb.setAttribute("aria-label", `${section.title} bölümüne dön`);
+  }
+
   function resetStage(hub) {
     hub.tiles.hidden = false;
     hub.stagebar.hidden = true;
     hub.current.textContent = "";
     hub.section.classList.remove("easy-hub-working");
+    setSectionCrumb(hub, null);
     markCurrent(hub, null);
   }
 
@@ -203,7 +253,7 @@
   }
 
   function focusHome(hub) {
-    const target = visible(hub.launcher) ? hub.launcher : hub.title;
+    const target = visible(hub.returnFocus) ? hub.returnFocus : visible(hub.launcher) ? hub.launcher : hub.title;
     target.focus({ preventScroll: false });
   }
 
@@ -309,12 +359,18 @@
     dialog.classList.add("hub-embedded");
     const label = pending?.hub === hub ? pending.entry : null;
     pending = null;
+    // The launched tool is on screen; another tool may now replace it without waiting for the launch lock.
+    hub.launching = 0;
     nativeShow.call(dialog);
     hub.tiles.hidden = true;
     hub.stagebar.hidden = false;
     hub.section.classList.add("easy-hub-working");
     hub.current.textContent = dialogTitle(dialog);
-    if (label) markCurrent(hub, label);
+    if (label) {
+      markCurrent(hub, label);
+      hub.lastSection = label.section || null;
+    }
+    setSectionCrumb(hub, hub.lastSection);
     const focusable = dialog.querySelector("[autofocus]")
       || [...dialog.querySelectorAll("input:not([type=hidden]):not(:disabled), select:not(:disabled), textarea:not(:disabled),"
         + " button:not(:disabled):not([data-extras-close]), a[href], [tabindex]:not([tabindex='-1'])")]
@@ -348,7 +404,7 @@
   }
 
   async function runTool(entry, hub = null) {
-    const action = entry.index >= 0 ? EXTRAS_MENU[entry.index]?.[1] : null;
+    const action = entry.run || (entry.index >= 0 ? EXTRAS_MENU[entry.index]?.[1] : null);
     if (TABLE_TOOLS.test(entry.plain) && !TABLE_VIEWS.has(state.view)) {
       if (!(await switchView(lastTableView))) return false;
       hub = null;
@@ -356,7 +412,10 @@
     const token = hub ? armPending(hub, entry) : null;
     try {
       if (typeof action === "function") await action();
-      else entry.node.click();
+      else {
+        passThrough = entry.node;
+        try { entry.node.click(); } finally { passThrough = null; }
+      }
       return true;
     } catch (error) {
       const message = error?.message || String(error);
@@ -383,22 +442,34 @@
     }
   }
 
+  function sectionOf(hub, plain) {
+    if (!hub.sections) return null;
+    return hub.sections.find((section) => section.tools.some((name) => plain.startsWith(name))) || OTHER_SECTION;
+  }
+
   function collectEntries(hub) {
     const entries = [];
     for (const node of hub.group.querySelectorAll(".easy-tool-items button")) {
       const label = normalize(node.textContent);
       if (node.hidden || !label) continue;
       const index = node.hasAttribute("data-tool") ? Number(node.dataset.tool) : -1;
+      const plain = plainLabel(label);
       entries.push({
-        node, label, index,
+        node, label, index, plain,
         key: `${index}:${label}`,
         id: node.dataset.menuId || (index >= 0 ? `tool:${label}` : ""),
-        plain: plainLabel(label),
         shortcut: shortcutOf(label),
         advanced: Boolean(node.closest(".easy-advanced-tools")),
         disabled: node.disabled,
         icon: iconFor(label),
+        section: sectionOf(hub, plain),
       });
+    }
+    if (hub.sections) {
+      const order = [...hub.sections, OTHER_SECTION];
+      return entries.map((entry, position) => ({ entry, position }))
+        .sort((a, b) => order.indexOf(a.entry.section) - order.indexOf(b.entry.section) || a.position - b.position)
+        .map(({ entry }) => entry);
     }
     return entries;
   }
@@ -463,12 +534,132 @@
     try {
       if (!(await releaseStage(hub))) return;
       hub.launcher = trigger;
+      hub.returnFocus = null;
       markCurrent(hub, entry);
       trackUsage(entry.id);
       await runTool(entry, hub);
     } finally {
       if (hub.launching === startedAt) hub.launching = 0;
     }
+  }
+
+  function tileFor(hub, entry) {
+    return [...hub.tiles.querySelectorAll(".easy-hub-tile-open")].find((node) => node.dataset.entryId === entry.key)
+      || hub.title;
+  }
+
+  function addAllowed() {
+    try {
+      return typeof accessState === "undefined" || !accessState.ready || accessCanAdmin();
+    } catch {
+      return true;
+    }
+  }
+
+  function refreshAddPanel(hub) {
+    const panel = hub.addPanel;
+    const allowed = addAllowed();
+    const busy = Boolean(panel.dataset.busy);
+    panel.querySelector("input").disabled = !allowed;
+    panel.querySelector('button[type="submit"]').disabled = !allowed || busy;
+    panel.querySelector("[data-add-denied]").hidden = allowed;
+  }
+
+  // The Personel page's own add form; it uses the same routine and rules as the Personel listesi window.
+  function createAddPanel(hub) {
+    const id = `${hub.view}-ekle`;
+    const panel = document.createElement("section");
+    panel.className = "easy-hub-add";
+    panel.setAttribute("aria-labelledby", `${id}-title`);
+    panel.innerHTML = `<div class="easy-hub-add-text">
+        <h2 id="${id}-title">Yeni personel ekle</h2>
+        <p>Ad soyadı yazıp ekleyin; kişi aktif personele katılır. Görev, bölüm ve diğer bilgileri kartından tamamlayın.</p>
+        <p class="easy-hub-add-denied" data-add-denied hidden>Personel eklemek için yönetici yetkisi gereklidir.</p>
+      </div>
+      <form class="easy-hub-add-form" novalidate>
+        <label for="${id}-name">Ad soyad</label>
+        <div class="easy-hub-add-row">
+          <input id="${id}-name" name="name" maxlength="100" autocomplete="off" spellcheck="false" aria-describedby="${id}-status">
+          <button class="button button-primary" type="submit">${icon("plus")}<span>Personel ekle</span></button>
+        </div>
+        <p class="easy-hub-add-status" id="${id}-status" role="status"></p>
+        <button type="button" class="button button-outline easy-hub-add-card" hidden>${icon("user")}<span>Kartını aç</span></button>
+      </form>`;
+    const form = panel.querySelector("form");
+    const input = form.elements.name;
+    const status = panel.querySelector(".easy-hub-add-status");
+    const card = panel.querySelector(".easy-hub-add-card");
+    let added = null;
+    input.addEventListener("input", () => {
+      if (input.getAttribute("aria-invalid") !== "true") return;
+      input.removeAttribute("aria-invalid");
+      status.classList.remove("is-error");
+      status.textContent = "";
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (panel.dataset.busy) return;
+      if (typeof ttAddPerson !== "function") {
+        toast("Personel ekleme henüz hazır değil. Birkaç saniye sonra yeniden deneyin.", true);
+        return;
+      }
+      panel.dataset.busy = "1";
+      refreshAddPanel(hub);
+      status.classList.remove("is-error");
+      input.removeAttribute("aria-invalid");
+      status.textContent = "Kaydediliyor…";
+      try {
+        const person = await ttAddPerson(input.value);
+        added = person;
+        input.value = "";
+        status.textContent = `${person.name} eklendi. Görev, bölüm ve diğer bilgileri kartından tamamlayın.`;
+        card.hidden = !Number.isSafeInteger(person.id);
+        card.querySelector("span").textContent = `${person.name} kartını aç`;
+        toast("Personel eklendi.");
+      } catch (error) {
+        status.textContent = error.message;
+        status.classList.add("is-error");
+        if (error.kind === "refresh") input.value = "";
+        else input.setAttribute("aria-invalid", "true");
+        if (error.kind === "refresh") toast(error.message, true);
+      } finally {
+        delete panel.dataset.busy;
+        refreshAddPanel(hub);
+        if (!input.disabled) input.focus();
+      }
+    });
+    card.addEventListener("click", () => {
+      const person = added;
+      const base = hub.entries.find((entry) => entry.plain === "Personel kartı");
+      if (!person || !base) {
+        toast("Personel kartı açılamadı. Kişiyi Personel kartı aracından seçin.", true);
+        return;
+      }
+      launch(hub, { ...base, run: () => openEmployeeCard(person.id) }, card);
+    });
+    return panel;
+  }
+
+  // The Tablo ve görünüm page shows the color and appearance choices directly, using the Görünüm window's form.
+  function createAppearancePanel(hub) {
+    if (typeof appearanceFormHtml !== "function" || typeof bindAppearanceForm !== "function") return null;
+    const id = `${hub.view}-renk-ayarlari`;
+    const panel = document.createElement("section");
+    panel.className = "easy-hub-add easy-hub-appearance";
+    panel.id = id;
+    panel.setAttribute("aria-labelledby", `${id}-title`);
+    panel.innerHTML = `<div class="easy-hub-appearance-head">
+        <div class="easy-hub-add-text">
+          <h2 id="${id}-title" tabindex="-1">Renk ve görünüm</h2>
+          <p>Seçiminiz hemen uygulanır ve bu bilgisayarda saklanır. Kayıtlar ve Excel çıktıları değişmez.</p>
+        </div>
+        <button type="button" class="button button-light" data-appearance-reset>${icon("refresh")}<span>Varsayılana dön</span></button>
+      </div>
+      <div class="appearance-form easy-hub-appearance-form">${appearanceFormHtml(appearancePrefs(), `${hub.view}-renk`)}</div>
+      <p class="easy-hub-add-status" id="${id}-status" role="status"></p>`;
+    const form = bindAppearanceForm(panel, `${hub.view}-renk`, panel.querySelector(".easy-hub-add-status"));
+    hub.refreshPanel = form.refresh;
+    return panel;
   }
 
   function renderHub(hub) {
@@ -489,14 +680,41 @@
       item.addEventListener("click", () => launch(hub, entry, item));
       hub.ribbon.append(item);
     });
-    const sections = [["Temel araçlar", hub.entries.filter((entry) => !entry.advanced)],
-      ["Gelişmiş araçlar", hub.entries.filter((entry) => entry.advanced)]].filter(([, list]) => list.length);
-    if (sections.length === 1) sections[0][0] = "Araçlar";
-    for (const [title, list] of sections) {
+    const groups = hub.sections
+      ? [...hub.sections, OTHER_SECTION].map((section) => ({ ...section, list: hub.entries.filter((entry) => entry.section === section) }))
+        .filter((group) => group.list.length)
+      : [["Temel araçlar", hub.entries.filter((entry) => !entry.advanced)],
+        ["Gelişmiş araçlar", hub.entries.filter((entry) => entry.advanced)]]
+        .filter(([, list]) => list.length).map(([title, list]) => ({ title, list }));
+    if (!hub.sections && groups.length === 1) groups[0].title = "Araçlar";
+    let container = hub.tiles;
+    if (hub.sections) {
+      if (hub.addPanel) {
+        hub.refreshPanel?.(hub);
+        hub.tiles.append(hub.addPanel);
+      }
+      container = document.createElement("div");
+      container.className = "easy-hub-sections";
+      hub.tiles.append(container);
+    }
+    for (const { key, title, text, list } of groups) {
       const block = document.createElement("section");
       block.className = "easy-hub-tile-group";
       const heading = document.createElement("h2");
       heading.textContent = title;
+      block.append(heading);
+      if (key) {
+        block.dataset.section = key;
+        heading.id = `${hub.view}-bolum-${key}`;
+        heading.tabIndex = -1;
+        block.setAttribute("aria-labelledby", heading.id);
+      }
+      if (text) {
+        const note = document.createElement("p");
+        note.className = "easy-hub-section-text";
+        note.textContent = text;
+        block.append(note);
+      }
       const grid = document.createElement("ul");
       grid.className = "easy-hub-tile-list";
       grid.setAttribute("role", "list");
@@ -506,6 +724,7 @@
         const open = document.createElement("button");
         open.type = "button";
         open.className = "easy-hub-tile-open";
+        open.dataset.entryId = entry.key;
         open.disabled = entry.disabled;
         open.title = entry.label;
         open.innerHTML = `<span class="easy-hub-tile-icon">${icon(entry.icon)}</span>`
@@ -516,8 +735,8 @@
         if (entry.id.startsWith("tool:")) tile.append(starButton(entry.id, entry.plain));
         grid.append(tile);
       }
-      block.append(heading, grid);
-      hub.tiles.append(block);
+      block.append(grid);
+      container.append(block);
     }
     if (!hub.entries.length) {
       const empty = document.createElement("p");
@@ -569,6 +788,8 @@
         <nav class="easy-hub-stagebar" aria-label="Konum" hidden>
           <button type="button" class="easy-hub-back">${icon("back")}<span>${escapeHtml(info.short)} sayfasına dön</span></button>
           <span class="easy-hub-crumb" aria-hidden="true">›</span>
+          <button type="button" class="easy-hub-section-crumb" hidden></button>
+          <span class="easy-hub-crumb easy-hub-section-sep" aria-hidden="true" hidden>›</span>
           <span class="easy-hub-current" aria-live="polite"></span>
         </nav>
         <div class="easy-hub-tiles"></div>
@@ -585,6 +806,13 @@
       ribbon: section.querySelector(".easy-hub-ribbon"),
       stagebar: section.querySelector(".easy-hub-stagebar"),
       current: section.querySelector(".easy-hub-current"),
+      sectionCrumb: section.querySelector(".easy-hub-section-crumb"),
+      sectionSep: section.querySelector(".easy-hub-section-sep"),
+      sections: HUB_SECTIONS[label] || null,
+      routed: ROUTED_HUBS.has(label),
+      lastSection: null,
+      addPanel: null,
+      refreshPanel: null,
       tiles: section.querySelector(".easy-hub-tiles"),
       slot: section.querySelector(".easy-hub-slot"),
       entries: [],
@@ -605,6 +833,34 @@
         focusHome(hub);
       }
     });
+    if (hub.sections) {
+      section.classList.add("easy-hub-sectioned");
+      if (label === "Personel") {
+        hub.addPanel = createAddPanel(hub);
+        hub.refreshPanel = refreshAddPanel;
+      } else if (label === APPEARANCE_HUB) {
+        hub.addPanel = createAppearancePanel(hub);
+      }
+      hub.sectionCrumb.addEventListener("click", async () => {
+        const key = hub.sectionCrumb.dataset.section;
+        const heading = key ? document.getElementById(`${view}-bolum-${key}`) : null;
+        const previous = hub.returnFocus;
+        hub.returnFocus = heading;
+        const dialog = openIn(hub);
+        const extras = Boolean(dialog && heading && "_extrasOpenerFocus" in dialog);
+        const opener = extras ? dialog._extrasOpenerFocus : null;
+        // Extras windows return focus to their opener after closing; send it to the chosen section instead.
+        if (extras) dialog._extrasOpenerFocus = heading;
+        if (dialog && !(await closeDialog(dialog))) {
+          if (extras && dialog.open) dialog._extrasOpenerFocus = opener;
+          hub.returnFocus = previous;
+          return;
+        }
+        resetStage(hub);
+        heading?.scrollIntoView({ block: "start" });
+        focusHome(hub);
+      });
+    }
     hub.ribbon.addEventListener("keydown", (event) => {
       const items = [...hub.ribbon.querySelectorAll(".easy-hub-ribbon-item:not(:disabled)")];
       const index = items.indexOf(document.activeElement);
@@ -703,8 +959,36 @@
       .find((node) => node.dataset.menuId === id) || null;
   }
 
+  function sectionHubFor(node) {
+    if (!node || node === passThrough) return null;
+    return [...hubs.values()].find((hub) => hub.sections && hub.routed && hub.group.contains(node)) || null;
+  }
+
+  // Shortcuts to a sectioned page's tool open the general page and show the tool inside its own section.
+  async function openInSection(hub, node) {
+    toolsMenu.hidden = true;
+    document.querySelector("#tools-menu-button")?.setAttribute("aria-expanded", "false");
+    if (state.view !== hub.view) {
+      if (!(await switchView(hub.view))) return false;
+    } else if (!openIn(hub)) {
+      renderHub(hub);
+    }
+    const entry = hub.entries.find((item) => item.node === node);
+    if (!entry) {
+      toast("Bu araç bu sayfada bulunamadı.", true);
+      return false;
+    }
+    if (entry.disabled) {
+      toast(`${entry.plain} şu anda kullanılamıyor.`, true);
+      return false;
+    }
+    window.scrollTo({ top: 0 });
+    await launch(hub, entry, tileFor(hub, entry));
+    return true;
+  }
+
   async function run(id) {
-    const value = normalize(id);
+    const value = canonicalId(normalize(id));
     if (value.startsWith("group:")) return open(value, { focus: true });
     if (value.startsWith("view:")) {
       const tab = [...document.querySelectorAll(".main-nav .nav-tab[data-view]")]
@@ -719,6 +1003,8 @@
       toast("Bu kısayolun aracı bulunamadı. Kısayol halkasını düzenleyip kaldırabilirsiniz.", true);
       return false;
     }
+    const sectioned = sectionHubFor(node);
+    if (sectioned) return openInSection(sectioned, node);
     const label = normalize(node.textContent);
     trackUsage(value);
     return runTool({
@@ -730,17 +1016,59 @@
 
   document.addEventListener("ui-settings-changed", () => hubs.forEach((hub) => { if (hub.rendered) applyStars(hub); }));
   toolsMenu.addEventListener("click", (event) => {
-    const node = event.target.closest?.("[data-tool][data-menu-id]");
-    if (node && event.isTrusted) trackUsage(node.dataset.menuId);
+    const node = event.target.closest?.("[data-tool]");
+    if (!node) return;
+    const sectioned = sectionHubFor(node);
+    if (sectioned) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openInSection(sectioned, node).catch((error) => toast(error?.message || String(error), true));
+      return;
+    }
+    if (event.isTrusted && node.dataset.menuId) trackUsage(node.dataset.menuId);
   }, true);
+
+  // "Görünüm ve renkler" opens the Tablo ve görünüm page at its color panel.
+  async function openAppearancePanel() {
+    const hub = [...hubs.values()].find((item) => item.label === APPEARANCE_HUB);
+    if (!hub?.addPanel) {
+      if (typeof openAppearance !== "function") return false;
+      openAppearance();
+      return true;
+    }
+    if (!(await open(hub.id))) return false;
+    const dialog = openIn(hub);
+    if (dialog && !(await closeDialog(dialog))) return false;
+    resetStage(hub);
+    const heading = hub.addPanel.querySelector("h2");
+    heading.scrollIntoView({ block: "start" });
+    heading.focus({ preventScroll: true });
+    return true;
+  }
+  const headerOptions = document.querySelector(".easy-header-options");
+  const headerContent = headerOptions?.querySelector(".easy-header-content");
+  if (headerContent && !headerContent.querySelector("[data-open-appearance]")) {
+    const entry = document.createElement("button");
+    entry.type = "button";
+    entry.className = "button button-light";
+    entry.dataset.openAppearance = "";
+    entry.textContent = "Görünüm ve renkler";
+    entry.addEventListener("click", () => {
+      headerOptions.open = false;
+      openAppearancePanel().catch((error) => toast(error?.message || String(error), true));
+    });
+    headerContent.append(entry);
+  }
 
   window.easyHubs = {
     list: () => [...hubs.values()].map(({ id, label, short, icon: name, view, info }) => ({
       id, label, short, icon: name, view, description: info.text,
     })),
     open,
+    openAppearance: openAppearancePanel,
     openGroup: (label) => open(`group:${normalize(label)}`, { focus: true }),
     run,
+    canonicalId,
     slugFor: fold,
     icon,
     iconFor,

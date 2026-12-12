@@ -299,7 +299,10 @@ def _schedule_revision(store, month: str) -> tuple[list[dict[str, Any]], str]:
 
 
 def _slot_and_section(store, entries: list[dict[str, Any]], employee_id: int, day: str):
-    rows = [row for row in entries if row.get("employee_id") == employee_id]
+    value = date.fromisoformat(day)
+    week = (value - timedelta(days=value.weekday())).isoformat()
+    rows = [row for row in entries if row.get("employee_id") == employee_id
+            and scheduling.schedule_entry_in_week(row, week)]
     for row in rows:
         if day not in (row.get("days") or {}):
             return row, False
@@ -312,7 +315,8 @@ def _slot_and_section(store, entries: list[dict[str, Any]], employee_id: int, da
         section for section in sections if section != preferred
     ]
     for section in ordered:
-        section_rows = [row for row in entries if row.get("section") == section]
+        section_rows = [row for row in entries if row.get("section") == section
+                        and scheduling.schedule_entry_in_week(row, week)]
         if len(section_rows) >= scheduling.section_capacity(section):
             continue
         used = {row.get("slot") for row in section_rows if row.get("slot") is not None}
@@ -320,12 +324,13 @@ def _slot_and_section(store, entries: list[dict[str, Any]], employee_id: int, da
                      if index not in used), None)
         return {
             "row_id": "linked-" + hashlib.sha256(
-                f"{employee_id}:{section}:{slot}:{day[:7]}".encode("utf-8")
+                f"{employee_id}:{section}:{slot}:{day[:7]}:{week}".encode("utf-8")
             ).hexdigest()[:20],
             "employee_id": employee_id,
             "section": section,
             "slot": slot,
             "days": {},
+            "weeks": [week],
         }, True
     return None, False
 
@@ -403,6 +408,7 @@ def _plan_month(store, month: str, entries: list[dict[str, Any]],
                 "request_id": request["id"], "employee_id": request["employee_id"],
                 "date": day_text, "kind": request["kind"], "row_id": row["row_id"],
                 "section": row["section"], "slot": row.get("slot"), "create_row": create_row,
+                "weeks": row.get("weeks"),
             })
             if create_row:
                 virtual_entries.append(row)
@@ -423,6 +429,8 @@ def _materialize_plan(entries: list[dict[str, Any]], plan: dict[str, Any]) -> di
             }
             if placement["slot"] is not None:
                 row["slot"] = placement["slot"]
+            if placement.get("weeks") is not None:
+                row["weeks"] = list(placement["weeks"])
             result.append(row)
             by_id[row["row_id"]] = row
         if row is None:
@@ -1566,14 +1574,18 @@ def _fairness_proposals(store, month: str) -> dict[str, Any]:
                     continue
                 candidate_row = next((row for row in current_entries
                                       if row.get("employee_id") == candidate["id"]
-                                      and row.get("section") == section), None)
+                                      and row.get("section") == section
+                                      and scheduling.schedule_entry_in_week(
+                                          row, date.fromisoformat(day) - timedelta(days=date.fromisoformat(day).weekday()))), None)
                 if candidate_row is None:
                     continue
                 draft = json.loads(json.dumps(schedules, ensure_ascii=False))
                 source = next(row for row in draft[month] if row["row_id"] == donor["row_id"])
                 target = next(row for row in draft[month] if row["row_id"] == candidate_row["row_id"])
                 source["days"].pop(day, None)
-                target.setdefault("days", {})[day] = item
+                transferred = {key: value for key, value in item.items()
+                               if key not in ("overtime_hours", "overtime_basis", "overtime_confirmed")}
+                target.setdefault("days", {})[day] = transferred
                 new_warnings = _warning_signatures(draft, minimum_rest) - baseline_warnings
                 if new_warnings or planning_warnings(draft) - baseline_planning_warnings:
                     continue

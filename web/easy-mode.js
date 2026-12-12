@@ -150,6 +150,7 @@
       ["Kısayol halkasını aç / kapat", ringAction("toggleRing")],
       ["Kısayol halkasını büyüt", ringAction("resizeRing", 1)],
       ["Kısayol halkasını küçült", ringAction("resizeRing", -1)],
+      ["Menüde sayfa adlarını göster / gizle", ringAction("toggleLabels")],
     );
     const registered = new Set([...toolsMenu.querySelectorAll("[data-tool]")].map((node) => Number(node.dataset.tool)));
     EXTRAS_MENU.forEach(([label, action], index) => {
@@ -171,7 +172,7 @@
       ["Yedekleme ve veri", ["Güvenli veri aktarımı", "Seçili yedek kurtarma", "Çevrimdışı çalışma paketi", "Yedeği incele", "Bulut yedeği", "Veri sağlığı", "Ayarları dışa", "Örnek veri"]],
       ["Yönetim ve kontroller", ["Operasyon merkezi", "Kullanıcılar", "Kayıt kilidi", "Şubeler", "Telefondan", "Yasal uyum", "Uyarı", "Eksik / hatalı"]],
       ["Yardım ve güncelleme", ["Kullanım ve hız", "Göreve göre yönlendirme", "Risksiz örnek", "Klavye kısayolları", "Başlangıç rehberi", "Uygulama bilgisi", "Uygulama güncelleme", "Yenilikler", "Sorun raporu"]],
-      ["Kısayollar", ["Kısayol halkası"]],
+      ["Kısayollar", ["Kısayol halkası", "Menüde sayfa adlarını"]],
       ["Diğer araçlar", []],
     ];
     const grouped = categories.map(() => []);
@@ -279,7 +280,7 @@
     });
     const primaryIds = new Set([
       `save-${kind}`, `open-${kind}-check`, `export-${kind}`,
-      `undo-${kind}`, `redo-${kind}`,
+      `undo-${kind}`, `redo-${kind}`, "toggle-attendance-preview",
     ]);
     for (const control of [...ribbon.children]) {
       if (control === nav || control === saveState || control.classList.contains("control-spacer")) continue;

@@ -208,6 +208,7 @@ function extrasDialog(id, title, subtitle = "") {
 }
 
 function showExtras(dialog, opener = document.activeElement) {
+  requestAnimationFrame(() => installStickyFormActions(dialog));
   if (dialog.open) return;
   const previousGuard = dialog._extrasFocusGuard;
   if (previousGuard) {
@@ -264,6 +265,12 @@ function extrasMonthLabel(month) {
 function extrasScopeLabel() {
   const month = extrasActiveMonth();
   if (!/^\d{4}-\d{2}$/.test(month || "")) return "";
+  // Outside the two tables there is no visible table to count; name the month's schedule explicitly.
+  if (state.view !== "schedule" && state.view !== "attendance") {
+    const scheduled = new Set((state.schedule?.entries || []).map((entry) => String(entry.employee_id))
+      .filter((id) => id && id !== "undefined" && id !== "null"));
+    return `${extrasMonthLabel(month)} · vardiya çizelgesinde ${scheduled.size} personel`;
+  }
   const sectionFilter = state.view === "schedule" ? document.querySelector("#schedule-section-filter") : null;
   const section = sectionFilter?.value
     ? sectionFilter.selectedOptions[0]?.textContent.trim() || sectionFilter.value
@@ -305,6 +312,76 @@ const APPEARANCE_ACCENTS = [
   ["purple", "Mor", "#6d4bb0"],
   ["red", "Kırmızı", "#b3373a"],
 ];
+const APPEARANCE_SIZES = [["normal", "Normal"], ["large", "Büyük"], ["xlarge", "Çok büyük"]];
+const APPEARANCE_PALETTES = [["normal", "Standart"], ["contrast", "Yüksek karşıtlık"], ["colorblind", "Renk körlüğüne uygun"]];
+const APPEARANCE_DEFAULTS = { theme: "light", accent: "", size: "normal", palette: "normal" };
+
+function appearanceCurrent(prefs = appearancePrefs()) {
+  const pick = (list, value, fallback) => (list.some(([item]) => item === value) ? value : fallback);
+  return {
+    theme: pick(APPEARANCE_THEMES, prefs.theme, APPEARANCE_DEFAULTS.theme),
+    accent: pick(APPEARANCE_ACCENTS, prefs.accent || "", APPEARANCE_DEFAULTS.accent),
+    size: pick(APPEARANCE_SIZES, prefs.size || "normal", APPEARANCE_DEFAULTS.size),
+    palette: pick(APPEARANCE_PALETTES, prefs.palette || "normal", APPEARANCE_DEFAULTS.palette),
+  };
+}
+
+function appearanceSummary(prefs = appearancePrefs()) {
+  const current = appearanceCurrent(prefs);
+  const name = (list, value) => list.find(([item]) => item === value)?.[1] || "";
+  return `Tema: ${name(APPEARANCE_THEMES, current.theme)} · Vurgu: ${current.accent ? name(APPEARANCE_ACCENTS, current.accent) : "tema rengi"}`
+    + ` · Yazı: ${name(APPEARANCE_SIZES, current.size)} · Renk: ${name(APPEARANCE_PALETTES, current.palette)}`;
+}
+
+// The same choices are used by the Görünüm window and the inline panel of the Tablo ve görünüm page.
+function appearanceFormHtml(prefs = appearancePrefs(), name = "vp") {
+  const current = appearanceCurrent(prefs);
+  const checked = (group, value) => (current[group] === value ? " checked" : "");
+  const themeOptions = APPEARANCE_THEMES.map(([value, label, bar, canvas, accent]) => `<label class="theme-swatch">
+      <input type="radio" name="${name}-theme" value="${value}"${checked("theme", value)}>
+      <span class="theme-swatch-preview" aria-hidden="true" style="--sw-bar:${bar};--sw-canvas:${canvas};--sw-accent:${accent}"><i></i><b></b></span>
+      <span>${escapeHtml(label)}</span></label>`).join("");
+  const accentOptions = APPEARANCE_ACCENTS.map(([value, label, color]) => `<label class="accent-swatch">
+      <input type="radio" name="${name}-accent" value="${value}"${checked("accent", value)}>
+      <span class="accent-dot" aria-hidden="true"${color ? ` style="background:${color}"` : ""}></span>${escapeHtml(label)}</label>`).join("");
+  const plain = (group, list) => list.map(([value, label]) => `<label><input type="radio" name="${name}-${group}" value="${value}"${checked(group, value)}> ${escapeHtml(label)}</label>`).join("");
+  return `<fieldset class="extras-choice theme-grid"><legend>Tema</legend>${themeOptions}</fieldset>
+    <fieldset class="extras-choice accent-grid"><legend>Vurgu rengi</legend>${accentOptions}</fieldset>
+    <fieldset class="extras-choice"><legend>Yazı boyutu</legend>${plain("size", APPEARANCE_SIZES)}</fieldset>
+    <fieldset class="extras-choice"><legend>Renk ve okunabilirlik</legend>${plain("palette", APPEARANCE_PALETTES)}</fieldset>`;
+}
+
+function readAppearanceForm(root, name = "vp") {
+  const value = (group) => root.querySelector(`input[name="${name}-${group}"]:checked`)?.value ?? APPEARANCE_DEFAULTS[group];
+  return { theme: value("theme"), accent: value("accent"), size: value("size"), palette: value("palette") };
+}
+
+// Applies choices as soon as they change, keeps other open copies in step and offers a return to the defaults.
+function bindAppearanceForm(root, name = "vp", status = null) {
+  const reset = root.querySelector("[data-appearance-reset]");
+  const controller = new AbortController();
+  const refresh = () => {
+    const current = appearanceCurrent();
+    for (const [group, value] of Object.entries(current)) {
+      root.querySelectorAll(`input[name="${name}-${group}"]`).forEach((input) => { input.checked = input.value === value; });
+    }
+    if (reset) reset.disabled = Object.entries(APPEARANCE_DEFAULTS).every(([key, value]) => current[key] === value);
+    if (status) status.textContent = `Şu an: ${appearanceSummary(current)}.`;
+  };
+  root.addEventListener("change", (event) => {
+    if (!event.target.matches?.(`input[name^="${name}-"]`)) return;
+    applyAppearance(readAppearanceForm(root, name));
+    if (status) status.textContent = `Uygulandı ve bu bilgisayarda saklandı. ${appearanceSummary()}.`;
+  }, { signal: controller.signal });
+  reset?.addEventListener("click", () => {
+    applyAppearance({ ...APPEARANCE_DEFAULTS });
+    if (status) status.textContent = `Varsayılan görünüme dönüldü. ${appearanceSummary()}.`;
+    root.querySelector(`input[name="${name}-theme"]:checked`)?.focus();
+  }, { signal: controller.signal });
+  document.addEventListener("vp-appearance-changed", refresh, { signal: controller.signal });
+  refresh();
+  return { refresh, controller };
+}
 
 function applyAppearance(prefs) {
   const themes = APPEARANCE_THEMES.map(([value]) => value);
@@ -319,39 +396,18 @@ function applyAppearance(prefs) {
   if (prefs.size && prefs.size !== "normal") document.documentElement.dataset.fontSize = prefs.size;
   else delete document.documentElement.dataset.fontSize;
   localStorage.setItem("vp-appearance", JSON.stringify(prefs));
+  document.dispatchEvent(new CustomEvent("vp-appearance-changed", { detail: { ...prefs } }));
 }
 
 function openAppearance() {
-  const prefs = appearancePrefs();
-  const dialog = extrasDialog("appearance-dialog", "Görünüm", "Tercih bu bilgisayarda saklanır.");
-  const currentTheme = APPEARANCE_THEMES.some(([value]) => value === prefs.theme) ? prefs.theme : "light";
-  const themeOptions = APPEARANCE_THEMES.map(([value, label, bar, canvas, accent]) => `<label class="theme-swatch">
-      <input type="radio" name="vp-theme" value="${value}"${currentTheme === value ? " checked" : ""}>
-      <span class="theme-swatch-preview" aria-hidden="true" style="--sw-bar:${bar};--sw-canvas:${canvas};--sw-accent:${accent}"><i></i><b></b></span>
-      <span>${escapeHtml(label)}</span></label>`).join("");
-  const accentOptions = APPEARANCE_ACCENTS.map(([value, label, color]) => `<label class="accent-swatch">
-      <input type="radio" name="vp-accent" value="${value}"${(prefs.accent || "") === value ? " checked" : ""}>
-      <span class="accent-dot" aria-hidden="true"${color ? ` style="background:${color}"` : ""}></span>${escapeHtml(label)}</label>`).join("");
-  dialog.querySelector(".extras-body").innerHTML = `<div class="extras-form">
-    <fieldset class="extras-choice theme-grid"><legend>Tema</legend>${themeOptions}</fieldset>
-    <fieldset class="extras-choice accent-grid"><legend>Vurgu rengi</legend>${accentOptions}</fieldset>
-    <fieldset class="extras-choice"><legend>Yazı boyutu</legend>
-      <label><input type="radio" name="vp-size" value="normal"${!prefs.size || prefs.size === "normal" ? " checked" : ""}> Normal</label>
-      <label><input type="radio" name="vp-size" value="large"${prefs.size === "large" ? " checked" : ""}> Büyük</label>
-      <label><input type="radio" name="vp-size" value="xlarge"${prefs.size === "xlarge" ? " checked" : ""}> Çok büyük</label>
-    </fieldset>
-    <fieldset class="extras-choice"><legend>Renk ve okunabilirlik</legend>
-      <label><input type="radio" name="vp-palette" value="normal"${!prefs.palette || prefs.palette === "normal" ? " checked" : ""}> Standart</label>
-      <label><input type="radio" name="vp-palette" value="contrast"${prefs.palette === "contrast" ? " checked" : ""}> Yüksek karşıtlık</label>
-      <label><input type="radio" name="vp-palette" value="colorblind"${prefs.palette === "colorblind" ? " checked" : ""}> Renk körlüğüne uygun</label>
-    </fieldset>
-    <p class="dialog-help">Excel çıktıları bu ayardan etkilenmez; yalnız ekran görünümü değişir.</p></div>`;
-  dialog.addEventListener("change", () => applyAppearance({
-    theme: dialog.querySelector('input[name="vp-theme"]:checked')?.value || "light",
-    accent: dialog.querySelector('input[name="vp-accent"]:checked')?.value || "",
-    size: dialog.querySelector('input[name="vp-size"]:checked')?.value || "normal",
-    palette: dialog.querySelector('input[name="vp-palette"]:checked')?.value || "normal",
-  }));
+  const dialog = extrasDialog("appearance-dialog", "Görünüm ve renkler", "Seçtiğiniz anda uygulanır; tercih bu bilgisayarda saklanır.");
+  dialog._appearanceForm?.controller.abort();
+  dialog.querySelector(".extras-body").innerHTML = `<div class="extras-form appearance-form">${appearanceFormHtml(appearancePrefs(), "vp")}
+    <div class="appearance-foot">
+      <button type="button" class="button button-light" data-appearance-reset>Varsayılana dön</button>
+      <p class="dialog-help">Excel çıktıları bu ayardan etkilenmez; yalnız ekran görünümü değişir.</p>
+    </div></div>`;
+  dialog._appearanceForm = bindAppearanceForm(dialog.querySelector(".appearance-form"), "vp");
   showExtras(dialog);
 }
 
@@ -419,8 +475,8 @@ async function openDashboard() {
 
 async function openPersonnelHome(employeeId = "") {
   const month = extrasActiveMonth();
-  const dialog = extrasDialog("personnel-home-dialog", "Personel ana sayfası",
-    "Personel özeti, yaklaşan vardiyalar, izinler ve hızlı işlemler.");
+  const dialog = extrasDialog("personnel-home-dialog", "Personel özeti",
+    "Seçilen çalışanın yaklaşan vardiyaları, izinleri ve hızlı işlemleri.");
   const opening = {};
   dialog.personnelHomeOpening = opening;
   const body = dialog.querySelector(".extras-body");
@@ -646,13 +702,13 @@ async function openPersonnelHome(employeeId = "") {
       }
       dialog.close();
       if (button.dataset.personnelHomeAction === "leave") {
-        await window.linkedLeave.open({ employee_id: selectedId, onBack: back, backLabel: "← Personel ana sayfasına dön" });
+        await window.linkedLeave.open({ employee_id: selectedId, onBack: back, backLabel: "← Personel özetine dön" });
       } else if (button.dataset.personnelHomeAction === "card") {
         await openEmployeeCard(selectedId);
       } else {
         const date = button.dataset.date || dateKey(new Date());
         await window.documentWorkflows.openSelection([{ employee_id: selectedId, date, code: "" }],
-          { editable: true, onBack: back, backLabel: "← Personel ana sayfasına dön" });
+          { editable: true, onBack: back, backLabel: "← Personel özetine dön" });
       }
     } catch (error) {
       toast(error.message || "İşlem açılamadı.", true);
@@ -866,7 +922,7 @@ async function openEmployeeCard(employeeId = "") {
       <label>İşe giriş tarihi <input name="hire_date" type="date" value="${escapeHtml(profile.hire_date)}"></label>
       <label>Doğum tarihi <input name="birth_date" type="date" value="${escapeHtml(profile.birth_date)}"></label>
       <label>Sicil no (bordro) <input name="payroll_code" maxlength="80" value="${escapeHtml(profile.payroll_code || "")}"></label>
-      <label>İşten çıkış tarihi <input name="exit_date" type="date" value="${escapeHtml(profile.exit_date || "")}"></label>
+      <label>Son çalışma günü (dahil) <input name="exit_date" type="date" value="${escapeHtml(profile.exit_date || "")}"></label>
       <label>Aylık brüt ücret (₺) <input name="monthly_wage" type="number" min="0" step="0.01" value="${profile.monthly_wage || ""}"></label>
       <label>Asıl bölüm <input name="home_section" maxlength="60" list="card-section-list" value="${escapeHtml(profile.home_section || "")}"></label>
       <datalist id="card-section-list">${[...new Set((state.schedule?.entries || []).map((entry) => entry.section).filter(Boolean))].map((section) => `<option value="${escapeHtml(section)}">`).join("")}</datalist>
@@ -1185,7 +1241,8 @@ function scheduleRowsForPeople() {
   if (!state.schedule) return [];
   const seen = new Set();
   return state.schedule.entries.filter((entry) => {
-    if (!Number.isSafeInteger(entry.employee_id) || entry.employee_id < 1 || seen.has(entry.employee_id)) return false;
+    if (!Number.isSafeInteger(entry.employee_id) || entry.employee_id < 1 || seen.has(entry.employee_id)
+        || !scheduleEntryVisible(entry)) return false;
     seen.add(entry.employee_id);
     return true;
   });
@@ -1309,7 +1366,7 @@ async function openRotation() {
     const leaveDays = new Map();
     if (resumeMode.value === "continue") {
       const leaveKinds = new Set(["annual_leave", "sick_leave", "unpaid_leave", "marriage_leave", "quarantine"]);
-      for (const row of scheduleRowsForPeople()) {
+      for (const row of state.schedule.entries) {
         if (!selected.has(row.employee_id)) continue;
         for (const [day, item] of Object.entries(row.days || {})) {
           if (leaveKinds.has(item.kind)) {
@@ -1322,7 +1379,7 @@ async function openRotation() {
     const skippedByPerson = new Map();
     for (const row of scheduleRowsForPeople().filter((item) => selected.has(item.employee_id))) {
       for (const day of monthDates(editingMonth).map(dateKey)) {
-        if (day < start || day > end || (emptyOnly && row.days[day])) continue;
+        if (day < start || day > end || (emptyOnly && scheduleRowForDay(row, day, false)?.days[day]?.kind)) continue;
         const exceptions = leaveDays.get(row.employee_id) || new Set();
         if (exceptions.has(day)) continue;
         const calendarIndex = (Date.parse(day) - Date.parse(anchor.value)) / 86400000;
@@ -1410,8 +1467,9 @@ async function openSwap() {
   const monthStart = `${state.scheduleMonth}-01`;
   const lastDay = dateKey(monthDates(state.scheduleMonth).at(-1));
   const today = dateKey(new Date());
+  const firstWeekDay = [monthStart, scheduleWeekKey()].sort().at(-1);
   dialog.querySelector(".extras-body").innerHTML = `<div class="forms-fields">
-    <label>Gün <input id="swap-date" type="date" min="${monthStart}" max="${lastDay}" value="${today >= monthStart && today <= lastDay ? today : monthStart}"></label>
+    <label>Gün <input id="swap-date" type="date" min="${monthStart}" max="${lastDay}" value="${today >= monthStart && today <= lastDay && scheduleWeekKey(today) === scheduleWeekKey() ? today : firstWeekDay}"></label>
     <label>Birinci personel <select id="swap-first">${options}</select></label>
     <label>İkinci personel <select id="swap-second">${options}</select></label>
     <label class="forms-wide">Gerekçe <input id="swap-reason" maxlength="200" placeholder="ör. kişisel mazeret, karşılıklı anlaşma"></label>
@@ -1424,7 +1482,9 @@ async function openSwap() {
   const rowFor = (id) => {
     const employeeId = Number(id);
     if (!Number.isSafeInteger(employeeId) || employeeId < 1 || !rows.some((row) => row.employee_id === employeeId)) return null;
-    return state.schedule.entries.find((entry) => entry.employee_id === employeeId);
+    const day = dialog.querySelector("#swap-date").value;
+    return state.schedule.entries.find((entry) => entry.employee_id === employeeId
+      && scheduleEntryVisible(entry, scheduleWeekKey(day)));
   };
   const warningKey = (warning) => JSON.stringify([
     warning.type, warning.employeeId, warning.day, warning.previousDay,
@@ -1438,8 +1498,8 @@ async function openSwap() {
     if (!candidateFirst || !candidateSecond) return { added: [], resolved: [] };
     const firstItem = candidateFirst.days[day];
     const secondItem = candidateSecond.days[day];
-    if (secondItem) candidateFirst.days[day] = structuredClone(secondItem); else delete candidateFirst.days[day];
-    if (firstItem) candidateSecond.days[day] = structuredClone(firstItem); else delete candidateSecond.days[day];
+    if (secondItem) candidateFirst.days[day] = copyScheduleItem(secondItem, firstItem); else clearScheduleItem(candidateFirst, day);
+    if (firstItem) candidateSecond.days[day] = copyScheduleItem(firstItem, secondItem); else clearScheduleItem(candidateSecond, day);
     const after = scheduleValidationWarnings(candidate);
     const beforeKeys = new Set(before.map(warningKey));
     const afterKeys = new Set(after.map(warningKey));
@@ -1501,8 +1561,9 @@ async function openSwap() {
     )) return;
     const first = a.days[day];
     const other = b.days[day];
-    if (other) a.days[day] = structuredClone(other); else delete a.days[day];
-    if (first) b.days[day] = structuredClone(first); else delete b.days[day];
+    if (other?.kind === "work" && !scheduleDayAllowed(a, day) || first?.kind === "work" && !scheduleDayAllowed(b, day)) return;
+    if (other) a.days[day] = copyScheduleItem(other, first); else clearScheduleItem(a, day);
+    if (first) b.days[day] = copyScheduleItem(first, other); else clearScheduleItem(b, day);
     setScheduleDirty();
     renderSchedule();
     await request("/api/swaps", {
@@ -2560,7 +2621,7 @@ async function openMonthEndCheck(initialMonth) {
 
 const EXTRAS_MENU = [
   ["Bugünün özeti", openDashboard],
-  ["Personel ana sayfası", () => openPersonnelHome()],
+  ["Personel özeti", () => openPersonnelHome()],
   ["Personel ara  (Ctrl+K)", openSearch],
   ["Personel kartı", () => openEmployeeCard()],
   ["Ay sonu kontrol sihirbazı", () => openMonthEndCheck()],

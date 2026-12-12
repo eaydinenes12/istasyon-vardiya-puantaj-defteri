@@ -194,10 +194,12 @@
             });
             continue;
           }
-          for (const field of ["employee_id", "section", "slot"]) {
-            add(`${label} · ${field === "section" ? "bölüm" : field === "slot" ? "sıra" : "personel"}`,
+          for (const field of ["employee_id", "section", "slot", "weeks"]) {
+            add(`${label} · ${field === "section" ? "bölüm" : field === "slot" ? "sıra" : field === "weeks" ? "göründüğü haftalar" : "personel"}`,
               left[field], right[field], (snapshot) => {
-                snapshotRows(snapshot).find((row) => row.row_id === id)[field] = left[field];
+                const row = snapshotRows(snapshot).find((row) => row.row_id === id);
+                if (left[field] === undefined) delete row[field];
+                else row[field] = clone(left[field]);
               });
           }
           for (const day of new Set([...Object.keys(left.days), ...Object.keys(right.days)])) {
@@ -231,6 +233,13 @@
             });
         }
       }
+      for (const id of Object.keys(after.overtimeConfirmed || {})) {
+        if (!before.overtimeConfirmed?.[id] && before.overtime?.[id] === after.overtime?.[id]) {
+          add(`${personName(id)} · aynı mesai değerini güncel kaynakla onayla`,
+            "Önceki onay", `${after.overtime[id]} saat yeniden onaylanacak`,
+            (snapshot) => { delete snapshot.overtimeConfirmed[id]; });
+        }
+      }
     }
     return result;
   }
@@ -238,7 +247,8 @@
   function valueLabel(value) {
     if (value === undefined || value === null || value === "") return "Boş / otomatik";
     if (typeof value !== "object") return String(value);
-    if (value.kind) return extrasItemLabel(value);
+    if (value.kind) return `${extrasItemLabel(value)} · FM ${
+      Object.hasOwn(value, "overtime_hours") ? `manuel ${value.overtime_hours} saat` : "otomatik"}`;
     if (value.days) return `${personName(value.employee_id)} · ${value.section} · ${Object.keys(value.days).length} gün`;
     return JSON.stringify(value);
   }

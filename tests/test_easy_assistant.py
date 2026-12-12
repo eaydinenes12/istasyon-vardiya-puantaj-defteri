@@ -69,7 +69,7 @@ class EasyAssistantSettingsTests(unittest.TestCase):
             "name": "Puantaj kontrolü",
             "menu": {
                 "order": list(ui_settings.MENU_VIEWS), "hidden": ["view:schedule"],
-                "ring_enabled": True, "ring_size": 260, "ring_items": ["view:attendance"],
+                "ring_enabled": True, "ring_size": 260, "ring_items": ["view:attendance"], "labels": "show",
             },
             "ribbons": {"schedule": False, "attendance": True},
             "zoom": {"schedule": 55, "attendance": 90},

@@ -20,6 +20,7 @@ DEFAULT_SHIFT_TYPES: list[dict[str, Any]] = [
 
 MENU_VIEWS = ("view:schedule", "view:attendance", "view:archive", "view:templates")
 RING_SIZES = (160, 190, 220, 260, 300, 340)
+MENU_LABEL_MODES = ("show", "hide")
 
 DEFAULTS: dict[str, Any] = {
     "shift_types": DEFAULT_SHIFT_TYPES,
@@ -29,12 +30,16 @@ DEFAULTS: dict[str, Any] = {
     "tips": {"enabled": True, "dismissed": []},
     "templates": {"favorites": [], "default": "", "usage": {}},
     "density": "comfortable",
+    "table_display": {
+        "font": "Segoe UI", "size": 14, "weight": 600, "italic": False,
+        "day_width": 134, "name_width": 200, "zoom": {"schedule": 100, "attendance": 100},
+    },
     "hide_empty_rows": True,
     "personnel_views": [],
     "export": {"filename_template": "", "last_folder": ""},
     "easy_menu": {
         "order": list(MENU_VIEWS), "hidden": [], "ring_enabled": True, "ring_size": RING_SIZES[1],
-        "ring_items": None,
+        "ring_items": None, "labels": MENU_LABEL_MODES[0],
     },
     "easy_ribbons": {"schedule": True, "attendance": True},
     "easy_workspaces": [],
@@ -95,10 +100,13 @@ def _menu_item_id(item: Any) -> bool:
 
 def _easy_menu(value: Any) -> dict[str, Any]:
     required = {"order", "hidden"}
-    optional = {"ring_enabled", "ring_size", "ring_items"}
+    optional = {"ring_enabled", "ring_size", "ring_items", "labels"}
     if not isinstance(value, dict) or not required <= set(value) <= required | optional:
         raise ValueError("Menü düzeni, sıralama ve gizlenen sekmeleri içermelidir.")
     order, hidden = value["order"], value["hidden"]
+    labels = value.get("labels", MENU_LABEL_MODES[0])
+    if labels not in MENU_LABEL_MODES:
+        raise ValueError("Menü şeridi sayfa adı ayarı 'show' veya 'hide' olmalıdır.")
     ring_enabled = value.get("ring_enabled", True)
     ring_size = value.get("ring_size", RING_SIZES[1])
     ring_items = value.get("ring_items")
@@ -128,6 +136,7 @@ def _easy_menu(value: Any) -> dict[str, Any]:
         "order": list(order), "hidden": list(hidden),
         "ring_enabled": ring_enabled, "ring_size": ring_size,
         "ring_items": None if ring_items is None else list(ring_items),
+        "labels": labels,
     }
 
 
@@ -170,6 +179,19 @@ def normalize(payload: Any) -> dict[str, Any]:
     if unknown:
         raise ValueError(f"Bilinmeyen ayar: {', '.join(sorted(unknown))}")
     result = merged({})
+    if "table_display" in payload:
+        display = payload["table_display"]
+        if (not isinstance(display, dict) or set(display) != set(DEFAULTS["table_display"])
+                or display["font"] not in ("Segoe UI", "Arial", "Calibri", "Verdana")
+                or type(display["size"]) is not int or not 12 <= display["size"] <= 22
+                or display["weight"] not in (400, 600, 700) or type(display["weight"]) is not int
+                or type(display["italic"]) is not bool
+                or type(display["day_width"]) is not int or not 120 <= display["day_width"] <= 240
+                or type(display["name_width"]) is not int or not 160 <= display["name_width"] <= 360
+                or not isinstance(display["zoom"], dict) or set(display["zoom"]) != {"schedule", "attendance"}
+                or any(type(value) is not int or not 25 <= value <= 150 for value in display["zoom"].values())):
+            raise ValueError("Ekran yazısı, sütun genişliği veya yakınlaştırma ayarı geçersiz.")
+        result["table_display"] = {**display, "zoom": dict(display["zoom"])}
     if "easy_task" in payload:
         task = payload["easy_task"]
         if (not isinstance(task, dict) or set(task) != {"flow", "month", "checked"}

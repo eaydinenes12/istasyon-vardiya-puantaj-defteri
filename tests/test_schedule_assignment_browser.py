@@ -658,11 +658,13 @@ class ScheduleAssignmentBrowserTests(unittest.TestCase):
             self.skipTest("Chrome is not installed")
         source = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
         functions = source[source.index("function scheduleAssignmentIndex("):source.index("function sectionTemplateRows(")]
+        helpers = (ROOT / "web" / "work-editor.js").read_text(encoding="utf-8")
+        helpers = helpers[:helpers.index("function openSchedulePersonRemoval(")]
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, executable_path=str(chrome))
             try:
                 page = browser.new_page()
-                page.add_script_tag(content=functions)
+                page.add_script_tag(content=helpers + functions)
                 mismatches = page.evaluate("""() => {
                   const entries = Array.from({length: 60}, (_, i) => ({
                     section: i % 2 ? "MARKET" : "AKARYAKIT",

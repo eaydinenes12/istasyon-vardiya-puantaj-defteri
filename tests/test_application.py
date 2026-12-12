@@ -45,7 +45,7 @@ from scheduling import (
     calculate_attendance,
 )
 from server import create_server
-from storage import Store
+from storage import SCHEMA_VERSION, Store
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2278,11 +2278,11 @@ class ApplicationTests(unittest.TestCase):
         with patch("storage.SCHEMA_VERSION", 9), self.assertRaisesRegex(ValueError, "daha yenidir"):
             Store(self.server.data_path)
         with closing(sqlite3.connect(self.server.data_path)) as connection, connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual({row[0] for row in connection.execute("SELECT id FROM operations_cost_scenarios")}, ids)
             connection.execute("PRAGMA user_version=9")
         with Store(self.server.data_path) as upgraded:
-            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(upgraded.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual({row[0] for row in upgraded.connection.execute("SELECT id FROM operations_cost_scenarios")}, ids)
         status, preview = self.json_request("/api/operations/cost", "POST", {
             "month": "2026-11", **{key: value for key, value in scenario.items() if key != "name"},
@@ -2958,7 +2958,7 @@ with Store(sys.argv[1]) as store:
 
         defaults = {
             "order": list(ui_settings.MENU_VIEWS), "hidden": [],
-            "ring_enabled": True, "ring_size": 190, "ring_items": None,
+            "ring_enabled": True, "ring_size": 190, "ring_items": None, "labels": "show",
         }
         self.assertEqual(self.json_request("/api/ui-settings")[1]["settings"]["easy_menu"], defaults)
         menu = {
@@ -2967,6 +2967,7 @@ with Store(sys.argv[1]) as store:
             "hidden": ["view:archive", "group:Diğer araçlar"],
             "ring_enabled": False, "ring_size": 300,
             "ring_items": ["view:schedule", "group:Personel", "tool:Personel listesi (Ctrl+Shift+P)"],
+            "labels": "hide",
         }
         status, result = self.json_request("/api/ui-settings", "PUT", {
             "easy_menu": menu, "density": "compact",
@@ -3002,6 +3003,8 @@ with Store(sys.argv[1]) as store:
             {**menu, "ring_items": [f"tool:Araç {i}" for i in range(13)]},
             {**menu, "ring_items": ["view:unknown"]},
             {**menu, "ring_items": ["tool: Personel"]},
+            {**menu, "labels": "auto"},
+            {**menu, "labels": True},
         ]
         for invalid in invalid_menus:
             with self.subTest(menu=invalid):
@@ -3016,16 +3019,16 @@ with Store(sys.argv[1]) as store:
         status, result = self.json_request("/api/ui-settings", "PUT", {"easy_menu": legacy_menu})
         self.assertEqual(status, 200, result)
         self.assertEqual(result["settings"]["easy_menu"], {
-            **legacy_menu, "ring_enabled": True, "ring_size": 190, "ring_items": None,
+            **legacy_menu, "ring_enabled": True, "ring_size": 190, "ring_items": None, "labels": "show",
         })
         ring_with_gap = {
             **legacy_menu, "ring_enabled": True, "ring_size": 190,
-            "ring_items": ["view:schedule", None, "view:attendance"],
+            "ring_items": ["view:schedule", None, "view:attendance"], "labels": "show",
         }
         status, result = self.json_request("/api/ui-settings", "PUT", {"easy_menu": ring_with_gap})
         self.assertEqual(status, 200, result)
         self.assertEqual(result["settings"]["easy_menu"], ring_with_gap)
-        compact_ring = {**legacy_menu, "ring_enabled": True, "ring_size": 160,
+        compact_ring = {**legacy_menu, "ring_enabled": True, "ring_size": 160, "labels": "show",
                         "ring_items": [f"tool:Araç {i}" for i in range(12)]}
         status, result = self.json_request("/api/ui-settings", "PUT", {"easy_menu": compact_ring})
         self.assertEqual(status, 200, result)
@@ -3524,7 +3527,7 @@ with Store(sys.argv[1]) as store:
             {"month": "2026-10", "schedule_revision": saved["revision"],
              "attendance_revision": manual["revision"], "attendance_derived": True, "locked": False}])
         november = self.json_request("/api/attendance?month=2026-11")[1]["attendance"]["rows"][0]
-        self.assertEqual(november["codes"]["2026-11-01"], "G.Ç")
+        self.assertNotIn("2026-11-01", november["codes"])
         payload = {"kind": "schedule", "month": "2026-10", "revision": "stale"}
         self.assertEqual(self.json_request("/api/archive/delete", "POST", payload)[0], 409)
         payload["revision"] = saved["revision"]
@@ -8322,14 +8325,15 @@ with Store(sys.argv[1]) as store:
 
         first, second = self.add_person("Ece Ekler"), self.add_person("Ferhat Çıkan")
         shift = {"kind": "work", "start": "08:00", "end": "20:00"}
-        self.assertEqual(self.json_request("/api/employee-profile", "PUT", {
-            "employee_id": second["id"], "profile": {"exit_date": "2026-10-15"}})[0], 200)
         self.assertEqual(self.json_request("/api/schedule", "PUT", {"month": "2026-10", "revision": "", "entries": [
             {"row_id": "a", "employee_id": first["id"], "section": "MARKET", "slot": 1,
              "days": {f"2026-10-{day}": shift for day in range(26, 32)}},
             {"row_id": "b", "employee_id": second["id"], "section": "MARKET", "slot": 2,
              "days": {"2026-10-12": shift, "2026-10-20": shift}},
         ]})[0], 200)
+        # Existing plans remain available for review when a departure is recorded later.
+        self.assertEqual(self.json_request("/api/employee-profile", "PUT", {
+            "employee_id": second["id"], "profile": {"exit_date": "2026-10-15"}})[0], 200)
         status, data = self.json_request("/api/payroll-extras?month=2026-10")
         self.assertEqual(status, 200)
         row = next(item for item in data["rows"] if item["employee_id"] == first["id"])
@@ -10877,7 +10881,7 @@ with Store(sys.argv[1]) as store:
         self.assertEqual(status, 200)
         row = attendance["attendance"]["rows"][0]
         self.assertEqual(row["codes"]["2026-10-28"], "X")
-        self.assertEqual(row["codes"]["2026-10-29"], "G.Ç")
+        self.assertNotIn("2026-10-29", row["codes"])
         self.assertEqual(row["normal_hours"], 1.0)
         self.assertEqual(row["holiday_28_hours"], 11.0)
         self.assertEqual(row["holiday_29_hours"], 2.0)
@@ -10978,7 +10982,7 @@ with Store(sys.argv[1]) as store:
         self.assertEqual(status, 400)
         self.assertIn("0 ile", result["error"])
 
-    def test_adjacent_month_schedule_is_used_for_overnight_exit(self):
+    def test_adjacent_month_night_hours_are_counted_without_automatic_exit_code(self):
         person = self.add_person()
         _, november = self.json_request("/api/schedule?month=2026-11")
         entry = {
@@ -10996,7 +11000,7 @@ with Store(sys.argv[1]) as store:
         status, data = self.json_request("/api/attendance?month=2026-11")
         self.assertEqual(status, 200)
         row = data["attendance"]["rows"][0]
-        self.assertEqual(row["codes"]["2026-11-01"], "G.Ç")
+        self.assertNotIn("2026-11-01", row["codes"])
         self.assertEqual(row["normal_hours"], 2.0)
 
     def test_same_employee_can_work_in_multiple_sections_without_double_counting(self):

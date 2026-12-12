@@ -2007,6 +2007,22 @@ def validate_schedule_in_transaction(
 ) -> list[dict[str, Any]]:
     """Parent save hook: call only for configured error-severity operational rules."""
     month = scheduling.validate_month(month)
+    if before_entries is not None:
+        previous_cells = {(row["employee_id"], row["section"], day): item
+                          for row in before_entries for day, item in row.get("days", {}).items()}
+        profiles = store.employee_profiles()
+        people = {person["id"]: person for person in store.people()}
+        for row in entries:
+            employee_id = row["employee_id"]
+            profile = profiles.get(str(employee_id), {})
+            for day, item in row.get("days", {}).items():
+                if item.get("kind") != "work" or item == previous_cells.get((employee_id, row["section"], day)):
+                    continue
+                if (profile.get("hire_date") and day < profile["hire_date"]
+                        or profile.get("exit_date") and day > profile["exit_date"]
+                        or not people[employee_id]["active"] and not profile.get("exit_date")):
+                    raise ValueError(f"{people[employee_id]['name']} · {day}: çalışma, işe giriş ile "
+                                     "son çalışma günü (dahil) arasında olmalıdır; eski kayıt korunmuştur.")
     findings = _configured_rule_findings(store, month, entries)
     previous = set()
     if before_entries is not None:
@@ -3475,6 +3491,10 @@ def lifecycle_preview(store, payload: Any) -> dict[str, Any]:
     })
     if action in ("exit", "transfer"):
         cutover = date.fromisoformat(effective_date)
+        if action == "exit":
+            if cutover == date.max:
+                raise ValueError("Son çalışma günü için ertesi günü bulunan bir tarih seçin.")
+            cutover += timedelta(days=1)
         for row in store.connection.execute("SELECT period,payload FROM schedule_months"):
             for entry in json.loads(row["payload"]):
                 if int(entry.get("employee_id", -1)) != employee_id:
@@ -3546,7 +3566,10 @@ def lifecycle_preview(store, payload: Any) -> dict[str, Any]:
         "effective_date": effective_date, "changes": changes, "revision": revision,
         "future_work": future_work,
         "offboarding_checklist": offboarding_checklist,
-        "warning": "Değişiklik geçerlilik tarihinde yürürlüğe girer; geçmiş vardiyalar yeniden yazılmaz.",
+        "warning": ("Son çalışma günü dahildir; o gün başlayan gece vardiyası da korunur. "
+                    "Personel ertesi gün pasife alınır; sonraki kayıtlar kendiliğinden silinmez."
+                    if action == "exit" else
+                    "Değişiklik geçerlilik tarihinde yürürlüğe girer; geçmiş vardiyalar yeniden yazılmaz."),
     }
 
 
@@ -3656,6 +3679,8 @@ def apply_lifecycle(store, payload: Any, authorize=None) -> dict[str, Any]:
         employee_id = preview["employee_id"]
         action = preview["action"]
         effective_date = preview["effective_date"]
+        activation_date = ((date.fromisoformat(effective_date) + timedelta(days=1)).isoformat()
+                           if action == "exit" else effective_date)
         profile = store.employee_profiles().get(str(employee_id), {}).copy()
         if action == "hire" and effective_date <= date.today().isoformat():
             connection.execute("UPDATE employees SET active=1 WHERE id=?", (employee_id,))
@@ -3666,7 +3691,7 @@ def apply_lifecycle(store, payload: Any, authorize=None) -> dict[str, Any]:
                 profile["exit_date"] = ""
         elif action == "exit":
             profile["exit_date"] = effective_date
-            if effective_date <= date.today().isoformat():
+            if activation_date <= date.today().isoformat():
                 connection.execute("UPDATE employees SET active=0 WHERE id=?", (employee_id,))
                 _revoke_employee_access(connection, employee_id)
         elif action == "fixed_pattern":
@@ -3676,17 +3701,18 @@ def apply_lifecycle(store, payload: Any, authorize=None) -> dict[str, Any]:
             })
             profile["fixed_pattern_changes"] = changes
         profiles = store.employee_profiles()
+        store.assert_employment_dates_unlocked(profiles.get(str(employee_id), {}), profile)
         profiles[str(employee_id)] = profile
         store._write_setting("employee_profiles", profiles)
         transition = preview["changes"]
         event_id = secrets.token_hex(12)
         now_text = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        applied_at = now_text if effective_date <= date.today().isoformat() else ""
+        applied_at = now_text if activation_date <= date.today().isoformat() else ""
         connection.execute(
             "INSERT INTO operations_lifecycle_events"
             "(id,employee_id,action,effective_date,from_section,section,pattern,source_revision,created_at,applied_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (event_id, employee_id, action, effective_date, transition.get("from_section", ""),
+            (event_id, employee_id, action, activation_date, transition.get("from_section", ""),
              transition.get("section", ""), _json(transition["pattern"]) if action == "fixed_pattern" else "",
              preview["revision"], now_text, applied_at),
         )

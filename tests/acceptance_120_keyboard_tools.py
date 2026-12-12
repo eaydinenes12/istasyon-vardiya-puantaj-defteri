@@ -58,7 +58,7 @@ SAFE_TOOLS = [
     ("Personel bağlantıları", "access-links"),
     ("Özel yetkiler", "access-permissions"),
     ("Bildirimler", "access-notifications"),
-    ("Personel ana sayfası", "personnel-home-dialog"),
+    ("Personel özeti", "personnel-home-dialog"),
     ("Personel / komut ara  (Ctrl+K)", "search-dialog"),
     ("Personel kartı", "employee-card-dialog"),
     ("Bugünün özeti", "dashboard-dialog"),
@@ -85,6 +85,7 @@ SAFE_TOOLS = [
     ("Risksiz örnek çalışma", "easy-training"),
     ("Kısayol halkasını düzenle", "easy-ring-dialog"),
     ("Menüyü özelleştir", "easy-menu-dialog"),
+    ("Hızlı giriş ayarları", "quick-entry-settings-dialog"),
     ("Belge ve tutanak dosyası", "easy-document-workflows"),
     ("İlişkili kayıtlar", "easy-document-workflows"),
     ("Yayımlanmış vardiya paylaşımı", "easy-document-workflows"),
@@ -115,6 +116,7 @@ EXCLUDED = {
     "Kısayol halkasını aç / kapat": "doğrudan görünümü değiştirir",
     "Kısayol halkasını büyüt": "doğrudan kısayol ayarını değiştirir",
     "Kısayol halkasını küçült": "doğrudan kısayol ayarını değiştirir",
+    "Menüde sayfa adlarını göster / gizle": "doğrudan görünümü değiştirir",
 }
 
 ADDITIONAL_TOOLS = [
@@ -196,6 +198,11 @@ def run(folder):
                                      f"unexpected={actual - (covered | set(EXCLUDED))!r}, duplicates={len(commands)-len(actual)}")
             print(f"Production menu: {len(commands)} commands; {len(safe_tools)} safe dialogs; "
                   f"excluded: {json.dumps(EXCLUDED, ensure_ascii=False)}", flush=True)
+            personnel = set(page.js("""[...[...document.querySelectorAll('#tools-menu .easy-tool-group')]
+              .find(g => g.querySelector('.easy-tool-heading').textContent.trim() === 'Personel')
+              .querySelectorAll('[data-tool]')].map(e => e.textContent.trim())"""))
+            if not personnel:
+                raise AssertionError("Personel tool group was not found")
             for label, dialog_id in safe_tools:
                 page.js("document.querySelector('#tools-menu-button').focus()")
                 press_key(page, " ", 32)
@@ -215,11 +222,25 @@ def run(folder):
                 press_key(page, " ", 32)
                 until(f"dialog opened: {label}", lambda: page.js(
                     f"!!document.querySelector({json.dumps('#' + dialog_id + '[open]')})"))
+                routed = page.js(f"!!document.querySelector({json.dumps('#hub-personel-view .easy-hub-slot > #' + dialog_id + '[open]')})")
+                if routed != (label in personnel):
+                    raise AssertionError(f"Personel page routing mismatch (routed={routed}): {label}")
                 if not page.js(f"document.querySelector({json.dumps('#' + dialog_id)})?.contains(document.activeElement)"):
                     raise AssertionError(f"Initial focus outside dialog: {label}")
+                # Personel tools open inside the page (non-modal): Tab may continue to the next page control,
+                # but only after the tool's own last control.
+                at_last = page.js(f"""(() => {{
+                  window.__keyboardStart = document.activeElement;
+                  const items = [...document.querySelector({json.dumps('#' + dialog_id)})
+                    .querySelectorAll('a[href], button, input, select, textarea, [tabindex]')]
+                    .filter(n => n.tabIndex >= 0 && !n.disabled && n.getClientRects().length);
+                  return items.at(-1) === document.activeElement;
+                }})()""")
                 press_key(page, "Tab", 9)
                 if not page.js(f"document.querySelector({json.dumps('#' + dialog_id)})?.contains(document.activeElement)"):
-                    raise AssertionError(f"Tab moved focus outside dialog: {label}")
+                    if not (routed and at_last):
+                        raise AssertionError(f"Tab moved focus outside dialog: {label}")
+                    page.js("window.__keyboardStart.focus()")
                 if dialog_id == "operations-center":
                     tool = None
                     for _ in range(10):
@@ -239,9 +260,18 @@ def run(folder):
                         f"document.activeElement?.dataset.opsTool === {json.dumps(tool)}"
                         " && document.activeElement?.isConnected"))
                 press_key(page, "Escape", 27)
-                until(f"dialog closed and focus returned: {label}", lambda: page.js(
-                    f"!document.querySelector({json.dumps('#' + dialog_id)})?.open"
-                    " && document.activeElement === document.querySelector('#tools-menu-button')"))
+                if routed:
+                    tile = json.dumps(" ".join(label.split()))
+                    until(f"tool closed inside the Personel page and focus returned to its tile: {label}", lambda: page.js(
+                        f"!document.querySelector({json.dumps('#' + dialog_id)})?.open && state.view === 'hub-personel'"
+                        " && document.activeElement?.matches('#hub-personel-view .easy-hub-tile-open')"
+                        f" && document.activeElement.title.replace(/\\s+/g, ' ') === {tile}"))
+                    page.js("switchView('schedule')")
+                    until("back on the schedule", lambda: page.js("state.view === 'schedule'"))
+                else:
+                    until(f"dialog closed and focus returned: {label}", lambda: page.js(
+                        f"!document.querySelector({json.dumps('#' + dialog_id)})?.open"
+                        " && document.activeElement === document.querySelector('#tools-menu-button')"))
                 time.sleep(0.1)
                 print(f"PASS keyboard open/Tab/Escape/focus: {label}", flush=True)
             errors = page.js("window.__keyboardErrors")

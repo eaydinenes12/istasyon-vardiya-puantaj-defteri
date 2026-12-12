@@ -7,6 +7,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
 import re
 import secrets
 import ssl
@@ -15,12 +16,13 @@ import socket
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import access
 import access_services
 import controls
 import linked_leave
+import mobile_manager
 import operations
 import scheduling
 from storage import Store
@@ -171,12 +173,14 @@ def _panel(title, content):
     return f'<section class="panel"><h2>{escape(title)}</h2>{content}</section>'
 
 
-def _page(content, mode, message="", nonce="", manager_only=False):
+def _page(content, mode, message="", nonce="", manager_only=False, workspace=False):
     client_query = "&client=manager" if manager_only else ""
     title = "Vardiya Yönetici" if manager_only else "Vardiya Mobil"
     subtitle = "Yönetici portalı · HTTPS" if manager_only else "Merkezi kayıt · HTTPS"
     nav = "".join(f'<a href="/?mode={key}{client_query}"{" aria-current=true" if key == mode else ""}>{label}</a>'
                   for key, label in _MODES.items())
+    if manager_only:
+        nav = ""
     status = f'<p class="status" role="status">{escape(message)}</p>' if message else ""
     monitor = (f"""<script nonce="{escape(nonce, quote=True)}">
       const sessionTimer=setInterval(async()=>{{
@@ -201,7 +205,7 @@ def _page(content, mode, message="", nonce="", manager_only=False):
       }},5000);
     </script>""" if nonce else "")
     return f"""<!doctype html><html lang="tr"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title><style>{_STYLE}</style><body class="{mode}">
+<title>{title}</title><meta name="vardiya-manager-protocol" content="2"><style>{_STYLE}{mobile_manager.STYLE if manager_only else ""}</style><body class="{mode}{" manager" if manager_only else ""}{" workspace" if workspace else ""}">
 <header><h1>{title}</h1><p>{subtitle}</p></header>
 <main><nav aria-label="Ekran düzeni">{nav}</nav>{status}<div class="panels">{content}</div></main>{monitor}</body></html>"""
 
@@ -463,8 +467,11 @@ def _manager(store, mode, csrf, selected_day, client=""):
         f'<ul>{result}</ul>') + _panel("Açık vardiyalar", open_shift_panel)
 
 
-def _edit_day(store, fields, authorize):
-    if set(fields) != {"day", "row_id", "revision", "start", "end"} or not re.fullmatch(r"[a-f0-9]{32}", fields["revision"]):
+def _edit_day(store, fields, authorize, *, cell=False):
+    expected = {"day", "row_id", "revision", "start", "end"}
+    if cell:
+        expected |= {"kind", "custom_code"}
+    if set(fields) != expected or not re.fullmatch(r"[a-f0-9]{32}", fields["revision"]):
         raise ValueError("Gün düzenleme isteği geçersiz.")
     day = date.fromisoformat(fields["day"]).isoformat()
     month = scheduling.validate_month(day[:7])
@@ -475,14 +482,27 @@ def _edit_day(store, fields, authorize):
         entries = operations._shift_copy(current)
         row = next((row for row in entries if row["row_id"] == fields["row_id"]), None)
         shift = row["days"].get(day) if row else None
-        if not shift or shift.get("kind") != "work" or row["employee_id"] not in {
-                person["id"] for person in store.people(active_only=True)}:
+        if (not row or row["employee_id"] not in {person["id"] for person in store.people(active_only=True)}
+                or (not cell and (not shift or shift.get("kind") != "work"))):
             raise ValueError("Bu gün için düzenlenebilir çalışma vardiyası bulunamadı.")
-        old_end = scheduling._time_interval(day, shift["start"], shift["end"])[1]
-        shift.update(start=fields["start"], end=fields["end"])
+        shift = shift or {}
+        old_end = (scheduling._time_interval(day, shift["start"], shift["end"])[1]
+                   if shift.get("kind") == "work" else datetime.fromisoformat(day))
+        kind = fields["kind"] if cell else "work"
+        changed = shift.copy() if kind == shift.get("kind") else {}
+        changed["kind"] = kind
+        for key in ("fill_color", "note"):
+            if key in shift:
+                changed[key] = shift[key]
+        if kind == "work":
+            changed.update(start=fields["start"], end=fields["end"])
+        elif kind == "custom":
+            changed["custom_code"] = fields["custom_code"]
+        row["days"][day] = changed
         entries = scheduling.normalize_schedule_entries(month, entries, store.people())
-        normalized = next(row for row in entries if row["row_id"] == fields["row_id"])["days"][day]
-        new_end = scheduling._time_interval(day, normalized["start"], normalized["end"])[1]
+        normalized = next(row for row in entries if row["row_id"] == fields["row_id"])["days"].get(day, {})
+        new_end = (scheduling._time_interval(day, normalized["start"], normalized["end"])[1]
+                   if normalized.get("kind") == "work" else datetime.fromisoformat(day))
         store.assert_date_range_unlocked(day, max(old_end, new_end).date().isoformat())
         neighbors = [entry for period in scheduling.adjacent_months(month) if period != month
                      for entry in store.schedule_month(period)["entries"]]
@@ -496,7 +516,7 @@ def _edit_day(store, fields, authorize):
         return entries
 
     if not store._save_month("schedule_months", month, None, fields["revision"], "schedule.mobile_edit",
-                             f"Mobil vardiya saati düzenlendi: {day}", prepare_payload=prepare):
+                             f"Mobil vardiya hücresi düzenlendi: {day}", prepare_payload=prepare, authorize=authorize):
         raise ValueError("Vardiya başka bir kullanıcı tarafından değiştirildi; güncel günü yeniden açın.")
     return day
 
@@ -555,7 +575,7 @@ class MobileHandler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         pass
 
-    def _send(self, status, body, cookie=None, csp_nonce=""):
+    def _send(self, status, body, cookie=None, csp_nonce="", location=None):
         content = body.encode("utf-8")
         self.send_response(status)
         csp = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -570,6 +590,20 @@ class MobileHandler(BaseHTTPRequestHandler):
         if cookie is not None:
             ttl = 1800 if cookie else 0
             self.send_header("Set-Cookie", f"{_COOKIE}={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={ttl}")
+        if location is not None:
+            self.send_header("Location", location)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _excel(self, content, filename):
+        self.send_response(200)
+        for name, value in (
+            ("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            ("Content-Disposition", f'attachment; filename="{filename}"'),
+            ("Content-Length", str(len(content))), ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "default-src 'none'"),
+        ):
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(content)
 
@@ -614,14 +648,22 @@ class MobileHandler(BaseHTTPRequestHandler):
         routes = {"/employee-login", "/admin-login", "/logout", "/request", "/review", "/edit",
                   "/swap-response", "/plan-read", "/period-review", "/period-decision", "/open-shift-response",
                   "/open-shift-create", "/open-shift-cancel", "/open-shift-approve", "/device-session-revoke"}
+        routes.update(mobile_manager.POST_PAGES)
+        manager_page = parsed.path in mobile_manager.PAGES or parsed.path in mobile_manager.EXPORTS
         if self.headers.get("Host") != urlsplit(self.server.origin).netloc or parsed.netloc \
-                or parsed.path not in (routes if write else {"/", "/session", "/plan-read"}):
+                or parsed.path not in (routes if write else {"/", "/session", "/plan-read", *mobile_manager.PAGES, *mobile_manager.EXPORTS}):
             self._send(404, "Sayfa bulunamadı.")
             return
         mode = "auto"
         manager_only = False
         try:
-            query = parse_qs(parsed.query, max_num_fields=4)
+            query = parse_qs(parsed.query, max_num_fields=7)
+            if any(len(values) != 1 for values in query.values()) or set(query) - {"mode", "client", "day", "month", "week", "kind", "revision"}:
+                raise ValueError("Ekran seçimi geçersiz.")
+            kind = query.get("kind", ["schedule"])[0]
+            revision = query.get("revision", [""])[0]
+            if kind not in ("schedule", "attendance") or not re.fullmatch(r"(?:[a-f0-9]{32})?", revision):
+                raise ValueError("Arşiv veya şablon seçimi geçersiz.")
             mode = query.get("mode", ["auto"])[0]
             if mode not in _MODES:
                 mode = "auto"
@@ -630,6 +672,17 @@ class MobileHandler(BaseHTTPRequestHandler):
                 raise ValueError("Mobil istemci türü geçersiz.")
             manager_only = self.server.manager_only or client == "manager"
             day = date.fromisoformat(query.get("day", [date.today().isoformat()])[0]).isoformat()
+            month = scheduling.validate_month(query.get("month", [day[:7]])[0])
+            if "month" in query and "day" not in query:
+                day = month + "-01"
+            week_value = query.get("week", ["0"])[0]
+            if not re.fullmatch(r"[0-5]", week_value):
+                raise ValueError("Hafta seçimi geçersiz.")
+            week = int(week_value)
+            template_page = parsed.path in {"/manager/templates", "/manager/template-print",
+                                            "/manager/template-schedule.xlsx", "/manager/template-attendance.xlsx"}
+            if not template_page and week >= len(scheduling.week_starts(month)):
+                raise ValueError("Seçilen hafta bu ayda bulunmuyor.")
             with Store(self.server.data_path) as store:
                 raw, record = self._session(store)
                 clear_cookie = bool(manager_only and record and record["role"] != "admin")
@@ -643,13 +696,17 @@ class MobileHandler(BaseHTTPRequestHandler):
                 if not write and parsed.path == "/session":
                     self._send(204 if record else 401, "")
                     return
+                if manager_page and (not record or record["role"] != "admin"):
+                    self._send(403, _page(_login(mode, True), mode, "Bu ekran için yönetici girişi gerekir.",
+                                          manager_only=True))
+                    return
                 message, cookie = "", "" if clear_cookie else None
                 if write:
                     if self.headers.get("Origin") != self.server.origin or self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
                         self._send(403, "İstek doğrulanamadı.")
                         return
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= (8192 if parsed.path == "/period-decision" else 2048):
+                    if not 0 < length <= (8192 if parsed.path in {"/period-decision", "/manager/task-add"} else 2048):
                         self._send(413, "İstek çok büyük veya boş.")
                         return
                     pairs = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True,
@@ -696,24 +753,61 @@ class MobileHandler(BaseHTTPRequestHandler):
                     else:
                         message, selected = self._write(store, record, parsed.path, fields)
                         day = selected or day
+                        month = selected[:7] if selected else month
+                        if parsed.path in mobile_manager.POST_PAGES:
+                            if parsed.path == "/manager/template-print":
+                                kind, week = fields["kind"], int(fields["index"])
+                            else:
+                                week = min(week, len(scheduling.week_starts(month)) - 1)
+                            with self.server.guard:
+                                record["notice"] = message
+                            location = mobile_manager.POST_PAGES[parsed.path] + "?" + urlencode(
+                                {"mode": mode, "client": "manager", "month": month, "week": week, "kind": kind})
+                            self._send(303, "", location=location)
+                            return
                 if not record:
                     content = _login(mode, manager_only)
                 else:
-                    content = (_employee(store, record["identity"], mode, record["csrf"], record["credential"],
-                                         record["device_session_id"]) if record["role"] == "employee"
-                               else _manager(store, mode, record["csrf"], day,
-                                             "manager" if manager_only or record.get("client") == "manager" else ""))
-                    manager_only = manager_only or record.get("client") == "manager"
+                    manager_only = manager_only or record["role"] == "admin"
+                    if record["role"] == "employee":
+                        content = _employee(store, record["identity"], mode, record["csrf"], record["credential"],
+                                            record["device_session_id"])
+                    elif manager_page:
+                        store.connection.execute("BEGIN")
+                        if self._session(store)[1] is None:
+                            raise ValueError("Yönetici oturumu artık geçerli değil.")
+                        if parsed.path in mobile_manager.EXPORTS:
+                            if parsed.path == mobile_manager.EXPORT:
+                                data, filename = mobile_manager.attendance_excel(store, month)
+                            else:
+                                template_kind = "schedule" if parsed.path == "/manager/template-schedule.xlsx" else "attendance"
+                                data, filename = mobile_manager.template_excel(store, template_kind, month, week)
+                            store.connection.rollback()
+                            self._excel(data, filename)
+                            return
+                        content = mobile_manager.render(store, parsed.path, month, week, record["csrf"], kind, revision)
+                        store.connection.rollback()
+                    else:
+                        content = mobile_manager.navigation(month) + _manager(
+                            store, mode, record["csrf"], day, "manager")
+                    with self.server.guard:
+                        message = message or record.pop("notice", "")
                     content += _form("logout", mode, "<button>Oturumu kapat</button>", csrf=record["csrf"],
                                      client="manager" if manager_only else "")
                 nonce = secrets.token_urlsafe(18) if record else ""
-                self._send(200, _page(content, mode, message, nonce, manager_only), cookie, nonce)
+                self._send(200, _page(content, mode, message, nonce, manager_only, manager_page), cookie, nonce)
         except (ValueError, UnicodeError) as exc:
             self._send(400, _page(_panel("İşlem yapılmadı", '<p><a href="/">Güncel ekrana dön</a></p>'), mode,
                                   str(exc), manager_only=manager_only))
         except sqlite3.IntegrityError:
             self._send(409, _page(_panel("Kayıt değişmedi", '<p><a href="/">Güncel ekrana dön</a></p>'), mode,
                                   "Vardiya korumalı veya kayıt eş zamanlı değişti."))
+        except (OSError, sqlite3.OperationalError):
+            logging.getLogger(__name__).exception("Mobil depolama işlemi tamamlanamadı")
+            self._send(503, _page(_panel("İşlem sonucu doğrulanamadı",
+                                        '<p>İşlemi tekrarlamadan önce güncel kaydı kontrol edin.</p>'),
+                                  mode, "Depolama, yedek veya veri bağlantısı hatası. Yöneticiye başvurun.",
+                                  manager_only=manager_only))
 
     def _write(self, store, record, path, fields):
         if record["role"] == "employee" and path in ("/request", "/swap-response", "/plan-read", "/period-review",
@@ -784,8 +878,9 @@ class MobileHandler(BaseHTTPRequestHandler):
             message = ("Toplama süresi doldu; değişiklik talebiniz yönetici incelemesine gönderildi."
                        if classification == "late" else "Talebiniz kaydedildi.")
             return message, None
-        if record["role"] == "admin" and path in ("/review", "/edit", "/period-decision",
-                                                  "/open-shift-create", "/open-shift-cancel", "/open-shift-approve"):
+        if record["role"] == "admin" and path in {"/review", "/edit", "/period-decision",
+                                                "/open-shift-create", "/open-shift-cancel", "/open-shift-approve",
+                                                *mobile_manager.POST_PAGES}:
             store.actor = record["identity"]
             def authorize():
                 user = next((user for user in store._user_records() if user["username"] == store.actor), {})
@@ -795,6 +890,10 @@ class MobileHandler(BaseHTTPRequestHandler):
                     raise ValueError("Yönetici oturumu artık geçerli değil.")
             if path == "/edit":
                 return "Vardiya kaydedildi.", _edit_day(store, fields, authorize)
+            if path == "/manager/schedule-cell":
+                return "Vardiya kaydedildi; planı ayrıca yayımlayın.", _edit_day(store, fields, authorize, cell=True)
+            if path in mobile_manager.POST_PAGES:
+                return mobile_manager.write(store, path, fields, authorize)
             if path in ("/open-shift-create", "/open-shift-cancel", "/open-shift-approve"):
                 import open_shifts
                 if path == "/open-shift-create":

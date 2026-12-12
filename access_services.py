@@ -199,6 +199,7 @@ WRITE_ROUTES = {
     ("POST", "/api/forms/preview"): "documents",
     ("POST", "/api/schedule/suggestion-check"): "schedule.read",
     ("POST", "/api/schedule/compare-plans"): "schedule.read",
+    ("POST", "/api/attendance/preview"): "attendance.read",
     ("POST", "/api/import-extract"): "schedule.read",
     ("POST", "/api/import-preview"): "schedule.read",
     ("POST", "/api/import-mapped-preview"): "schedule.read",

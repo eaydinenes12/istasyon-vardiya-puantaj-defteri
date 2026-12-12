@@ -62,6 +62,8 @@ class PersonnelViewBrowserTests(unittest.TestCase):
             self.skipTest("Chrome is not installed")
         script = (Path(__file__).resolve().parents[1] / "web" / "extras.js").read_text(encoding="utf-8")
         script = script[script.index("function scheduleRowsForPeople()"):script.index("async function openRotation()")]
+        helpers = (Path(__file__).resolve().parents[1] / "web" / "work-editor.js").read_text(encoding="utf-8")
+        helpers = helpers[:helpers.index("function openSchedulePersonRemoval(")]
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, executable_path=str(chrome))
             try:
@@ -72,7 +74,7 @@ class PersonnelViewBrowserTests(unittest.TestCase):
                     {employee_id:9007199254740991,row_id:"boundary"},
                     {employee_id:9007199254740992,row_id:"unsafe1"},
                     {employee_id:9007199254740993,row_id:"unsafe2"}]}};
-                """ + script)
+                """ + helpers + script)
                 self.assertEqual(page.evaluate("scheduleRowsForPeople().map(row => row.row_id)"), ["safe", "boundary"])
             finally:
                 browser.close()

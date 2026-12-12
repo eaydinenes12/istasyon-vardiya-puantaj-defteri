@@ -11,7 +11,7 @@ try {
     $sdkRoot = (Resolve-Path $Sdk).Path
     $tools = Join-Path $sdkRoot 'build-tools\35.0.0'
     $platform = Join-Path $sdkRoot 'platforms\android-35\android.jar'
-    $out = $Output
+    $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
     $classes = Join-Path $out 'classes'
     $dex = Join-Path $out 'dex'
     New-Item -ItemType Directory -Force $classes | Out-Null
@@ -21,10 +21,20 @@ try {
     $aligned = Join-Path $out 'aligned.apk'
     $apk = Join-Path $out 'VardiyaYonetici-Onizleme.apk'
     $keystore = Join-Path $out 'preview-signing.p12'
+    $previewManifest = Join-Path $out 'AndroidManifest.xml'
+    [xml]$manifest = Get-Content -LiteralPath 'android\AndroidManifest.xml' -Raw -Encoding UTF8
+    $androidNamespace = 'http://schemas.android.com/apk/res/android'
+    $manifest.manifest.SetAttribute('package', 'tr.vardiyapuantaj.mobile.preview')
+    $manifest.manifest.SetAttribute('versionCode', $androidNamespace, '3')
+    $manifest.manifest.SetAttribute('versionName', $androidNamespace, '1.2.0-preview')
+    $manifest.manifest.application.SetAttribute('label', $androidNamespace, 'Vardiya Yonetici Aday')
+    $manifest.manifest.application.activity.SetAttribute('name', $androidNamespace, 'tr.vardiyapuantaj.mobile.MainActivity')
+    $manifest.manifest.application.activity.SetAttribute('label', $androidNamespace, 'Vardiya Yonetici Aday')
+    $manifest.Save([System.IO.Path]::GetFullPath($previewManifest))
     function Assert-Native { if ($LASTEXITCODE -ne 0) { throw "Android build command failed: $LASTEXITCODE" } }
     & "$tools\aapt2.exe" compile --dir 'android\res' -o $resources
     Assert-Native
-    & "$tools\aapt2.exe" link -I $platform --manifest 'android\AndroidManifest.xml' -o $unsigned $resources
+    & "$tools\aapt2.exe" link -I $platform --manifest $previewManifest -o $unsigned $resources
     Assert-Native
     $source = 'android\src\tr\vardiyapuantaj\mobile\MainActivity.java'
     & "$env:JAVA_HOME\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $platform -d $classes $source

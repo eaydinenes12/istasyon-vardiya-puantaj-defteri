@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import errno
+import hashlib
 import math
 import re
 import shutil
@@ -1659,6 +1660,49 @@ def _shift_type(value: Any) -> str:
     return value.strip()
 
 
+def schedule_entry_in_week(row: dict[str, Any], monday: date | str) -> bool:
+    key = monday.isoformat() if isinstance(monday, date) else monday
+    return "weeks" not in row or key in row["weeks"]
+
+
+def overtime_source(entries: list[dict[str, Any]], employee_id: int, day: str,
+                    rules: dict[str, Any] | None = None, person: dict[str, Any] | None = None) -> str:
+    rules = normalize_overtime_settings(rules or {})
+    limit, breaks = person_overtime_rule(person, round(rules["daily_limit_hours"] * 60), rules["break_rules"])
+    first = last = date.fromisoformat(day)
+    if not limit and rules["weekly_limit_hours"]:
+        first -= timedelta(days=(first.weekday() - rules["week_start"]) % 7)
+        last = first + timedelta(days=6)
+    shifts = sorted(
+        (key, row["section"], item.get("kind", ""), item.get("start", ""), item.get("end", ""))
+        for row in entries if int(row["employee_id"]) == employee_id
+        for key, item in row.get("days", {}).items()
+        if first.isoformat() <= key <= last.isoformat()
+        or (not limit and key == (first - timedelta(days=1)).isoformat()
+            and item.get("kind") == "work" and item["end"] < item["start"])
+    )
+    holidays = [holiday_window(first + timedelta(days=offset)) for offset in range((last - first).days + 2)]
+    return hashlib.sha256(repr((employee_id, day, shifts, limit, breaks, rules["weekly_limit_hours"],
+                               rules["week_start"], holidays)).encode("utf-8")).hexdigest()
+
+
+def schedule_overtime_overrides(entries: list[dict[str, Any]], rules=None,
+                                person_rules=None) -> dict[int, dict[str, dict[str, Any]]]:
+    result: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for row in entries:
+        employee_id = int(row["employee_id"])
+        for day, item in row.get("days", {}).items():
+            if "overtime_hours" not in item:
+                continue
+            result[employee_id][day] = {
+                "hours": item["overtime_hours"],
+                "basis": item.get("overtime_basis", ""),
+                "review": bool(item.get("overtime_basis")) and item["overtime_basis"] != overtime_source(
+                    entries, employee_id, day, rules, (person_rules or {}).get(employee_id)),
+            }
+    return dict(result)
+
+
 def normalize_schedule_entries(
     month: str,
     entries: Any,
@@ -1667,12 +1711,14 @@ def normalize_schedule_entries(
     validated_days: dict[tuple[str, str], dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     validate_month(month)
-    if not isinstance(entries, list) or len(entries) > 300:
-        raise ValueError("Vardiya satır sayısı 0-300 arasında olmalıdır.")
+    maximum_rows = 300 * len(week_starts(month))
+    if not isinstance(entries, list) or len(entries) > maximum_rows:
+        raise ValueError(f"Hafta kapsamlarıyla birlikte vardiya satır sayısı 0-{maximum_rows} arasında olmalıdır.")
     people = {int(person["id"]) for person in staff}
     seen_rows: set[str] = set()
-    seen_assignments: set[tuple[int, str]] = set()
-    seen_slots: dict[str, set[int]] = defaultdict(set)
+    seen_assignments: set[tuple[int, str, str]] = set()
+    seen_slots: dict[tuple[str, str], set[int]] = defaultdict(set)
+    all_weeks = [day.isoformat() for day in week_starts(month)]
     allowed_dates = {item.isoformat() for item in month_dates(month)}
     cleaned = []
     section_counts = defaultdict(int)
@@ -1689,6 +1735,10 @@ def normalize_schedule_entries(
             raise ValueError("Vardiya satırındaki personel bulunamadı.")
         if section not in section_names():
             raise ValueError("Vardiya bölümü tanımlı bölümlerden biri olmalıdır.")
+        weeks = row.get("weeks", all_weeks)
+        if (not isinstance(weeks, list) or any(not isinstance(week, str) or week not in all_weeks for week in weeks)
+                or len(set(weeks)) != len(weeks)):
+            raise ValueError("Personelin çizelge haftaları seçili aya ait olmalıdır.")
         slot = row.get("slot")
         if slot is not None:
             if (
@@ -1698,24 +1748,28 @@ def normalize_schedule_entries(
                 or slot > section_capacity(section)
             ):
                 raise ValueError("Vardiya satırının şablon konumu geçersiz.")
-            if slot in seen_slots[section]:
-                raise ValueError("Aynı bölümde iki personel aynı şablon satırına atanamaz.")
-            seen_slots[section].add(slot)
-        section_counts[section] += 1
-        if section_counts[section] > section_capacity(section):
-            raise ValueError(
-                f"{section} bölümünde en fazla {section_capacity(section)} personel satırı olabilir. "
-                "Satır sayısını Araçlar › Bölümler ve satırlar penceresinden artırabilirsiniz."
-            )
-        assignment = (employee_id, section)
-        if assignment in seen_assignments:
-            raise ValueError("Aynı personel aynı bölümde birden fazla satıra eklenemez.")
+            if any(slot in seen_slots[(section, week)] for week in weeks):
+                raise ValueError("Aynı hafta ve bölümde iki personel aynı şablon satırına atanamaz.")
+            for week in weeks:
+                seen_slots[(section, week)].add(slot)
+        for week in weeks:
+            section_counts[(section, week)] += 1
+            if section_counts[(section, week)] > section_capacity(section):
+                raise ValueError(
+                    f"{section} bölümünde bir haftada en fazla {section_capacity(section)} personel satırı olabilir. "
+                    "Satır sayısını Araçlar › Bölümler ve satırlar penceresinden artırabilirsiniz."
+                )
+            if (employee_id, section, week) in seen_assignments:
+                raise ValueError("Aynı personel aynı hafta ve bölümde birden fazla satıra eklenemez.")
         if not isinstance(days, dict):
             raise ValueError("Günlük vardiya girişleri geçersiz.")
         normalized_days: dict[str, dict[str, str]] = {}
         for day_text, entry in days.items():
             if day_text not in allowed_dates:
                 raise ValueError("Vardiya tarihi seçili ayın dışında.")
+            day = date.fromisoformat(day_text)
+            if (day - timedelta(days=day.weekday())).isoformat() not in weeks:
+                raise ValueError(f"{day_text}: kayıt bulunan hafta personel satırından gizlenemez.")
             if not isinstance(entry, dict):
                 raise ValueError("Günlük vardiya kaydı geçersiz.")
             previous = validated_days.get((row_id, day_text)) if validated_days is not None else None
@@ -1725,7 +1779,7 @@ def normalize_schedule_entries(
             kind = entry.get("kind", "")
             if kind not in SCHEDULE_KINDS:
                 raise ValueError("Vardiya türü geçersiz.")
-            if kind == "":
+            if kind == "" and "overtime_hours" not in entry and not entry.get("overtime_confirmed"):
                 continue
             if kind == "work":
                 start = _validate_time(entry.get("start"))
@@ -1765,8 +1819,24 @@ def normalize_schedule_entries(
                 raise ValueError("Hücre notu en fazla 200 karakter olabilir.")
             if note.strip():
                 normalized_days[day_text]["note"] = note.strip()
+            if "overtime_hours" in entry:
+                hours = entry["overtime_hours"]
+                if (isinstance(hours, bool) or not isinstance(hours, (int, float))
+                        or not math.isfinite(hours) or not 0 <= hours <= 24):
+                    raise ValueError(f"{day_text}: günlük manuel mesai 0–24 saat arasında olmalıdır.")
+                normalized_days[day_text]["overtime_hours"] = round(float(hours), 2)
+                basis = entry.get("overtime_basis")
+                if basis is not None:
+                    if not isinstance(basis, str) or not re.fullmatch(r"[a-f0-9]{64}", basis):
+                        raise ValueError(f"{day_text}: manuel mesai kaynak kaydı geçersiz.")
+                    normalized_days[day_text]["overtime_basis"] = basis
+            if "overtime_confirmed" in entry:
+                if type(entry["overtime_confirmed"]) is not bool:
+                    raise ValueError(f"{day_text}: manuel mesai onayı geçersiz.")
+                if entry["overtime_confirmed"]:
+                    normalized_days[day_text]["overtime_confirmed"] = True
         seen_rows.add(row_id)
-        seen_assignments.add(assignment)
+        seen_assignments.update((employee_id, section, week) for week in weeks)
         normalized_row = {
             "row_id": row_id.strip(),
             "employee_id": employee_id,
@@ -1775,23 +1845,33 @@ def normalize_schedule_entries(
         }
         if slot is not None:
             normalized_row["slot"] = slot
+        if "weeks" in row:
+            normalized_row["weeks"] = sorted(weeks)
         cleaned.append(normalized_row)
 
     if len({row["employee_id"] for row in cleaned}) > MAX_MONTH_PERSONNEL:
         raise ValueError(f"Bir ayın çizelgesinde en fazla {MAX_MONTH_PERSONNEL} farklı personel olabilir.")
     for section in section_names():
         section_entries = [row for row in cleaned if row["section"] == section]
-        used_slots = {row["slot"] for row in section_entries if "slot" in row}
-        free_slots = iter(
-            slot for slot in range(1, section_capacity(section) + 1)
-            if slot not in used_slots
-        )
         unassigned = sorted(
             (row for row in section_entries if "slot" not in row),
             key=lambda row: (row["employee_id"], row["row_id"]),
         )
         for row in unassigned:
-            row["slot"] = next(free_slots)
+            weeks = row.get("weeks", all_weeks)
+            row["slot"] = next(slot for slot in range(1, section_capacity(section) + 1)
+                               if all(slot not in seen_slots[(section, week)] for week in weeks))
+            for week in weeks:
+                seen_slots[(section, week)].add(row["slot"])
+    manual_days = set()
+    for row in cleaned:
+        for day, item in row["days"].items():
+            if "overtime_hours" not in item:
+                continue
+            key = (row["employee_id"], day)
+            if key in manual_days:
+                raise ValueError(f"{day}: aynı personel-gün için yalnız bir manuel mesai kaydı olabilir.")
+            manual_days.add(key)
     return cleaned
 
 
@@ -2032,11 +2112,43 @@ def person_overtime_rule(person: dict[str, Any] | None, limit_minutes: int, brea
     return limit_minutes, ([] if person.get("break_exempt") else break_rules)
 
 
-def weekly_schedule_overtime(
+def overtime_period(day: str, rules: dict[str, Any], person: dict[str, Any] | None = None) -> str:
+    limit, _ = person_overtime_rule(person, round(rules["daily_limit_hours"] * 60), rules["break_rules"])
+    if limit or not rules["weekly_limit_hours"]:
+        return day[:7]
+    value = date.fromisoformat(day)
+    return (value - timedelta(days=(value.weekday() - rules["week_start"]) % 7)).strftime("%Y-%m")
+
+
+def _weekly_calendar_overtime(intervals, weekly_limit, week_start):
+    """Keep the legacy week-start accounting period; allocate excess chronologically."""
+    if not intervals or not weekly_limit:
+        return {}
+    cursor = min(start.date() for start, _ in intervals)
+    cursor -= timedelta(days=(cursor.weekday() - week_start) % 7)
+    last = max(end.date() for _, end in intervals)
+    result = {}
+    while cursor <= last:
+        remaining = weekly_limit
+        for offset in range(7):
+            day = cursor + timedelta(days=offset)
+            begin = datetime.combine(day, time.min)
+            worked = _union_minutes(intervals, begin, begin + timedelta(days=1))
+            if worked:
+                result[day.isoformat()] = max(0, worked - remaining)
+                remaining = max(0, remaining - worked)
+        cursor += timedelta(days=7)
+    return result
+
+
+def schedule_daily_overtime(
     entries: list[dict[str, Any]], limit_minutes: int, break_rules: Any = (),
     person_rules: dict[int, dict[str, Any]] | None = None,
-) -> dict[int, dict[str, int]]:
-    """Daily overtime minutes per employee from schedule entries (any month)."""
+    weekly_limit_minutes: int = 0, week_start: int = 0,
+) -> dict[int, dict[str, dict[str, Any]]]:
+    """Automatic and effective daily minutes, including explicit manual zeroes."""
+    settings = {"daily_limit_hours": limit_minutes / 60, "weekly_limit_hours": weekly_limit_minutes / 60,
+                "week_start": week_start, "break_rules": break_rules}
     intervals: dict[int, list[tuple[datetime, datetime]]] = defaultdict(list)
     for row in entries:
         for day_text, item in row.get("days", {}).items():
@@ -2045,9 +2157,40 @@ def weekly_schedule_overtime(
     result = {}
     for employee_id, items in intervals.items():
         limit, rules = person_overtime_rule((person_rules or {}).get(employee_id), limit_minutes, break_rules)
-        if limit:
-            result[employee_id] = daily_overtime_minutes(sorted(items), limit, rules)
+        result[employee_id] = {
+            day: {**detail, "computed": detail["overtime"], "manual": False, "review": False}
+            for day, detail in daily_overtime_details(sorted(items), limit, rules).items()
+        }
+        if not limit and weekly_limit_minutes:
+            for day, minutes in _weekly_calendar_overtime(items, weekly_limit_minutes, week_start).items():
+                detail = result[employee_id].setdefault(day, {
+                    "worked": _union_minutes(items, datetime.fromisoformat(day), datetime.fromisoformat(day) + timedelta(days=1)),
+                    "break": 0, "holiday": 0, "limit": 0, "manual": False, "review": False,
+                })
+                detail.update(
+                    worked=_union_minutes(items, datetime.fromisoformat(day), datetime.fromisoformat(day) + timedelta(days=1)),
+                    computed=minutes, overtime=minutes, **{"break": 0, "holiday": 0, "limit": 0},
+                )
+    for employee_id, days in schedule_overtime_overrides(entries, settings, person_rules).items():
+        for day, manual in days.items():
+            detail = result.setdefault(employee_id, {}).setdefault(
+                day, {"worked": 0, "break": 0, "holiday": 0, "limit": 0, "computed": 0},
+            )
+            detail.update(overtime=manual["hours"] * 60, manual=True, review=manual["review"])
+    for employee_id, days in result.items():
+        for day, detail in days.items():
+            detail["accounting_month"] = overtime_period(day, settings, (person_rules or {}).get(employee_id))
     return result
+
+
+def weekly_schedule_overtime(
+    entries: list[dict[str, Any]], limit_minutes: int, break_rules: Any = (),
+    person_rules: dict[int, dict[str, Any]] | None = None,
+    weekly_limit_minutes: int = 0, week_start: int = 0,
+) -> dict[int, dict[str, int]]:
+    return {person: {day: detail["overtime"] for day, detail in days.items()}
+            for person, days in schedule_daily_overtime(
+                entries, limit_minutes, break_rules, person_rules, weekly_limit_minutes, week_start).items()}
 
 
 def schedule_week_totals(
@@ -2061,6 +2204,7 @@ def schedule_week_totals(
     )
     daily = weekly_schedule_overtime(
         entries, round(rules["daily_limit_hours"] * 60), rules["break_rules"], person_rules,
+        round(rules["weekly_limit_hours"] * 60), rules["week_start"],
     )
     result: dict[int, dict[str, tuple[float, float]]] = {}
     for employee_id, days in daily.items():
@@ -2123,8 +2267,6 @@ def calculate_attendance(
                 start, end = _time_interval(day_text, item["start"], item["end"])
                 attendance_code = normalize_attendance_code(item.get("attendance_code", "X"))
                 candidates[(employee_id, day_text)].append(attendance_code)
-                if end.date() != start.date():
-                    candidates[(employee_id, end.date().isoformat())].append("G.Ç")
                 intervals[employee_id].append((start, end))
             elif kind == "custom":
                 candidates[(employee_id, day_text)].append(normalize_attendance_code(item.get("custom_code", "")))
@@ -2134,6 +2276,7 @@ def calculate_attendance(
     warnings = []
     rows = []
     global_daily_limit = int(round(rules.get("daily_limit_hours", 0) * 60))
+    daily_manual = schedule_overtime_overrides(entries, rules, {int(person["id"]): person for person in staff})
     for person in sorted(staff, key=lambda item: (item.get("sort", 10**6), item["name"].casefold(), int(item["id"]))):
         employee_id = int(person["id"])
         employee_codes: dict[str, str] = {}
@@ -2147,6 +2290,9 @@ def calculate_attendance(
             fixed_end = person.get("fixed_end") or "16:00"
             for day in dates:
                 day_text = day.isoformat()
+                if (person.get("hire_date") and day_text < person["hire_date"]
+                        or person.get("exit_date") and day_text > person["exit_date"]):
+                    continue
                 active_pattern = fixed_pattern_for_date(person, day)
                 code = active_pattern[day.weekday()] if isinstance(active_pattern, (list, tuple)) \
                     and len(active_pattern) == 7 else pattern[day.weekday()]
@@ -2230,20 +2376,28 @@ def calculate_attendance(
         overtime_minutes = 0
         if daily_limit:
             overtime_minutes = int(round(sum(overtime_days.values()) * 60))
-        elif rules["weekly_limit_hours"]:
-            cursor = dates[0] - timedelta(days=(dates[0].weekday() - rules["week_start"]) % 7)
-            weekly_limit = int(round(rules["weekly_limit_hours"] * 60))
-            while cursor <= dates[-1]:
-                week_begin = datetime.combine(cursor, time.min)
-                week_end = week_begin + timedelta(days=7)
-                if cursor.strftime("%Y-%m") == month:
-                    worked_minutes = _union_minutes(merged_intervals, week_begin, week_end)
-                    overtime_minutes += max(0, worked_minutes - weekly_limit)
-                cursor += timedelta(days=7)
+        weekly_days = {}
+        if not daily_limit and rules["weekly_limit_hours"]:
+            weekly_days = _weekly_calendar_overtime(
+                merged_intervals, round(rules["weekly_limit_hours"] * 60), rules["week_start"])
+            overtime_days = {day: round(minutes / 60, 2) for day, minutes in weekly_days.items()
+                             if overtime_period(day, rules, person) == month and minutes}
+            overtime_minutes = sum(minutes for day, minutes in weekly_days.items()
+                                   if overtime_period(day, rules, person) == month)
         computed_overtime = round(overtime_minutes / 60, 2)
+        computed_overtime_days = dict(overtime_days)
+        manual_days = {day: item for day, item in daily_manual.get(employee_id, {}).items()
+                       if overtime_period(day, rules, person) == month}
+        for day, manual in manual_days.items():
+            automatic_minutes = weekly_days.get(day, 0) if not daily_limit else overtime_detail_minutes.get(day, {}).get("overtime", 0)
+            effective_minutes = manual["hours"] * 60
+            overtime_minutes += effective_minutes - automatic_minutes
+            overtime_days[day] = manual["hours"]
+        overtime_minutes = max(0, overtime_minutes)
+        scheduled_overtime = round(overtime_minutes / 60, 2)
         manual_overtime = (overtime_overrides or {}).get(str(employee_id))
         if manual_overtime is not None:
-            overtime_minutes = int(round(float(manual_overtime) * 60))
+            overtime_minutes = float(manual_overtime) * 60
         worked_hours_by_day = {}
         for day in dates:
             day_start = datetime.combine(day, time.min)
@@ -2286,7 +2440,12 @@ def calculate_attendance(
             "ubgt_days": ubgt_days,
             "overtime_hours": round(overtime_minutes / 60, 2),
             "overtime_computed_hours": computed_overtime,
-            "overtime_manual": manual_overtime is not None,
+            "overtime_computed_days": computed_overtime_days,
+            "overtime_scheduled_hours": scheduled_overtime,
+            "overtime_manual": manual_overtime is not None or bool(manual_days),
+            "overtime_monthly_manual": manual_overtime is not None,
+            "overtime_daily_manual": {day: item["hours"] for day, item in manual_days.items()},
+            "overtime_review_days": sorted(day for day, item in manual_days.items() if item["review"]),
             "overtime_days": overtime_days,
             "night_hours": round(night_minutes / 60, 2),
             "notes": {
@@ -2367,6 +2526,7 @@ def attendance_movements(
             elif day_text > last_text:
                 next_ids.add(int(entry["employee_id"]))
     active = {int(person["id"]): bool(person.get("active", True)) for person in staff}
+    profiles = {int(person["id"]): person for person in staff}
     movements = []
     for row in rows:
         employee_id = int(row["employee_id"])
@@ -2385,6 +2545,12 @@ def attendance_movements(
             not active.get(employee_id, True) or (next_ids and employee_id not in next_ids)
         ):
             exit_day = worked_days[-1]
+        profile = profiles.get(employee_id, {})
+        if profile.get("hire_date") and first_text <= profile["hire_date"] <= last_text:
+            hire_day = profile["hire_date"]
+        if profile.get("exit_date") and first_text <= profile["exit_date"] <= last_text:
+            exit_day = profile["exit_date"]
+            resign_day = exit_day
         if hire_day or exit_day or resign_day:
             movements.append({
                 "employee_id": employee_id,
@@ -2740,11 +2906,18 @@ def export_schedule_xlsx(
             {**merged_by_person[(row["employee_id"], row["section"])], "slot": row.get("slot")}
             for row in selected_entries
         ]
-    for row in merged_entries:
-        rows_by_section[row["section"]].append(row)
     weekly_totals = schedule_week_totals(merged_entries, starts, overtime_settings, person_rules)
     leave_remaining = leave_remaining or {}
     for sheet_index, (ws, monday) in enumerate(zip(workbook.worksheets, starts)):
+        rows_by_section = defaultdict(list)
+        source_rows = selected_entries if selected_entries is not None else entries
+        week_rows = _merge_neighbor_entries([
+            row for row in source_rows if schedule_entry_in_week(row, monday)
+        ])
+        merged_days = {(row["employee_id"], row["section"]): row["days"] for row in merged_entries}
+        for row in week_rows:
+            row["days"] = merged_days.get((row["employee_id"], row["section"]), row["days"])
+            rows_by_section[row["section"]].append(row)
         totals_written: set[int] = set()
 
         def write_totals(target: int, employee_id: int, cols: dict[int, int], ws=ws, monday=monday, done=totals_written) -> None:

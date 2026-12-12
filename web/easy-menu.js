@@ -17,7 +17,7 @@
   const RING_DEFAULTS = [
     "tool:Personel listesi", "tool:Otomatik vardiya oluştur", "tool:Belge ve tutanak dosyası",
     "tool:Yönetici özeti", "tool:Excel çıktı önizlemesi", "tool:Ay sonu paketi",
-    "tool:Toplu giriş çalışma alanı", "tool:Personel ana sayfası",
+    "tool:Toplu giriş çalışma alanı", "tool:Personel özeti",
   ];
   const DISABLED_RING_MESSAGE = "Kısayol halkası kapalı. Açmak için Tüm araçlar > Kısayollar > "
     + "Kısayol halkasını aç / kapat seçeneğini kullanın.";
@@ -33,6 +33,9 @@
   };
   const plain = (label) => {
     try { return hubsApi()?.labelFor?.(label) || normalize(label); } catch { return normalize(label); }
+  };
+  const canonical = (id) => {
+    try { return hubsApi()?.canonicalId?.(id) || id; } catch { return id; }
   };
   const catalog = new Map();
   const created = new Map();
@@ -113,15 +116,24 @@
 
   function preferences() {
     const raw = state.uiSettings?.easy_menu || {};
-    const strings = (value) => (Array.isArray(value) ? value.filter((item) => typeof item === "string") : []);
-    const order = strings(raw.order);
+    const strings = (value) => (Array.isArray(value) ? value.filter((item) => typeof item === "string").map(canonical) : []);
+    const order = unique(strings(raw.order));
     return {
       order: order.length ? order : [...VIEWS],
-      hidden: strings(raw.hidden),
+      hidden: unique(strings(raw.hidden)),
       ring_enabled: raw.ring_enabled !== false,
       ring_size: RING_SIZES.includes(raw.ring_size) ? raw.ring_size : RING_DEFAULT_SIZE,
-      ring_items: Array.isArray(raw.ring_items)
-        ? raw.ring_items.filter((item) => item === null || typeof item === "string") : null,
+      ring_items: Array.isArray(raw.ring_items) ? (() => {
+        const seen = new Set();
+        return raw.ring_items.filter((item) => item === null || typeof item === "string").map((item) => {
+          if (item === null) return null;
+          const id = canonical(item);
+          if (seen.has(id)) return null;
+          seen.add(id);
+          return id;
+        });
+      })() : null,
+      labels: raw.labels === "hide" ? "hide" : "show",
     };
   }
 
@@ -146,6 +158,7 @@
           return id;
         });
       })() : null,
+      labels: prefs.labels === "hide" ? "hide" : "show",
     };
   }
 
@@ -309,10 +322,13 @@
     if (nav.lastElementChild !== moreButton) nav.append(moreButton);
     const overflowing = () => nav.clientWidth > 0 && nav.scrollWidth > nav.clientWidth + 2;
     if (!overflowing()) return closeMore();
-    nav.classList.add("easy-nav-compact-1");
-    if (!overflowing()) return closeMore();
-    nav.classList.add("easy-nav-compact-2");
-    if (!overflowing()) return closeMore();
+    // With "Sayfa adlarını göster" the names stay visible; overflow goes to "Daha fazla" instead of icon-only tabs.
+    if (preferences().labels === "hide") {
+      nav.classList.add("easy-nav-compact-1");
+      if (!overflowing()) return closeMore();
+      nav.classList.add("easy-nav-compact-2");
+      if (!overflowing()) return closeMore();
+    }
     // Give the menu bar the room used by the status text and assistant label.
     topbar?.classList.add("easy-topbar-tight");
     if (!overflowing()) return closeMore();
@@ -335,6 +351,7 @@
     const order = effectiveOrder(prefs);
     const hidden = new Set(prefs.hidden);
     const shown = new Set(order);
+    nav.classList.toggle("easy-nav-labels-hidden", prefs.labels === "hide");
     const wanted = [toolsButton];
     for (const id of order) {
       const item = catalog.get(id);
@@ -520,14 +537,23 @@
     });
   }
 
+  // Shortcut buttons shrink with the ring (28 px at the smallest size, 44 px from "Geniş"); touch screens keep 44 px.
+  function ringItemSize(size) {
+    const scaled = Math.round(Math.min(44, Math.max(28, 28 + (size - RING_SIZES[0]) * 0.12)));
+    const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+    return coarse ? 44 : scaled;
+  }
+
   function ringGeometry(count, size, limit = Infinity) {
-    let radius = Math.max(size / 2 - 26, (Math.max(count, 1) * 52) / (2 * Math.PI), 52);
-    let diameter = 2 * radius + 52;
+    const item = ringItemSize(size);
+    const edge = item + 8;
+    let radius = Math.max((size - edge) / 2, (Math.max(count, 1) * (item + 4)) / (2 * Math.PI));
+    let diameter = 2 * radius + edge;
     if (diameter > limit) {
-      diameter = Math.max(limit, 160);
-      radius = (diameter - 52) / 2;
+      diameter = Math.max(limit, RING_SIZES[0]);
+      radius = (diameter - edge) / 2;
     }
-    return { radius, diameter };
+    return { radius, diameter, item };
   }
 
   function ringPoint(index, count, radius) {
@@ -571,8 +597,9 @@
     const ids = ringItems();
     wheel.querySelectorAll(".easy-ring-item").forEach((node) => node.remove());
     const limit = Math.min(window.innerWidth - 16, window.innerHeight - 72);
-    const { radius, diameter } = ringGeometry(RING_MAX, prefs.ring_size, limit);
+    const { radius, diameter, item: itemSize } = ringGeometry(RING_MAX, prefs.ring_size, limit);
     ring.style.setProperty("--ring-size", `${Math.round(diameter)}px`);
+    ring.style.setProperty("--ring-item", `${itemSize}px`);
     ids.forEach((id, index) => {
       if (!id) return;
       const item = catalog.get(id);
@@ -782,6 +809,18 @@
     return saved;
   }
 
+  async function toggleLabels() {
+    if (!(await ensureReady())) return false;
+    const prefs = preferences();
+    const labels = prefs.labels === "hide" ? "show" : "hide";
+    const saved = await commit({ ...prefs, labels });
+    if (saved) {
+      toast(labels === "show" ? "Menü şeridinde sayfa adları gösteriliyor."
+        : "Menü şeridinde sayfa adları gizlendi. Adı görmek için simgenin üzerine gelin; açık sayfanın adı görünür kalır.");
+    }
+    return saved;
+  }
+
   async function resizeRing(delta) {
     if (!(await ensureReady())) return false;
     const prefs = preferences();
@@ -876,8 +915,9 @@
     function renderPreview() {
       preview.querySelectorAll(".easy-ring-preview-item").forEach((node) => node.remove());
       const scale = 0.5;
-      const { radius, diameter } = ringGeometry(RING_MAX, draft.size);
+      const { radius, diameter, item } = ringGeometry(RING_MAX, draft.size);
       preview.style.setProperty("--preview-size", `${Math.round(diameter * scale)}px`);
+      preview.style.setProperty("--preview-item", `${Math.max(14, Math.round(item * scale))}px`);
       draft.items.forEach((id, index) => {
         if (!id) return;
         const point = ringPoint(index, RING_MAX, radius * scale);
@@ -1078,7 +1118,7 @@
     const options = document.querySelector(".easy-header-options");
     if (options) options.open = false;
     const prefs = preferences();
-    let draft = { order: withUnknown(effectiveOrder(prefs), prefs), hidden: [...prefs.hidden] };
+    let draft = { order: withUnknown(effectiveOrder(prefs), prefs), hidden: [...prefs.hidden], labels: prefs.labels };
     const dialog = extrasDialog("easy-menu-dialog", "Menüyü özelleştir",
       "Üst menü şeridindeki başlık sayfalarını ve kısayolları sıralayın, gizleyin veya ekleyin. Değişiklikler Kaydet ile uygulanır.");
     dialog.classList.add("easy-menu-dialog");
@@ -1086,6 +1126,11 @@
     body.innerHTML = `<div class="easy-menu-editor">
       <section class="easy-menu-ring-link"><h3>Kısayol halkası</h3>
         <p>Uygulama amblemine tıklayınca açılan halkadaki kısayolları, halka boyutunu ve açık/kapalı durumunu ayrı ekrandan düzenleyin.</p>
+      </section>
+      <section class="easy-menu-labels-setting"><h3>Sayfa adları</h3>
+        <label><input id="easy-menu-show-labels" type="checkbox"> Menü şeridinde sayfa adlarını simgelerin yanında göster</label>
+        <p>Kapalıyken yalnız simgeler görünür; açık sayfanın adı ve simgenin üzerine gelince çıkan ad korunur.
+          Açıkken şeride sığmayan sekmeler Daha fazla menüsüne taşınır.</p>
       </section>
       <div class="easy-menu-editor-columns">
       <section><h3>Menü şeridinde görünenler</h3>
@@ -1104,6 +1149,9 @@
       setTimeout(openRingEditor);
     }, "button button-light");
     body.querySelector(".easy-menu-ring-link").append(ringLink);
+    const showLabels = body.querySelector("#easy-menu-show-labels");
+    showLabels.checked = draft.labels !== "hide";
+    showLabels.addEventListener("change", () => { draft.labels = showLabels.checked ? "show" : "hide"; });
     const list = body.querySelector(".easy-menu-order");
     const choices = body.querySelector(".easy-menu-choices");
     const choiceInputs = new Map();
@@ -1214,14 +1262,16 @@
       draft = {
         order: [...VIEWS, ...[...catalog.values()].filter((item) => item.kind === "group").map((item) => item.id)],
         hidden: [],
+        labels: "show",
       };
+      showLabels.checked = true;
       renderOrder();
     }, "button button-light");
     const save = button("Kaydet", async () => {
       const controls = [...dialog.querySelectorAll("button, input")].map((node) => [node, node.disabled]);
       controls.forEach(([node]) => { node.disabled = true; });
       try {
-        if (await commit({ ...preferences(), order: draft.order, hidden: draft.hidden })) {
+        if (await commit({ ...preferences(), order: draft.order, hidden: draft.hidden, labels: draft.labels })) {
           dialog.close();
           toast("Menü düzeni kaydedildi.");
         }
@@ -1323,6 +1373,7 @@
     closeRing: () => closeRing(false),
     openRingEditor,
     toggleRing,
+    toggleLabels,
     resizeRing,
     toggleRingItem,
     ringItems,

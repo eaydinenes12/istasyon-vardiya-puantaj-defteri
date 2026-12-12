@@ -56,7 +56,7 @@ async function ttToggleDensity() {
 
 function ttCurrentZoom(kind) {
   if (tt.zoomPending && tt.zoomPending.kind === kind) return tt.zoomPending.value;
-  return sheetSettings(kind).zoom || (kind === "schedule" ? 55 : 100);
+  return state.formatMode ? sheetSettings(kind).zoom : tableDisplaySettings().zoom[kind];
 }
 
 function ttShowZoom(value) {
@@ -94,6 +94,17 @@ async function ttPersistZoom() {
     tt.zoomTimer = setTimeout(ttPersistZoom, 400);
     return;
   }
+  if (!state.formatMode) {
+    const display = structuredClone(tableDisplaySettings());
+    display.zoom[pending.kind] = pending.value;
+    tt.zoomPending = null;
+    try {
+      await saveUiSettings({ table_display: display });
+    } catch (error) {
+      toast(`Ekran yakınlaştırması kaydedilemedi: ${error.message}`, true);
+    }
+    return;
+  }
   const settings = structuredClone(state.workbookSettings);
   const current = sheetSettings(pending.kind);
   if ((current.zoom || 0) === pending.value || sheetKey(pending.kind) !== pending.key) {
@@ -109,7 +120,7 @@ async function ttPersistZoom() {
 function ttZoomStep(direction) {
   const kind = ttActiveKind();
   if (!kind) return;
-  ttSetZoom(kind, direction === 0 ? (kind === "schedule" ? 55 : 100) : ttCurrentZoom(kind) + direction * 5);
+  ttSetZoom(kind, direction === 0 ? 100 : ttCurrentZoom(kind) + direction * 5);
 }
 
 function ttWheel(event) {
@@ -379,7 +390,7 @@ function ttRecordShortcut(dialog, row) {
 
 const TT_TIPS = [
   { id: "schedule-drag", view: "schedule", text: "Fareyle sürükleyerek birden çok hücre seçin; 1–9 tuşlarıyla hızlı girişi hepsine birden uygulayın. Kenara yaklaşınca tablo kendiliğinden kayar." },
-  { id: "schedule-24", view: "schedule", text: "Saatleri 0700, 7 veya 7:30 diye yazabilirsiniz. Gece yarısı bitişi için 24:00 yazın." },
+  { id: "schedule-24", view: "schedule", text: "Saatleri 0700, 7 veya 7:30 diye yazabilirsiniz. Seçili hücrede H: Haftalık tatil, S: Yıllık izin, R: Rapor, Ü: Ücretsiz izin. Ad, saat ve not yazarken harf kısayolları çalışmaz." },
   { id: "schedule-empty", view: "schedule", text: "Boş satırlar gizli; bölümün son boş satırına ad seçtiğinizde yeni satır kendiliğinden açılır (Ctrl+Shift+E)." },
   { id: "schedule-zoom", view: "schedule", text: "Ctrl + fare tekerleğiyle tabloyu büyütüp küçültebilirsiniz. Ctrl+0 ölçeği sıfırlar." },
   { id: "attendance-codes", view: "attendance", text: "Puantaj hücresine X, H, S, R, Ü veya G yazarak kodu doğrudan girin; ok tuşlarıyla ilerleyin." },
@@ -461,18 +472,22 @@ function ttShiftTypeRow(item) {
 function ttOpenShiftTypes() {
   const settings = ttSettings();
   const dialog = extrasDialog("shift-types-dialog", "Vardiya türleri ve renkleri",
-    "Saat yazarken vardiyanın başlangıcına göre tür ve hücre rengi kendiliğinden seçilir");
+    "Otomatik saat sınıflandırması. Hazır saatler ve puantaj kodları ortak Hızlı giriş ayarlarından düzenlenir.");
   const types = settings.shift_types?.length ? settings.shift_types : TT_DEFAULT_SHIFT_TYPES;
-  dialog.querySelector(".extras-body").innerHTML = `<form class="shift-types-form" novalidate>
+  dialog.querySelector(".extras-body").innerHTML = `<button type="button" class="button button-outline" data-shared-quick-entries>Ortak hızlı girişleri ve saatleri düzenle</button><form class="shift-types-form" novalidate>
     <table class="archive-table extras-table shift-type-table"><thead><tr><th>Tür</th><th>Renk</th><th>Başlangıç</th><th>…kadar</th><th></th></tr></thead>
       <tbody>${types.map(ttShiftTypeRow).join("")}</tbody></table>
     <div class="template-actions"><button class="button button-light" type="button" data-type-add>Tür ekle</button>
       <button class="button button-light" type="button" data-type-defaults>Varsayılan türlere dön</button></div>
     <label>Yarım gün sayılan en uzun süre <input type="number" min="0" max="12" step="0.5" value="${Number(settings.half_day_max_hours ?? 5)}" data-half-day> saat</label>
     <label class="compact-toggle"><input type="checkbox" data-auto-color${settings.auto_type_color !== false ? " checked" : ""}> Saat girilince hücreyi türün rengine boya</label>
-    <p class="dialog-help">Başlangıç saati aralığa düşen vardiya o türü alır (gece aralığı gece yarısını geçebilir). Süresi yarım gün sınırını aşmayan vardiyalar "Yarım gün" sayılır. 8 saati aşan süre her türde fazla mesai olarak hesaplanır.</p>
+    <p class="dialog-help">Başlangıç saati aralığa düşen vardiya o türü alır (gece aralığı gece yarısını geçebilir). Mesai, dönem ve personel kurallarına göre hesaplanır. Kayıtlı vardiyalar tanım veya renk değişince yeniden yazılmaz.</p>
     <div class="dialog-actions"><button class="button button-primary" type="submit">Kaydet</button></div></form>`;
   const tbody = dialog.querySelector("tbody");
+  dialog.querySelector("[data-shared-quick-entries]").onclick = () => {
+    dialog.close();
+    el("#open-quick-entry-settings").click();
+  };
   dialog.querySelector("[data-type-add]").addEventListener("click", () => {
     tbody.insertAdjacentHTML("beforeend", ttShiftTypeRow({ id: `tur-${Date.now().toString(36)}`, label: "Yeni tür", color: "#ffffff", from: "", to: "" }));
   });
@@ -698,6 +713,28 @@ const TT_PERSONNEL_COLUMNS = [
   ["phone", "Telefon"], ["hire_date", "Giriş"], ["exit_date", "Çıkış"], ["color_tag", "Renk"],
 ];
 
+// One add routine for the Personel page and the Personel listesi window, so both apply the same rules.
+async function ttAddPerson(rawName) {
+  const failure = (message, kind) => Object.assign(new Error(message), { kind });
+  if (!accessCanAdmin()) throw failure("Personel eklemek için yönetici yetkisi gereklidir.", "permission");
+  const name = String(rawName ?? "").trim().replace(/\s+/g, " ");
+  if (!name) throw failure("Ad soyad yazın. Boş personel kaydı oluşturulmaz.", "empty");
+  let result;
+  try {
+    result = await request("/api/people", { method: "POST", body: JSON.stringify({ name }) });
+  } catch (error) {
+    throw failure(`Kaydedilemedi: ${error.message}`, "server");
+  }
+  const person = result?.person || { name };
+  try {
+    await loadPeople();
+    renderSchedule();
+  } catch (error) {
+    throw failure(`${person.name || name} eklendi ancak listeler yenilenemedi: ${error.message}. Yeniden eklemeden önce Personel listesini kontrol edin.`, "refresh");
+  }
+  return person;
+}
+
 async function ttOpenPersonnel() {
   const dialog = extrasDialog("personnel-dialog", "Personel listesi",
     "Tüm personel; süzme, kayıtlı listeler ve toplu işlemler");
@@ -712,6 +749,7 @@ async function ttOpenPersonnel() {
   let savedViews = [];
   let viewsRevision = "";
   let people = [];
+  let addFeedback = { text: "", error: false, name: "" };
   const load = async () => {
     people = (await request("/api/personnel-overview")).people;
     for (const id of [...selected]) if (!people.some((person) => person.id === id)) selected.delete(id);
@@ -748,7 +786,17 @@ async function ttOpenPersonnel() {
     const columnsOpen = dialog.querySelector(".personnel-columns")?.open || false;
     const sized = columns.some(([field]) => Number.isInteger(view.widths[field]));
     const tableWidth = 44 + 200 + 100 + 300 + columns.reduce((total, [field]) => total + (view.widths[field] || 140), 0);
-    dialog.querySelector(".extras-body").innerHTML = `<div class="personnel-tools">
+    dialog.querySelector(".extras-body").innerHTML = `<section class="personnel-add-panel" aria-labelledby="personnel-add-title" data-no-quick-save>
+      <h3 id="personnel-add-title">Yeni personel ekle</h3>
+      <form class="personnel-add-form" data-personnel-add novalidate>
+        <label>Ad soyad<input name="name" maxlength="100" autocomplete="off" value="${escapeHtml(addFeedback.error ? addFeedback.name : "")}"
+          aria-describedby="personnel-add-status"${addFeedback.error ? ' aria-invalid="true"' : ""}></label>
+        <button class="button button-primary" type="submit">Personel ekle</button>
+      </form>
+      <p class="personnel-add-status${addFeedback.error ? " is-error" : ""}" id="personnel-add-status" role="status" data-personnel-add-status>${escapeHtml(addFeedback.text)}</p>
+      <p class="controls-hint">Eklenen kişi aktif olarak listeye girer; görev, bölüm ve diğer bilgileri satırdaki Kart düğmesiyle tamamlayın.</p>
+    </section>
+    <h3 class="personnel-list-title">Kayıtlı personel</h3><div class="personnel-tools">
       <input type="search" placeholder="Ad, görev, sicil veya telefon ara" value="${escapeHtml(view.search)}" data-p="search" aria-label="Personel ara">
       <select data-p="status" aria-label="Durum"><option value="active"${view.status === "active" ? " selected" : ""}>Aktif</option>
         <option value="passive"${view.status === "passive" ? " selected" : ""}>Pasif</option><option value="all"${view.status === "all" ? " selected" : ""}>Tümü</option></select>
@@ -785,7 +833,7 @@ async function ttOpenPersonnel() {
       ${sized ? `<colgroup><col style="width:44px"><col style="width:200px"><col style="width:100px">${columns.map(([field]) => `<col style="width:${view.widths[field] || 140}px">`).join("")}<col style="width:300px"></colgroup>` : ""}
       <thead><tr><th><input type="checkbox" data-p-all aria-label="Tümünü seç"${selectable.length && selectable.every((person) => selected.has(person.id)) ? " checked" : ""}${selectable.length ? "" : " disabled"}></th>
         <th>Ad soyad</th><th>Durum</th>${columns.map(([, label]) => `<th>${label}</th>`).join("")}<th></th></tr></thead>
-      <tbody>${rows.map((person) => `<tr data-person-id="${person.id}" class="${person.active ? "" : "is-passive"}">
+      <tbody>${rows.map((person) => `<tr data-person-id="${person.id}" class="${person.active ? "" : "is-passive"}${!addFeedback.error && addFeedback.name && person.name === addFeedback.name ? " is-just-added" : ""}">
         <td><input type="checkbox" data-p-pick${selected.has(person.id) ? " checked" : ""}${Number.isSafeInteger(person.id) && person.id > 0 ? "" : " disabled"} aria-label="${escapeHtml(person.name)} seç"></td>
         <td>${escapeHtml(person.name)}${person.card_missing?.length
           ? ` <small class="card-missing-badge" title="Eksik kart bilgisi: ${escapeHtml(person.card_missing.join(", "))}">Kart eksik (${person.card_missing.length})</small>` : ""}</td><td>${person.active ? "Aktif" : "Pasif"}</td>
@@ -854,6 +902,41 @@ async function ttOpenPersonnel() {
     const input = dialog.querySelector('[data-p="search"]');
     input.focus();
     input.setSelectionRange(caret, caret);
+  }, listen);
+  dialog.addEventListener("submit", async (event) => {
+    if (!event.target.matches("[data-personnel-add]")) return;
+    event.preventDefault();
+    const form = event.target;
+    const button = event.submitter || form.querySelector('button[type="submit"]');
+    const status = form.closest(".personnel-add-panel").querySelector("[data-personnel-add-status]");
+    const input = form.elements.name;
+    const fail = (message) => {
+      addFeedback = { text: message, error: true, name: input.value };
+      status.textContent = message;
+      status.classList.add("is-error");
+      input.setAttribute("aria-invalid", "true");
+      input.focus();
+    };
+    button.disabled = true;
+    status.classList.remove("is-error");
+    status.textContent = "Kaydediliyor…";
+    try {
+      const person = await ttAddPerson(input.value);
+      const name = person.name;
+      addFeedback = { text: `${name} eklendi ve listede işaretlendi.`, error: false, name };
+      await load();
+      view.status = "active";
+      view.search = "";
+      render();
+      dialog.querySelector("[data-personnel-add] input[name='name']")?.focus();
+      dialog.querySelector(".is-just-added")?.scrollIntoView({ block: "nearest" });
+      toast("Personel eklendi. Kartını aynı listeden açabilirsiniz.");
+    } catch (error) {
+      fail(error.message);
+      if (error.kind !== "empty") toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
   }, listen);
   dialog.addEventListener("change", async (event) => {
     const target = event.target;
@@ -1008,7 +1091,7 @@ function startTableTools() {
   const originalSwitch = window.switchView;
   window.switchView = async function switchViewWithTips(view) {
     const result = await originalSwitch.call(this, view);
-    setTimeout(() => ttShowTip(view), 600);
+    setTimeout(() => { if (state.view === view) ttShowTip(view); }, 600);
     return result;
   };
   document.addEventListener("vp-sample-offer-dismissed", () => {
@@ -1020,6 +1103,7 @@ function startTableTools() {
   const sectionsIndex = EXTRAS_MENU.findIndex(([label]) => label.startsWith("Bölümler ve satırlar"));
   EXTRAS_MENU.splice(sectionsIndex >= 0 ? sectionsIndex : EXTRAS_MENU.length, 0,
     ["Personel listesi  (Ctrl+Shift+P)", ttOpenPersonnel],
+    ["Hızlı giriş ayarları", () => el("#open-quick-entry-settings").click()],
     ["Vardiya türleri ve renkleri", ttOpenShiftTypes],
     ["Şablon kitaplığı", ttOpenLibrary]);
   const appearance = EXTRAS_MENU.findIndex(([label]) => label.startsWith("Görünüm"));

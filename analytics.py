@@ -126,7 +126,7 @@ def metric_details(attendance: dict[str, Any], metric: str) -> list[dict[str, An
         elif metric == "ubgt_hours":
             day_values, source = row.get("ubgt_days", {}), "holiday-calculation"
             fallback_value = 0
-        elif row.get("overtime_manual"):
+        elif row.get("overtime_monthly_manual", row.get("overtime_manual")):
             day_values, source = {}, "manual-period-total"
             fallback_value = float(row.get("overtime_hours") or 0)
         elif row.get("overtime_days"):
@@ -141,7 +141,7 @@ def metric_details(attendance: dict[str, Any], metric: str) -> list[dict[str, An
                 details.append({
                     "employee_id": employee_id, "name": row["name"], "date": day,
                     "value": float(value), "unit": "sa", "code": row.get("codes", {}).get(day, ""),
-                    "source": source,
+                    "source": "manual-day" if metric == "overtime_hours" and day in row.get("overtime_daily_manual", {}) else source,
                 })
         if fallback_value:
             details.append({

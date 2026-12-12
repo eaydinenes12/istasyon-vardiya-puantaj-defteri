@@ -187,8 +187,8 @@ function stFillSchedule(source, targets) {
       if (!row) continue;
       const owner = scheduleRowForDay(row, target.day, Boolean(item));
       if (!owner) continue;
-      if (item) owner.days[target.day] = structuredClone(item);
-      else delete owner.days[target.day];
+      if (item) owner.days[target.day] = copyScheduleItem(item, owner.days[target.day]);
+      else clearScheduleItem(owner, target.day);
       if (target.day.slice(0, 7) !== state.scheduleMonth) state.neighborDirty.add(target.day.slice(0, 7));
       count += 1;
     }
@@ -235,7 +235,7 @@ function stScheduleKeydown(event) {
   const row = resolveScheduleTarget(suggestion.target);
   const owner = row && scheduleRowForDay(row, suggestion.target.day, true);
   if (!owner) return;
-  owner.days[suggestion.target.day] = structuredClone(suggestion.item);
+  owner.days[suggestion.target.day] = copyScheduleItem(suggestion.item, owner.days[suggestion.target.day]);
   setScheduleDirty();
   renderSchedule();
   toast(`Öneri uygulandı: ${stSuggestionLabel(suggestion.item)}`);

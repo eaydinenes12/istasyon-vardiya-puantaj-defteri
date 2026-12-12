@@ -82,7 +82,7 @@
       });
     }
     if (!dialog.open) dialog.show();
-    dialog.querySelector("button")?.focus({ preventScroll: true });
+    restoreCell();
   }
 
   function toolSearch() {
@@ -103,6 +103,7 @@
     const input = search.querySelector("input");
     const results = search.querySelector("[data-search-results]");
     const aliases = { izin: "izin gir talep tatil", personel: "personel bul sicil calisan",
+      "personel ozeti": "personel ana sayfasi",
       excel: "excel al indir aktar cikti", yedek: "yedek kurtar", puantaj: "puantaj kontrol" };
     const render = () => {
       const terms = fold(input.value).trim().split(/\s+/).filter(Boolean);
@@ -138,7 +139,8 @@
           row.append(reveal);
         }
         if (entry.id?.startsWith("tool:")) {
-          const pinned = state.uiSettings.easy_menu?.order.includes(entry.id);
+          const pinned = (state.uiSettings.easy_menu?.order || [])
+            .some((id) => (window.easyHubs?.canonicalId?.(id) || id) === entry.id);
           const pin = button(pinned ? "Sabiti kaldır" : "Sabitle", async () => {
             if (await window.easyMenu.setPinned(entry.id, !pinned)) render();
           }, "easy-search-pin");
@@ -257,8 +259,8 @@
           rows.push(row);
         }
         if (row) {
-          if (values[index]) row.days[cell.date] = clone(values[index]);
-          else delete row.days[cell.date];
+          if (values[index]) row.days[cell.date] = copyScheduleItem(values[index], row.days[cell.date]);
+          else clearScheduleItem(row, cell.date);
         }
       }
     });
@@ -484,8 +486,7 @@
     const nameCells = kind === "attendance" ? [...table.querySelectorAll(".attendance-person-name")]
       : [...table.querySelectorAll(".employee-name-editor")].map((node) => node.closest("td"));
     for (const cell of nameCells) cell.classList.add("easy-frozen-name");
-    // Keep attendance dates in the scroll flow so they never cover editable rows.
-    const dateCells = kind === "attendance" ? []
+    const dateCells = kind === "attendance" ? table.querySelectorAll('td[data-source-row="3"]')
       : table.querySelectorAll(".easy-schedule-date");
     for (const cell of dateCells) {
       cell.classList.add("easy-frozen-date");
@@ -501,7 +502,7 @@
       const status = workspace[kind];
       const current = status?.month === monthFor(kind) ? status : null;
       const draft = draftState[kind];
-      node.textContent = `${dirty ? "Kaydedilmedi" : current ? current.saved ? "Kaydedildi" : "Henüz kayıt yok" : "Kayıt durumu alınıyor"}
+      node.textContent = `${state[`${kind}Saving`] ? "Kaydediliyor…" : dirty ? "Kaydedilmedi" : current ? current.saved ? "Kaydedildi" : "Henüz kayıt yok" : "Kayıt durumu alınıyor"}
         ${current?.locked ? " · Dönem kilitli" : ""}
         ${kind === "schedule" && current ? ` · ${{ none: "Yayımlanmadı", current: dirty ? "Yayın kayıtlı sürüme ait" : "Yayımlanan sürüm güncel", changed: "Yayın güncellenmeli" }[current.published]}` : ""}
         ${draft?.message ? ` · ${draft.message}` : ""}`;

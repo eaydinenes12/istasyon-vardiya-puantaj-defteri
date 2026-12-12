@@ -1424,12 +1424,12 @@
     const sectionOptions = (data.sections || []).map((section) => `<option value="${esc(section)}">${esc(section)}</option>`).join("");
     const weekdays = ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"];
     const patternOptions = '<option value="X">Çalışma (X)</option><option value="H">Sabit izin (H)</option><option value="">Tanımsız</option>';
-    content.innerHTML = `<p class="controls-hint">Önizleme ve revision kontrolüyle işlem belirtilen tarihte yürürlüğe girer. Geçmiş vardiyalar yeniden yazılmaz; işten çıkış tarihinde paylaşım bağlantıları ve portal tokenları iptal edilir.</p>
+    content.innerHTML = `<p class="controls-hint">Ayrılışta tarih, çalışılan son gündür ve dahildir. O gün başlayan gece vardiyası da korunur. Personel ve erişim bağlantıları ertesi gün pasife alınır; geçmiş kayıtlar silinmez.</p>
       ${safePeople.length !== data.people.length ? '<p class="reports-warning">Kimliği güvenle okunamayan personel için bu ekranda işlem başlatılamaz.</p>' : ""}
       <form class="forms-fields" data-ops-lifecycle>
         ${field("Personel", `<select name="employee_id"><option value="">Seçin</option>${safePeople.map((person) => `<option value="${person.id}">${esc(person.name)}</option>`).join("")}</select>`)}
         ${field("İşlem", '<select name="action"><option value="hire">İşe giriş</option><option value="exit">İşten ayrılış</option><option value="transfer">Bölüm değişikliği</option><option value="fixed_pattern">Sabit izin düzeni değişikliği</option></select>')}
-        ${field("Geçerlilik tarihi", `<input name="effective_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required>`)}
+        ${field("İşlem tarihi · ayrılışta son çalışma günü (dahil)", `<input name="effective_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required>`)}
         ${field("Yeni bölüm", `<select name="section" data-lifecycle-section disabled>${sectionOptions}</select>`)}
         <div class="forms-wide" data-lifecycle-fixed-pattern hidden><strong>Yeni haftalık sabit düzen</strong>
           <div class="forms-fields">${weekdays.map((day, index) => field(day,

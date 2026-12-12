@@ -23,11 +23,15 @@ class RotationJavascriptTests(unittest.TestCase):
         rotation = extras[extras.index("async function openRotation()"):extras.index("/* ---------- Vardiya değişimi")]
         usability = (ROOT / "web" / "easy-usability.js").read_text(encoding="utf-8")
         preview = usability[usability.index("  async function previewBulk("):usability.index("  function openBulk(")]
+        editor = (ROOT / "web" / "work-editor.js").read_text(encoding="utf-8")
+        helpers = editor[:editor.index("function openSchedulePersonRemoval(")]
+        app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
+        row_lookup = app[app.index("function scheduleRowForDay("):app.index("function updateDay(")]
         script = """
 const escapeHtml = v => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
 const row = {row_id:"row-1", employee_id:1, section:"MARKET", slot:1,
   days:{"2026-10-02":{kind:"annual_leave"}}};
-const state = {view:"schedule",scheduleMonth:"2026-10",people:[{id:1,name:"Ada"}],formatMode:false};
+const state = {view:"schedule",scheduleMonth:"2026-10",schedule:{entries:[row]},people:[{id:1,name:"Ada"}],formatMode:false};
 const scheduleRowsForPeople = () => [row];
 const monthDates = () => [1,2,3].map(d => new Date(`2026-10-0${d}T12:00:00`));
 const dateKey = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
@@ -74,7 +78,7 @@ const cellValue = (kind,cell,snapshot) => snapshot.entries[0].days[cell.date] ||
 const valueLabel = value => value ? (value.start || value.kind) : "Boş";
 const nameFor = () => "Ada";
 const button = text => {const node=document.createElement("button"); node.textContent=text; return node;};
-""" + rotation + preview + """
+""" + helpers + row_lookup + rotation + preview + """
 (async () => {
   await openRotation();
   document.querySelector("#rotation-apply").click();

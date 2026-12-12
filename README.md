@@ -4,11 +4,27 @@ Windows üzerinde haftalık vardiyaları planlamak, aylık puantajı kontrol etm
 
 ## Windows için indir
 
-1. [Son sürümden Windows x64 paketini indir](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest). **Assets** altında `VardiyaPuantaj-Windows-x64.zip` dosyasını seç. “Source code” bağlantıları geliştiriciler içindir.
-2. ZIP'in **tamamını** yazma iznin olan yeni bir klasöre çıkar. Arşivin içinden çalıştırma. Kurulum sihirbazı veya Python gerekmez; uygulama Microsoft Edge WebView2 Runtime kullanır.
+**Güncel indirilebilir Windows sürümü: 3.9.3.** Kaynak kodun `main` dalında güncellenmesi, indirilebilir EXE'nin yayımlandığı anlamına gelmez; hazır uygulama aşağıdaki **Releases** paketidir.
+
+1. [Windows x64 uygulamasını doğrudan indir](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest/download/VardiyaPuantaj-Windows-x64.zip). [Sürüm sayfası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest), [sabit 3.9.3 paketi](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.9.3/VardiyaPuantaj-Windows-x64.zip) ve [SHA-256 doğrulama dosyası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.9.3/SHA256SUMS.txt) da kullanılabilir. “Source code (zip/tar.gz)” bağlantıları çalıştırılabilir uygulama değil, geliştirici kaynaklarıdır.
+2. ZIP'in **tamamını** yazma iznin olan yeni bir klasöre çıkar. Arşivin içinden çalıştırma. Windows x64 ve [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download) gerekir; Python veya ayrı bir uygulama kurulumu gerekmez.
 3. `VardiyaPuantaj.exe` dosyasını aç. **Personel** bölümünden personeli ekle, **Vardiya** sayfasında çalışma saatlerini gir ve kaydet. Ardından **Puantaj** sayfasından ayı inceleyebilir ve Excel çıktısı alabilirsin.
 
-`data` klasörü kayıtlarını içerir; silme, paylaşma veya Git’e ekleme. Var olan kurulumu güncellemeden önce uygulamayı kapat ve kayıtlarını yedekle. Boş dağıtım klasörünü mevcut `data` üzerine kopyalama. Örnek formları kullanmadan önce kendi işyerine uygunluğunu kontrol et.
+Paket, `VardiyaPuantaj.exe`, aynı EXE'ye ait `.schema.json` ve `.schema-inventory.json` bildirimleri, boş `data` klasörü, `BENI-OKU.md`, kullanım izni ve üçüncü taraf lisanslarını içerir. Web arayüzü, Python çalışma zamanı ve örnek Excel/Word şablonları EXE'nin içindedir. Veritabanı, hazır kullanıcı/parola, gerçek personel, tarayıcı profili veya APK içermez. `data` klasörü ilk kullanımda kayıtlarını tutar; silme, paylaşma veya Git'e ekleme. Örnek formların işyerine uygunluğunu ayrıca kontrol et.
+
+İndirme bütünlüğünü PowerShell'de kontrol et; çıktıyı `SHA256SUMS.txt` içindeki aynı dosya adıyla karşılaştır:
+
+```powershell
+Get-FileHash .\VardiyaPuantaj-Windows-x64.zip -Algorithm SHA256
+```
+
+### 3.8.0'dan kayıtları koruyarak güncelleme
+
+1. Açık işlerini kaydet ve uygulamanın bütün pencerelerini kapat. **Eski EXE'yi, varsa şema bildirimlerini ve mevcut `data` klasörünün tamamını birlikte**, uygulama klasörünün dışında ayrı bir yedeğe kopyala. `data`, veritabanının yanında kullanıcı hesaplarını, şubeleri, özel şablonları ve yerel tercihleri de içerir.
+2. Yeni ZIP'i **ayrı bir klasöre** çıkar. Buradaki `VardiyaPuantaj.exe`, `VardiyaPuantaj.exe.schema.json` ve `VardiyaPuantaj.exe.schema-inventory.json` dosyalarını mevcut uygulama klasöründeki karşılıklarının yerine kopyala; kullanım kılavuzu, izin ve lisans dosyalarını da güncelle. **Mevcut `data` klasörünü silme, boş paket klasörüyle değiştirme veya üzerine boş veri kopyalama.**
+3. Mevcut klasördeki yeni EXE'yi aç. **Uygulama bilgisi** bölümünde 3.9.3'ü, personelini ve kayıtlı aylarını kontrol et. GitHub'daki eski 3.8.0 paketinin şema 2 veritabanı ilk açılışta şema 11'e geçirilir; daha sonraki ara sürümlerin şema 10 kayıtları da desteklenir. Bu işlem için boş veritabanı oluşturman veya kullanıcıları yeniden eklemen gerekmez.
+
+**Geri dönüş sınırı:** 3.8.0 EXE, şema 11'e geçirilmiş veritabanını açamaz. Yalnız EXE'yi eski sürümle değiştirmek yeterli değildir; otomatik açılış yedeğinin de geçiş öncesi şemada olduğunu varsayma. Önce güncel EXE ve `data` klasörünü ayrıca koru, ardından **eşleşen 3.8.0 EXE + geçiş öncesi `data` yedeğini birlikte**, uygulama kapalıyken geri getir. Yedekten sonra girilen kayıtlar eski yedeğin içinde bulunmaz.
 
 Vardiya ve puantaj ekranlarındaki düzenleme bildirimi, yalnız aynı sunucu sürecindeki oturumların bildirdiği kaydedilmemiş taslakları seçili aya göre gösterir. Yönetici adları, diğer görüntüleme yetkilileri yalnız kişi sayısını görür. Bildirimler yaklaşık 10 saniyede yenilenir ve en geç 45 saniye sonra düşer; ağ, kapalı pencere veya başka bir sunucu nedeniyle eksik ya da gecikmiş olabilir. Kullanıcı hesabı yoksa gösterge kullanılamaz. Bu uyarı kayıt kilidi veya kaydederken yapılan sürüm/çakışma kontrolünün yerine geçmez.
 

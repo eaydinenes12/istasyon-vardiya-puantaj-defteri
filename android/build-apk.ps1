@@ -63,10 +63,11 @@ try {
 
     & "$tools\aapt2.exe" compile --dir 'android\res' -o $resources
     Assert-Native
-    & "$tools\aapt2.exe" link -I $platform --manifest 'android\AndroidManifest.xml' -o $unsigned $resources
+    $generated = Join-Path $out 'generated'
+    & "$tools\aapt2.exe" link -I $platform --java $generated --manifest 'android\AndroidManifest.xml' -o $unsigned $resources
     Assert-Native
-    $source = 'android\src\tr\vardiyapuantaj\mobile\MainActivity.java'
-    & "$env:JAVA_HOME\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $platform -d $classes $source
+    $sources = @(Get-ChildItem 'android\src', $generated -Recurse -Filter '*.java' | ForEach-Object FullName)
+    & "$env:JAVA_HOME\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $platform -d $classes @sources
     Assert-Native
     $bytecode = @(Get-ChildItem -LiteralPath $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
     & "$tools\d8.bat" --min-api 26 --lib $platform --output $dex @bytecode

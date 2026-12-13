@@ -220,6 +220,11 @@ function renderUserBadge() {
     <button type="button" class="user-badge-out" title="Oturumu kapat">Çıkış</button>`;
   badge.querySelector("button").addEventListener("click", async () => {
     await request("/api/auth/logout", { method: "POST", body: "{}" }).catch(() => {});
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel("vp-widget-session");
+      channel.postMessage("logout");
+      channel.close();
+    }
     location.reload();
   });
 }

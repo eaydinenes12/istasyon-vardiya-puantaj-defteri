@@ -262,12 +262,119 @@ async function startWhatsNewTour(tour, newsDialog) {
   await render();
 }
 
+/* ---------- 3.10 özelliklerinin yeri: Yenilikler ve rehberdeki “Aç” bağlantıları ---------- */
+
+function featureRingCombo() {
+  try {
+    const action = TT_ACTIONS.find((item) => item.id === "open-ring");
+    return (action && ttEffectiveCombo(action)) || "Alt+H";
+  } catch {
+    return "Alt+H";
+  }
+}
+
+function featureSpotlight(selector, message) {
+  const target = document.querySelector(selector);
+  if (!target || !target.getClientRects().length) throw new Error("Bu alan şu anda ekranda değil.");
+  target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  target.classList.add("easy-guide-target");
+  setTimeout(() => target.classList.remove("easy-guide-target"), 5000);
+  (target.matches("button, a, input, select, textarea") ? target : target.querySelector("button"))?.focus({ preventScroll: true });
+  if (message) toast(message);
+}
+
+// Each new feature points to the place where it is used; one list serves Yenilikler, the guide and tests.
+const FEATURE_SPOTS = [
+  { key: "widget", match: /widget/i, title: "Masaüstü widget’ı", label: "Bugünün özetini aç",
+    help: "Bugünün özeti › Masaüstü widget’ını aç günün sayılarını küçük, üstte kalan bir pencerede gösterir. Ayarlar › Genel › Bugünün özeti ve widget’tan da açılır.",
+    open: () => openDashboard() },
+  { key: "cards", match: /kart(lar|ı) düzenle|özet kart|bugünün özeti/i, title: "Bugünün özeti kartları", label: "Bugünün özetini aç",
+    help: "Kartları düzenle ile özet kartlarını gösterin, gizleyin ve sıralayın.", open: () => openDashboard() },
+  { key: "ring", match: /halka/i, title: "Kısayol halkası", label: "Halka ayarlarını aç",
+    help: "Açma, boyut kaydırıcısı, yüzen düğme ve halkadaki araçlar tek pencerede: Kısayol halkasını düzenle.",
+    open: () => window.easyMenu?.openRingEditor() },
+  { key: "ring-key", match: /Alt\+H/, title: "Halkayı klavyeden açın", label: "Klavye kısayollarını aç",
+    help: () => `Halkayı ${featureRingCombo()} ile açıp kapatın. Tuşu Klavye kısayolları ve ipuçları’ndan değiştirebilirsiniz.`,
+    open: () => ttOpenShortcuts() },
+  { key: "ribbon", match: /sağ tık/i, title: "Şeritte sağ tık", label: "Menü şeridini göster",
+    help: "Üst menü şeridine veya sayfa şeridine sağ tıklayın (dokunmatikte uzun basın, klavyede Shift+F10): gizle/göster, başlık ekle, sırala, yeniden adlandır.",
+    open: () => featureSpotlight(".main-nav", "Menü şeridine sağ tıklayarak düzenleyin.") },
+  { key: "hover", match: /tüm araçlar/i, title: "Tüm araçlar", label: "Tüm araçları aç",
+    help: "Fareyi bir başlığın üzerinde tutunca alt menü tıklamadan açılır; Ctrl+K araç arar.",
+    open: () => {
+      const button = document.getElementById("tools-menu-button");
+      if (button && document.getElementById("tools-menu")?.hidden) button.click();
+      button?.focus();
+    } },
+  { key: "theme", match: /tema|kurum|logo|filigran|görünüm/i, title: "Temalar ve çalışma alanı kimliği", label: "Renk ve görünümü aç",
+    help: "Tema, vurgu rengi, kurum adı, logo, filigran ve kişisel arka plan Renk ve görünüm’de; seçim bu cihazda saklanır.",
+    open: () => (window.easyHubs?.openAppearance ? window.easyHubs.openAppearance() : openAppearance()) },
+  { key: "docs", match: /belgeler ve şablonlar|tutanak|şablon/i, title: "Belgeler ve şablonlar", label: "Belgeler ve şablonları aç",
+    help: "Tutanak ve belgeler, belge ve form bilgileri, çıktı izleri ve tablo şablonları tek sayfada.",
+    open: () => (window.easyHubs?.openDocuments ? window.easyHubs.openDocuments() : switchView("templates")) },
+  { key: "android", match: /android|apk|telefon/i, title: "Telefon ve Android", label: "Telefondan görüntülemeyi aç",
+    help: "Yönetici mobil uygulaması ve Android ana ekran widget’ı bu bilgisayardaki sunucuya bağlanır. Bağlantıyı Telefondan görüntüleme aracından yönetin; yükleme dosyası ayrıca verilir.",
+    open: () => openPhoneView() },
+];
+
+function featureSpotHelp(spot) {
+  return typeof spot.help === "function" ? spot.help() : spot.help;
+}
+
+function featureSpotsFor(text, limit = 2) {
+  const found = [];
+  for (const spot of FEATURE_SPOTS) {
+    if (spot.match.test(text) && !found.some((item) => item.label === spot.label)) found.push(spot);
+    if (found.length >= limit) break;
+  }
+  return found;
+}
+
+function featureSpotButton(spot, dialog) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "button button-light feature-spot-open";
+  button.dataset.featureSpot = spot.key;
+  button.textContent = spot.label;
+  button.title = featureSpotHelp(spot);
+  button.addEventListener("click", async () => {
+    if (dialog?.open) dialog.close();
+    try {
+      await spot.open();
+    } catch (error) {
+      toast(error?.message || String(error), true);
+    }
+  });
+  return button;
+}
+
+function releaseAtLeast(version, minimum) {
+  const parts = (value) => String(value).split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const [a, b] = [parts(version), parts(minimum)];
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    if ((a[index] || 0) !== (b[index] || 0)) return (a[index] || 0) > (b[index] || 0);
+  }
+  return true;
+}
+
 async function openWhatsNew(markSeen = true) {
   const data = await request("/api/whats-new");
   const dialog = extrasDialog("whats-new-dialog", "Yenilikler", `Sürüm ${data.version}`);
   const body = dialog.querySelector(".extras-body");
   body.innerHTML = data.items.map((release) =>
-    `<h3 class="extras-subtitle">Sürüm ${escapeHtml(release.version)}</h3><ul class="whats-new-list">${release.items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`).join("");
+    `<h3 class="extras-subtitle">Sürüm ${escapeHtml(release.version)}</h3><ul class="whats-new-list" data-release="${escapeHtml(release.version)}">${release.items.map((item) => `<li><span>${escapeHtml(item)}</span></li>`).join("")}</ul>`).join("");
+  body.querySelectorAll(".whats-new-list").forEach((list, index) => {
+    const release = data.items[index];
+    if (!releaseAtLeast(release.version, "3.10.0")) return;
+    list.querySelectorAll(":scope > li").forEach((node, itemIndex) => {
+      const spots = featureSpotsFor(release.items[itemIndex]);
+      if (!spots.length) return;
+      const actions = document.createElement("span");
+      actions.className = "whats-new-spots";
+      actions.append(...spots.map((spot) => featureSpotButton(spot, dialog)));
+      node.append(actions);
+    });
+  });
   const currentRelease = data.items.find((release) => release.version === data.version);
   if (Array.isArray(currentRelease?.tour) && currentRelease.tour.length) {
     const start = document.createElement("button");

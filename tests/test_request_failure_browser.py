@@ -1105,6 +1105,7 @@ class RequestFailureBrowserTests(unittest.TestCase):
                   window.easyAssistant = {reportError: message => {errorMessage = message;}};
                   window.fetch = async (path) => {
                     if (path.endsWith('/templates')) return new Response('{"forms":[]}', {headers:{'content-type':'application/json'}});
+                    if (path.endsWith('/documents/preview')) return new Response('{"html":"<p>Önizleme</p>","text":""}', {headers:{'content-type':'application/json'}});
                     requests++;
                     await new Promise(resolve => { releaseResponse = resolve; });
                     return new Response('{"type":"progress","completed":1,"total":1}\\n',

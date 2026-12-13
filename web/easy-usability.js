@@ -105,11 +105,27 @@
     const aliases = { izin: "izin gir talep tatil", personel: "personel bul sicil calisan",
       "personel ozeti": "personel ana sayfasi",
       excel: "excel al indir aktar cikti", yedek: "yedek kurtar", puantaj: "puantaj kontrol" };
+    // The results need more room than the 280px menu; html zoom (large text) scales CSS lengths, so limits are set in CSS px.
+    const placeMenu = () => {
+      if (menu.hidden || !menu.classList.contains("easy-tools-searching")) return;
+      const zoom = Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      menu.style.setProperty("--easy-search-max", `${Math.max(240, window.innerWidth - 16) / zoom}px`);
+      const rect = menu.getBoundingClientRect();
+      if (rect.right > window.innerWidth - 8) menu.style.left = `${Math.max(6, window.innerWidth - 8 - rect.width) / zoom}px`;
+    };
     const render = () => {
       const terms = fold(input.value).trim().split(/\s+/).filter(Boolean);
       groups.forEach((group) => { group.hidden = terms.length > 0; });
       results.replaceChildren();
-      if (!terms.length) { search.querySelector("[data-search-count]").textContent = ""; return; }
+      if (terms.length && !menu.classList.contains("easy-tools-searching")) menu.dataset.searchAnchor = menu.style.left;
+      menu.classList.toggle("easy-tools-searching", terms.length > 0);
+      if (!terms.length) {
+        if (menu.dataset.searchAnchor !== undefined) menu.style.left = menu.dataset.searchAnchor;
+        delete menu.dataset.searchAnchor;
+        search.querySelector("[data-search-count]").textContent = "";
+        return;
+      }
+      placeMenu();
       const matches = entries.filter((entry) => {
         let text = fold(`${entry.label} ${entry.category}`);
         for (const [key, value] of Object.entries(aliases)) if (text.includes(key)) text += ` ${value}`;
@@ -117,15 +133,40 @@
       });
       search.querySelector("[data-search-count]").textContent = matches.length
         ? `${matches.length} işlem bulundu.` : "Eşleşme yok. Daha kısa bir işlem adı deneyin.";
+      const lists = new Map();
       matches.forEach((entry) => {
+        let list = lists.get(entry.category);
+        if (!list) {
+          const section = document.createElement("div");
+          section.className = "easy-search-group";
+          const heading = document.createElement("div");
+          heading.className = "easy-search-category";
+          heading.setAttribute("aria-hidden", "true");
+          const count = document.createElement("span");
+          count.textContent = String(matches.filter((item) => item.category === entry.category).length);
+          heading.append(entry.category, count);
+          list = document.createElement("div");
+          list.className = "easy-search-list";
+          section.append(heading, list);
+          results.append(section);
+          lists.set(entry.category, list);
+        }
         const row = document.createElement("div");
         row.className = "easy-search-result";
-        const open = button(`${entry.label} · ${entry.category}`, () => {
+        const open = button("", () => {
           menu.hidden = true;
           document.getElementById("tools-menu-button").setAttribute("aria-expanded", "false");
           document.getElementById("tools-menu-button").focus();
           entry.node.click();
-        }, "");
+        }, "easy-search-open");
+        const name = document.createElement("span");
+        name.className = "easy-search-name";
+        name.textContent = entry.label;
+        const category = document.createElement("span");
+        category.className = "sr-only";
+        category.textContent = ` · ${entry.category}`;
+        open.append(name, category);
+        open.title = entry.node.title || `${entry.label.trim()} — ${entry.category}`;
         open.disabled = entry.node.disabled;
         row.append(open);
         if (entry.node.closest(".easy-tool-group") && !entry.node.disabled && !entry.node.hidden) {
@@ -142,19 +183,31 @@
           const pinned = (state.uiSettings.easy_menu?.order || [])
             .some((id) => (window.easyHubs?.canonicalId?.(id) || id) === entry.id);
           const pin = button(pinned ? "Sabiti kaldır" : "Sabitle", async () => {
-            if (await window.easyMenu.setPinned(entry.id, !pinned)) render();
+            if (!await window.easyMenu.setPinned(entry.id, !pinned)) return;
+            render();
+            [...results.querySelectorAll(".easy-search-result")].find((item) => item.dataset.toolId === entry.id)
+              ?.lastElementChild.focus();
           }, "easy-search-pin");
           pin.setAttribute("aria-label", `${entry.label}: ${pinned ? "sabiti kaldır" : "kişisel şeride sabitle"}`);
+          row.dataset.toolId = entry.id;
           row.append(pin);
         }
-        results.append(row);
+        list.append(row);
       });
     };
     input.addEventListener("input", render);
+    document.getElementById("tools-menu-button").addEventListener("click", () => {
+      if (menu.classList.contains("easy-tools-searching")) menu.dataset.searchAnchor = menu.style.left;
+      placeMenu();
+    });
     search.addEventListener("keydown", (event) => {
-      if (event.key === "ArrowDown" && event.target === input) {
+      const first = event.key === "ArrowDown" && event.target === input
+        && (results.querySelector(".easy-search-open:not(:disabled)") || results.querySelector("button:not(:disabled)"));
+      if (first) {
+        // Stop here: the menu's own arrow handler would otherwise move focus one button further.
         event.preventDefault();
-        results.querySelector("button:not(:disabled)")?.focus();
+        event.stopPropagation();
+        first.focus();
       }
       if (event.key === "Escape" && input.value) {
         event.preventDefault(); event.stopPropagation(); input.value = ""; render(); input.focus();
@@ -163,7 +216,7 @@
     document.addEventListener("ui-settings-changed", render);
     document.addEventListener("keydown", (event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k"
-          && !document.querySelector("dialog[open]:not(.easy-cell-panel):not(.hub-embedded)")) {
+          && !document.querySelector("dialog[open]:not(.easy-cell-panel):not(.hub-embedded):not(.settings-embedded)")) {
         event.preventDefault();
         event.stopImmediatePropagation();
         if (menu.hidden) document.getElementById("tools-menu-button").click();

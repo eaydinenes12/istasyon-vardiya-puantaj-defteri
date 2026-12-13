@@ -80,6 +80,24 @@ border-bottom:1px solid #d3e1d5;text-align:left;vertical-align:top;min-width:7re
 .manager .check-label{display:flex;gap:10px;align-items:center;min-height:48px}
 .manager .check-label input{flex:none}
 @media(min-width:64rem){.manager .period-picker{max-width:48rem}}
+.manager .manager-sheet:not([data-screen=schedule],[data-screen=attendance]){
+  border-radius:12px;padding:clamp(1rem,3vw,2rem);background:white}
+.manager .manager-sheet:not([data-screen=schedule],[data-screen=attendance])>h1{
+  font-size:clamp(1.45rem,3vw,2rem);margin-bottom:1.25rem}
+.manager .manager-sheet:not([data-screen=schedule],[data-screen=attendance])>details{
+  margin-top:1.25rem;padding-block:1rem;border-top:1px solid #acbeb3}
+.manager .manager-sheet:not([data-screen=schedule],[data-screen=attendance])>details>summary{
+  font-weight:650;cursor:pointer}
+.manager .people-directory{margin-block:1.25rem}
+.manager .people-directory li{display:flex;align-items:baseline;justify-content:space-between;gap:1rem}
+.manager .people-directory small{color:#40584c;white-space:nowrap}
+.manager .manager-sheet form label{min-width:0}
+@media(min-width:48rem){
+ .manager .manager-sheet:not([data-screen=schedule],[data-screen=attendance])>details>form{
+   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem 1.25rem;max-width:64rem}
+ .manager .manager-sheet>details>form :is(button,label:has(textarea)){grid-column:1/-1}
+ .manager .manager-sheet>details>form button{width:fit-content;min-width:10rem}
+}
 """
 
 
@@ -246,9 +264,11 @@ def _attendance(store, month, csrf):
 
 
 def _people(store, month, csrf):
-    rows = [f'<tr><th scope="row">{escape(p["name"])}</th><td>{"Aktif" if p["active"] else "Arşivde"}</td></tr>'
+    rows = [f'<li><strong>{escape(p["name"])}</strong><small>{"Aktif" if p["active"] else "Arşivde"}</small></li>'
             for p in store.people()]
-    return (_grid(["Personel", "Durum"], rows, "Personel listesi")
+    directory = ('<ul class="people-directory" aria-label="Personel listesi">' + "".join(rows) + "</ul>"
+                 if rows else "<p>Henüz personel kaydı yok.</p>")
+    return (directory
             + '<p>Arşivleme, kart ayrıntıları ve toplu değişiklikler Windows’tan yapılır.</p>'
             + _form("/manager/people-add", '<label>Yeni personelin adı<input name="name" maxlength="80" required>'
                     '</label><button>Personel ekle</button>', csrf, month))

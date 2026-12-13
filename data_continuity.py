@@ -383,7 +383,8 @@ def migration_preview(store, source_path):
                      "portal_plan_read_tokens",
                      "portal_access_activity", "access_notifications",
                      "continuity_previews", "continuity_actions", "continuity_receipts",
-                     "technical_error_events", "portal_device_sessions", "mail_recipient_permissions"}
+                     "technical_error_events", "portal_device_sessions", "mail_recipient_permissions",
+                     "form_template_versions"}
         for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             table = row["name"]
             if table in TABLES or table.startswith("sqlite_"):

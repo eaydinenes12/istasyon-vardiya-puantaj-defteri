@@ -4,9 +4,9 @@ Windows üzerinde haftalık vardiyaları planlamak, aylık puantajı kontrol etm
 
 ## Windows için indir
 
-**Güncel indirilebilir Windows sürümü: 3.9.3.** Kaynak kodun `main` dalında güncellenmesi, indirilebilir EXE'nin yayımlandığı anlamına gelmez; hazır uygulama aşağıdaki **Releases** paketidir.
+**Güncel indirilebilir Windows sürümü: 3.10.4.** Kaynak kodun `main` dalında güncellenmesi, indirilebilir EXE'nin yayımlandığı anlamına gelmez; hazır uygulama aşağıdaki **Releases** paketidir.
 
-1. [Windows x64 uygulamasını doğrudan indir](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest/download/VardiyaPuantaj-Windows-x64.zip). [Sürüm sayfası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest), [sabit 3.9.3 paketi](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.9.3/VardiyaPuantaj-Windows-x64.zip) ve [SHA-256 doğrulama dosyası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.9.3/SHA256SUMS.txt) da kullanılabilir. “Source code (zip/tar.gz)” bağlantıları çalıştırılabilir uygulama değil, geliştirici kaynaklarıdır.
+1. [Windows x64 uygulamasını doğrudan indir](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest/download/VardiyaPuantaj-Windows-x64.zip). [Sürüm sayfası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest), [sabit 3.10.4 paketi](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.10.4/VardiyaPuantaj-Windows-x64.zip) ve [SHA-256 doğrulama dosyası](https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/download/v3.10.4/SHA256SUMS.txt) da kullanılabilir. “Source code (zip/tar.gz)” bağlantıları çalıştırılabilir uygulama değil, geliştirici kaynaklarıdır.
 2. ZIP'in **tamamını** yazma iznin olan yeni bir klasöre çıkar. Arşivin içinden çalıştırma. Windows x64 ve [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download) gerekir; Python veya ayrı bir uygulama kurulumu gerekmez.
 3. `VardiyaPuantaj.exe` dosyasını aç. **Personel** bölümünden personeli ekle, **Vardiya** sayfasında çalışma saatlerini gir ve kaydet. Ardından **Puantaj** sayfasından ayı inceleyebilir ve Excel çıktısı alabilirsin.
 
@@ -18,15 +18,56 @@ Paket, `VardiyaPuantaj.exe`, aynı EXE'ye ait `.schema.json` ve `.schema-invento
 Get-FileHash .\VardiyaPuantaj-Windows-x64.zip -Algorithm SHA256
 ```
 
+### 3.9.x veya 3.10.x'ten güncelleme (kayıtlar korunur)
+
+1. Açık işlerini kaydet ve uygulamanın bütün pencerelerini kapat. `data` klasörünün tamamını ayrıca yedekle.
+2. Mevcut `VardiyaPuantaj.exe` ve iki `.schema*.json` dosyasının adını `VardiyaPuantaj.onceki.exe`, `VardiyaPuantaj.onceki.exe.schema.json` ve `VardiyaPuantaj.onceki.exe.schema-inventory.json` olarak değiştir. Sorun olursa uygulama kapalıyken bu dosyaları eski adlarına döndürmek yeterlidir; 3.9.x ve 3.10.x aynı veri biçimini (şema 11) kullanır. Vardiya tuşu atanmış hızlı girişler 3.9.4 ve önceki sürümlerde değiştirilemez.
+3. Yeni ZIP'i ayrı bir klasöre çıkar; `VardiyaPuantaj.exe` ve iki şema dosyasını uygulama klasörüne kopyala. **`data` klasörüne dokunma.**
+4. Yeni EXE'yi aç ve **Uygulama bilgisi** bölümünde 3.10.4'ü, personelini ve kayıtlı aylarını kontrol et. Ek bir veri geçişi yapılmaz; düzenlediğin şablonların sürüm geçmişi ilk açılışta boş başlar.
+
 ### 3.8.0'dan kayıtları koruyarak güncelleme
 
 1. Açık işlerini kaydet ve uygulamanın bütün pencerelerini kapat. **Eski EXE'yi, varsa şema bildirimlerini ve mevcut `data` klasörünün tamamını birlikte**, uygulama klasörünün dışında ayrı bir yedeğe kopyala. `data`, veritabanının yanında kullanıcı hesaplarını, şubeleri, özel şablonları ve yerel tercihleri de içerir.
 2. Yeni ZIP'i **ayrı bir klasöre** çıkar. Buradaki `VardiyaPuantaj.exe`, `VardiyaPuantaj.exe.schema.json` ve `VardiyaPuantaj.exe.schema-inventory.json` dosyalarını mevcut uygulama klasöründeki karşılıklarının yerine kopyala; kullanım kılavuzu, izin ve lisans dosyalarını da güncelle. **Mevcut `data` klasörünü silme, boş paket klasörüyle değiştirme veya üzerine boş veri kopyalama.**
-3. Mevcut klasördeki yeni EXE'yi aç. **Uygulama bilgisi** bölümünde 3.9.3'ü, personelini ve kayıtlı aylarını kontrol et. GitHub'daki eski 3.8.0 paketinin şema 2 veritabanı ilk açılışta şema 11'e geçirilir; daha sonraki ara sürümlerin şema 10 kayıtları da desteklenir. Bu işlem için boş veritabanı oluşturman veya kullanıcıları yeniden eklemen gerekmez.
+3. Mevcut klasördeki yeni EXE'yi aç. **Uygulama bilgisi** bölümünde 3.10.4'ü, personelini ve kayıtlı aylarını kontrol et. GitHub'daki eski 3.8.0 paketinin şema 2 veritabanı ilk açılışta şema 11'e geçirilir; daha sonraki ara sürümlerin şema 10 kayıtları da desteklenir. Bu işlem için boş veritabanı oluşturman veya kullanıcıları yeniden eklemen gerekmez.
 
 **Geri dönüş sınırı:** 3.8.0 EXE, şema 11'e geçirilmiş veritabanını açamaz. Yalnız EXE'yi eski sürümle değiştirmek yeterli değildir; otomatik açılış yedeğinin de geçiş öncesi şemada olduğunu varsayma. Önce güncel EXE ve `data` klasörünü ayrıca koru, ardından **eşleşen 3.8.0 EXE + geçiş öncesi `data` yedeğini birlikte**, uygulama kapalıyken geri getir. Yedekten sonra girilen kayıtlar eski yedeğin içinde bulunmaz.
 
 Vardiya ve puantaj ekranlarındaki düzenleme bildirimi, yalnız aynı sunucu sürecindeki oturumların bildirdiği kaydedilmemiş taslakları seçili aya göre gösterir. Yönetici adları, diğer görüntüleme yetkilileri yalnız kişi sayısını görür. Bildirimler yaklaşık 10 saniyede yenilenir ve en geç 45 saniye sonra düşer; ağ, kapalı pencere veya başka bir sunucu nedeniyle eksik ya da gecikmiş olabilir. Kullanıcı hesabı yoksa gösterge kullanılamaz. Bu uyarı kayıt kilidi veya kaydederken yapılan sürüm/çakışma kontrolünün yerine geçmez.
+
+## Masaüstü 3.10: çalışma alanı ve gün özeti
+
+**Bugünün özeti › Kartları düzenle** ile vardiya, izin/çalışılmayan gün, uyarı ve onay bekleyen personel talebi kartları gösterilir, gizlenir veya sıralanır. Windows uygulamasındaki **Masaüstü widget’ını aç** aynı yetkili oturumda yalnız sayıları gösterir; 15 saniyede bir yenilenir. Oturum veya bağlantı kaybedilirse eski sayılar saklanmaz. Pencere diğerlerinin üstünde kalır, ana pencereyle kapanır. Tema, kurum kimliği, halka konumu ve kart tercihleri bu cihaz ve veri alanı için saklanır.
+
+Android yönetici önizlemesinde ana ekrana **Gün özeti** widget’ını ekleyerek tarihi görebilir, Vardiya, Puantaj ve Talepler’e geçebilirsiniz. Android ana ekranında personel adı veya sayı gösterilmez; verilere erişim uygulamadaki yetkili oturumu gerektirir.
+
+3.10.4'te **Belgeler ve şablonlar** sayfası (eski Tablo şablonları sekmesi) tutanak ve belge dosyasını, belge ve form bilgilerini, çıktı sürüm izlerini, şablon kitaplığını ve vardiya/puantaj Excel şablonlarını tek yerde toplar. Menü, araç araması, halka ve kayıtlı kısayollar bu sayfaya gider; eski `group:` ve `tool:` kimlikleri ek işlem gerektirmeden çalışır. **Bugünün özeti ve widget** ayrıca **Ayarlar › Genel**'dedir. Yenilikler ve Başlangıç rehberindeki **Aç** düğmeleri her yeni özelliğin yerini açar. Koyu ve renkli temalarda sayfa ve pencere yazıları en az 4,5:1 kontrastla okunur; `tests/test_theme_contrast_browser.py` bunu tüm temalarda, Tüm araçlar menüsü (fareyle açılan alt listeler ve arama sonuçları dahil) ve açılır Gelişmiş bölümlerle birlikte denetler. **Belge ve form bilgileri** şablonun canlı önizlemesini gösterir (örnek değerlerle veya değişken adlarıyla); yeni dosya ya da durum değişikliği önizlemeyi anında yeniler, Kaydet'e kadar hiçbir şey yazılmaz ve yalnız ad/durum güncellemesi kayıtlı dosyayı korur. **İçerik** sekmesi şablonu kendi biçiminde düzenler: Word (.docx) şablonunda başlık, paragraf, tablo hücresi ve üst/alt bilgi metinleri (kalın, hizalama ve değişken ekleme ile), Excel (.xlsx) şablonunda hücre ızgarası; birleştirilmiş hücreler, kenarlıklar, sütun genişlikleri ve yazdırma alanı korunur. **Word'de/Excel'de düzenle** çalışma kopyasını bilgisayardaki Office ile açar; **Geri al** dosyayı doğrular ve eksik veya tanınmayan `{{değişken}}` alanlarını onaya sunar (telefon ve tarayıcıda uygulama içi düzenleyici kullanılır). Her kayıt **Sürümler** sekmesine düşer (şablon başına son 30); önceki sürüme veya fabrika şablonuna dönülebilir, gömülü örnek şablonlar değişmez. **Puantaj › Gün işlemleri › Tutanak / belge hazırla** penceresi aynı kayıtları kullanır: belge türü, personel ve tarih, bilgiler ve canlı önizleme adım adım görünür; **Şablonu düzenle** aynı düzenleyiciyi açar, oluşturulan belge düzenlenmiş şablonla belge arşivine düşer ve doldurulmuş pencere kapatılmadan önce sorulur. Vardiya ve Puantaj tablolarının görünümü değişmedi.
+
+3.10.2'de **Kayıtlı aylar** ve **Tablo şablonları** sayfalarında bölüm bağlantıları bulunur. Tablolar dışında, uzun araç formlarındaki **Bölüme git** alanı odağı seçilen başlığa taşır; formu kaydetmez veya kapatmaz. Telefonda formlar tek sütuna iner; veri ve baskı tabloları kendi düzenini korur.
+
+3.10.1'de **Ayarlar › Genel › Renk ve görünüm › Çalışma alanı kimliği** ile kişisel arka plan veya kurum adı, logo, vurgu ve filigran seçilir. PNG, JPEG ve WebP görselleri cihazda küçültülür; sunucuya gönderilmez ve Excel'e basılmaz. **Yalnız tema** kimliği gizler; **Kimlik ayarlarını sıfırla** görseller dahil yerel kimliği kaldırır. Koyu tema ekranı tersine çevirmek yerine kendi yüzey ve metin renklerini kullanır.
+
+**Ayarlar › Genel › Kısayol halkası** bölümünde çapı 112–400 px arasında seçebilir, yüzen düğmeyi açıp sürükleyebilirsiniz. Dokunmatik ekranda çakışmayı önlemek için halkanın gerçek çapı daha büyük olabilir. **Alt+H** halkayı açar; tuşu **Klavye ve ipuçları** bölümünden değiştirin. Halkanın ortası düzenleme, araçlar ve kapatma seçeneklerini açar. Şeridi sağ tık, **Shift+F10** veya uzun basışla düzenleyin. Yeni başlıklar seçtiğiniz araçları birlikte açar. **Tüm araçlar** başlıkları fareyle üzerine gelince, klavyede sağ okla, dokunmatikte dokunarak açılır.
+
+## Masaüstü 3.9.7: Puantaj önizlemesi görünür açılır
+
+**Vardiya planla › Puantaj önizlemesi** düğmesine basınca sayfa önizleme paneline kayar; seçili haftanın puantaj kodları ve ay toplamları hemen görünür. Önceki sürümde panel ekranı dolduran vardiya tablosunun altında, görünür alanın dışında açılıyordu; hesap yapılsa da düğme çalışmıyor gibi görünüyordu. Panel açıkken yapılan düzenlemeler sayfayı kaydırmaz, Yukarı çık düğmesi önizleme değerlerinin üstüne binmez. Hesap, kayıtlar ve veri biçimi (şema 11) değişmedi.
+
+## Masaüstü 3.9.6: okunaklı araç araması
+
+**Tüm araçlar › Araç veya işlem ara** sonuçları yatay ve kompakt bir listede gösterilir: her araç tek satırdadır ve adı belirgindir, sonuçlar küçük kategori başlıkları altında (ör. **Personel 14**) toplanır ve geniş pencerede iki sütuna yayılır. **Yerini göster** ile **Sabitle** küçük, ikincil düğmelerdir. Menü arama sırasında genişler; dar pencerede ve büyük yazı boyutunda ekrandan taşmaz, araç adları harf harf bölünmez. Ctrl+K sayfa ayarları açıkken de aramayı açar; arama kutusunda ↓ ilk kullanılabilir araca gider, Esc aramayı temizler. Vardiya ve Puantaj tabloları, hesaplar ve Excel çıktıları değişmedi; veri biçimi şema 11 olarak kalır.
+
+## Masaüstü 3.9.5: Vardiya tuşları ve sayfaya özel ayarlar
+
+**Vardiya › Sayfa ayarları › Hızlı giriş ayarları** içindeki **Vardiya tablosu tuşları** listesinde, ayrıca **Vardiya türleri ve renkleri** penceresinde her hızlı girişe isteğe bağlı tek harflik **Vardiya tuşu** atanır (Türkçe harfler dahil, ör. `Ç` → 07:00–15:00). Seçim hemen kaydedilir; bir harf yalnız bir girişe verilebilir, dolu harfler listede kapalı görünür. Tuş puantaj kodunu değiştirmez. Vardiya tablosunda hücre seçiliyken atanmış harfe basınca o vardiya yazılır; tuşu olmayan girişlerde tek harfli puantaj kodları (`H`, `S`, `R`…) eskisi gibi çalışır, dört çalışma vardiyasının ortak kodu `X` ise seçim listesini açar. Yazı alanlarında basılan harfler vardiya girmez.
+
+Sayfa ayarları artık yalnız o sayfanın yapısını ilgilendiren ayarları gösterir; **Renk ve görünüm**, **Menü şeridi**, **Kısayol halkası** ve **Klavye ve ipuçları** **Ayarlar › Genel** bölümündedir ve sayfa ayarlarındaki **Genel ayarlar** düğmesi oraya götürür. Hızlı giriş ile vardiya türleri arasındaki geçişler aynı ayar alanında kalır, kaydedilmemiş değişiklik varsa önce sorar. Vardiya ve Puantaj tabloları, hesaplar ve Excel çıktıları değişmedi; veri biçimi şema 11 olarak kalır. Vardiya tuşu atanmış hızlı girişler 3.9.4 ve önceki sürümlerde değiştirilemez; eski sürüme dönmeden önce atanmış tuşları kaldırın (her satırdaki listenin ilk seçeneği).
+
+## Masaüstü 3.9.4: ayrıntılı personel ekleme ve sayfa ayarları
+
+**Personel** sayfasında sade hızlı ekleme korunur; yanındaki **Ayrıntılı personel ekle** düğmesi ad, görev, bölüm, yetkinlikler, not ve renk, çalışma düzeni, tercihler ve belgeleri tek işlemde kaydeder. Bilgilerden biri hatalıysa kişi hiç eklenmez. Aynı bölümlü form **Personel kartı** olarak da açılır; görev, bölüm, yetkinlik ve belge adları kayıtlı seçeneklerden açılır listeyle seçilir, listede olmayan değer yine yazılabilir. Üstteki bölüm düğmeleri ilgili başlığa götürür.
+
+Her gerçek sayfada **Sayfa ayarları** düğmesi vardır ve o sayfanın ayarlarını sayfadan ayrılmadan açar; Vardiya ve Puantaj'da düğme mevcut araç şeridinin içindedir. Üst menüdeki yeni **Ayarlar** sayfası bütün sayfaların ayarlarına sayfa adlarıyla ulaşır. İki giriş aynı formları ve aynı kaydı kullanır; kaydedilmemiş değişiklik varken başka araca veya sayfaya geçmeden önce onay istenir. Renk ve görünüm, menü şeridi, kısayol halkası ve klavye tercihleri korunur; eski kayıtlı menülere **Ayarlar** sekmesi son sayfa sekmesinin ardından eklenir. Sayfa aşağı kaydırılınca sağ altta **Yukarı çık** düğmesi belirir. Vardiya ve Puantaj tabloları, hesaplar ve Excel çıktıları değişmedi; veri biçimi şema 11 olarak kalır.
 
 ## Masaüstü 3.9.3: renk ayarları ve sade sayfalar
 

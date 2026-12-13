@@ -1336,8 +1336,9 @@ class Store:
         value = self._setting("employee_profiles", {})
         return value if isinstance(value, dict) else {}
 
-    def employee_profile(self, employee_id: int) -> dict[str, Any]:
-        return {field: "" for field in self._PROFILE_FIELDS} | {
+    @classmethod
+    def employee_profile_defaults(cls) -> dict[str, Any]:
+        return {field: "" for field in cls._PROFILE_FIELDS} | {
             "monthly_wage": 0, "rotation": [], "rotation_anchor": "", "rotation_resume_mode": "calendar",
             "special_status": [], "skills": [], "documents": [],
             "experienced_skills": [], "training_skills": [], "duty_required_fields": [],
@@ -1347,7 +1348,27 @@ class Store:
             "staff_type": "shift", "fixed_pattern": list(scheduling.DEFAULT_FIXED_PATTERN),
             "fixed_start": "08:00", "fixed_end": "16:00",
             "daily_limit_hours": 0, "break_exempt": False,
-        } | self.employee_profiles().get(str(employee_id), {})
+        }
+
+    def employee_profile(self, employee_id: int) -> dict[str, Any]:
+        return self.employee_profile_defaults() | self.employee_profiles().get(str(employee_id), {})
+
+    def employee_profile_options(self) -> dict[str, list[str]]:
+        profiles = list(self.employee_profiles().values())
+        options = {
+            field: {profile.get(field, "") for profile in profiles} - {""}
+            for field in ("title", "home_section")
+        }
+        options["home_section"].update(section["name"] for section in scheduling.schedule_sections())
+        options["skills"] = {
+            skill for profile in profiles
+            for field in ("skills", "experienced_skills", "training_skills")
+            for skill in profile.get(field, [])
+        }
+        options["documents"] = {
+            item["name"] for profile in profiles for item in profile.get("documents", [])
+        }
+        return {field: sorted(values, key=str.casefold) for field, values in options.items()}
 
     def save_employee_profile(self, employee_id: Any, profile: Any, authorize=None) -> dict[str, Any]:
         if authorize:
@@ -2467,12 +2488,14 @@ class Store:
             for row in self.connection.execute(query)
         ]
 
-    def add_person(self, name: str, authorize=None) -> dict[str, Any]:
-        return self.add_people([name], authorize=authorize)[0]
+    def add_person(self, name: str, authorize=None, *, profile=None) -> dict[str, Any]:
+        return self.add_people([name], authorize=authorize, profile=profile)[0]
 
-    def add_people(self, names: list[str], authorize=None) -> list[dict[str, Any]]:
+    def add_people(self, names: list[str], authorize=None, *, profile=None) -> list[dict[str, Any]]:
         if not isinstance(names, list) or not names or len(names) > 100:
             raise ValueError("Bir seferde 1-100 personel adı eklenebilir.")
+        if profile is not None and (len(names) != 1 or not isinstance(profile, dict)):
+            raise ValueError("Ayrıntılı personel eklemek için tek ad ve geçerli kart bilgileri gerekir.")
         clean_names = []
         seen_names: set[str] = set()
         for name in names:
@@ -2517,6 +2540,8 @@ class Store:
                 f"{len(clean_names)} personel eklendi",
                 {"names": clean_names},
             )
+            if profile is not None:
+                self._save_employee_profile_locked(person_ids[0], profile)
             self.connection.commit()
         except Exception:
             self.connection.rollback()

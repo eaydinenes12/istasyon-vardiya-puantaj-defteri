@@ -8,6 +8,7 @@
   let busy = false;
   let dialog;
   let body;
+  let closeGuard = null;
 
   function escape(value) {
     return String(value == null ? "" : value).replace(/[&<>"']/g, (character) => ({
@@ -157,7 +158,7 @@
       #easy-document-workflows .easy-document-list { display: grid; gap: 0; }
       #easy-document-workflows .easy-document-row { padding: 14px 0; border-top: 1px solid #dce5de; }
       #easy-document-workflows .easy-document-row h3,
-      #easy-document-workflows .easy-document-workflows-content h3 { margin: 8px 0; color: #214b31; font-size: 14px; }
+      #easy-document-workflows .easy-document-workflows-content h3 { margin: 8px 0; color: var(--heading-green, #214b31); font-size: 14px; }
       #easy-document-workflows .easy-document-row p { margin: 5px 0; line-height: 1.5; overflow-wrap: anywhere; }
       #easy-document-workflows .easy-document-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       #easy-document-workflows .easy-document-preview-actions { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -168,25 +169,77 @@
       #easy-document-workflows .easy-document-editor,
       #easy-document-workflows .easy-document-presets { display: grid; gap: 6px; margin: 0; padding: 8px 12px 12px; border: 1px solid #dce5de; }
       #easy-document-workflows .easy-document-editor legend,
-      #easy-document-workflows .easy-document-presets legend { padding: 0 4px; color: #214b31; font-weight: 700; }
+      #easy-document-workflows .easy-document-presets legend { padding: 0 4px; color: var(--heading-green, #214b31); font-weight: 700; }
       #easy-document-workflows .easy-document-presets select,
       #easy-document-workflows .easy-document-presets input { flex: 1 1 200px; width: auto; min-width: 0; }
       #easy-document-workflows .easy-document-presets small { color: #5d6b63; }
       #easy-document-workflows pre { max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
       #easy-document-workflows li { margin: 7px 0; overflow-wrap: anywhere; }
+      #easy-document-workflows.doc-prep-mode { width: min(1220px, calc(100vw - 28px)); }
+      #easy-document-workflows .doc-prep { display: grid; grid-template-columns: minmax(0, 1fr) minmax(330px, .95fr); gap: 20px; align-items: start; }
+      #easy-document-workflows .doc-prep-form { display: grid; gap: 14px; min-width: 0; }
+      #easy-document-workflows .doc-step { display: grid; gap: 10px; padding: 16px 18px; border: 1px solid var(--line, #dce5de); border-radius: 14px; background: var(--paper, #fff); box-shadow: 0 1px 2px #0f2a1c14; }
+      #easy-document-workflows .doc-step > h3 { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--ink, #1d3445); font-size: 15px; }
+      #easy-document-workflows .doc-step-no { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--teal, #007d78); color: var(--paper, #fff); font-size: 13px; font-weight: 700; flex: none; }
+      #easy-document-workflows .doc-step-hint { margin: 0; color: var(--muted, #526977); font-size: 13px; line-height: 1.45; }
+      #easy-document-workflows .doc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px 14px; }
+      #easy-document-workflows .doc-grid .doc-wide { grid-column: 1 / -1; }
+      #easy-document-workflows .doc-step label.dialog-field { display: grid; gap: 5px; margin: 0; font-weight: 600; font-size: 13px; }
+      #easy-document-workflows .doc-step input:not([type=checkbox]):not([type=radio]), #easy-document-workflows .doc-step select,
+      #easy-document-workflows .doc-step textarea { min-height: 38px; padding: 7px 10px; border: 1px solid var(--line-strong, #c6d3ca); border-radius: 8px; background: var(--paper, #fff); color: var(--ink, #1d3445); font: inherit; font-weight: 400; }
+      #easy-document-workflows .doc-template { display: grid; gap: 8px; padding: 12px; border-radius: 10px; background: var(--surface-soft, color-mix(in srgb, var(--teal, #007d78) 6%, transparent)); }
+      #easy-document-workflows .doc-template-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+      #easy-document-workflows .doc-template-actions .button { min-height: 34px; }
+      #easy-document-workflows .easy-document-selection { display: flex; flex-wrap: wrap; gap: 6px; max-height: 150px; margin: 0; padding: 0; list-style: none; }
+      #easy-document-workflows .easy-document-selection li { margin: 0; padding: 5px 10px; border-radius: 999px; background: var(--teal-soft, #e9f4ed); color: var(--ink, #1d3445); font-size: 12.5px; }
+      #easy-document-workflows details.easy-document-presets { padding: 0; border: 0; }
+      #easy-document-workflows details.easy-document-presets > summary { cursor: pointer; color: var(--ink, #1d3445); font-weight: 600; font-size: 13px; }
+      #easy-document-workflows details.easy-document-presets[open] > summary { margin-bottom: 8px; }
+      #easy-document-workflows details.easy-document-presets small { color: var(--muted, #526977); }
+      #easy-document-workflows .doc-prep-preview { position: sticky; top: 0; display: grid; gap: 8px; min-width: 0; padding: 16px; border-radius: 14px; border: 1px solid var(--line, #dce5de); background: var(--paper, #fff); }
+      #easy-document-workflows .doc-prep-preview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+      #easy-document-workflows .doc-prep-preview-head h3 { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--ink, #1d3445); font-size: 15px; }
+      #easy-document-workflows .doc-prep-preview select { max-width: 100%; min-height: 34px; border-radius: 8px; }
+      #easy-document-workflows #easy-document-live-status { margin: 0; color: var(--muted, #526977); font-size: 13px; overflow-wrap: anywhere; }
+      #easy-document-workflows #easy-document-live-status.is-error { color: var(--danger, #a4352e); font-weight: 600; }
+      #easy-document-workflows #easy-document-live-frame { width: 100%; height: min(60vh, 620px); border: 1px solid var(--line, #dce5de); border-radius: 10px; background: #e8eeea; }
+      #easy-document-workflows .doc-prep-footer { position: sticky; bottom: -18px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 4px 0 -18px; padding: 12px 0 20px; background: var(--paper, #fff); border-top: 1px solid var(--line, #dce5de); }
+      #easy-document-workflows .doc-prep-footer p { flex: 1 1 260px; margin: 0; color: var(--muted, #526977); font-size: 13px; }
+      #easy-document-workflows .doc-prep-footer .button-primary { min-height: 42px; padding-inline: 22px; }
+      #easy-document-workflows.doc-prep-mode #easy-document-generation-result:not(:empty) { display: grid; gap: 8px; margin-top: 26px; padding: 16px; border-radius: 14px; border: 1px solid var(--line, #dce5de); background: var(--surface-soft, #f6f9f7); }
+      #easy-document-workflows.doc-prep-mode #easy-document-generation-result :is(p, h3, ul) { margin: 0; }
+      #easy-document-workflows.doc-prep-mode #easy-document-generation-result h3 { font-size: 14px; color: var(--ink, #1d3445); }
+      #easy-document-workflows.doc-prep-mode #easy-document-generation-result > .button { justify-self: start; }
+      @media (max-width: 980px) {
+        #easy-document-workflows .doc-prep { grid-template-columns: 1fr; }
+        #easy-document-workflows .doc-prep-preview { position: static; }
+        #easy-document-workflows #easy-document-live-frame { height: 55vh; }
+      }
       @media (max-width: 600px) {
         #easy-document-workflows .easy-document-actions > button { flex: 1 1 100%; }
+        #easy-document-workflows .doc-step { padding: 12px; }
+        #easy-document-workflows .doc-prep-footer .button { flex: 1 1 100%; }
       }`;
     document.head.append(style);
     body = dialog.querySelector(".easy-document-workflows-content");
-    dialog.querySelector(".dialog-close").addEventListener("click", () => dialog.close());
+    const requestClose = () => {
+      if (closeGuard && !closeGuard()) return;
+      dialog.close();
+    };
+    dialog.querySelector(".dialog-close").addEventListener("click", requestClose);
     dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) dialog.close();
+      if (event.target === dialog) requestClose();
     });
+    dialog.addEventListener("cancel", (event) => {
+      if (closeGuard && !closeGuard()) event.preventDefault();
+    });
+    dialog.addEventListener("close", () => { closeGuard = null; });
   }
 
   function openPanel(title, hint, markup) {
     ensureDialog();
+    closeGuard = null;
+    dialog.classList.remove("doc-prep-mode");
     dialog.querySelector("#easy-document-workflows-title").textContent = title;
     dialog.querySelector("#easy-document-workflows-hint").textContent = hint;
     body.innerHTML = markup;
@@ -420,8 +473,8 @@
   }
 
   const documentCodeChoices = [
-    ["G", "??e gelmeme tutana??"], ["S", "Y?ll?k izin formu"], ["?", "?cretsiz izin formu"],
-    ["R", "Rapor kayd?"], ["", "Genel durum / olay tutana??"],
+    ["G", "İşe gelmeme tutanağı"], ["S", "Yıllık izin formu"], ["Ü", "Ücretsiz izin formu"],
+    ["R", "Rapor kaydı"], ["", "Genel durum / olay tutanağı"],
   ];
 
   function documentPresets() {
@@ -448,9 +501,10 @@
     const editable = Boolean(options.editable) && selection.length === 1;
     const draft = {
       title: "", section: "", description: "", preset: "", signers: "", eventTime: "",
-      visibilityScope: "internal", internalNote: "",
+      visibilityScope: "internal", internalNote: "", templates: {},
     };
     let batchUncertain = false, batchPending = false;
+    let previewIndex = 0, previewTimer = 0, previewSequence = 0, baseline = "";
     const field = (selector) => body.querySelector(selector);
     const remember = () => {
       if (!field("#easy-document-description")) return;
@@ -462,15 +516,64 @@
       draft.eventTime = field("#easy-document-event-time").value;
       draft.visibilityScope = field("#easy-document-visibility").value;
       draft.internalNote = field("#easy-document-internal-note").value;
+      body.querySelectorAll("[data-template-code]").forEach((select) => {
+        draft.templates[select.dataset.templateCode] = select.value;
+      });
       if (editable) {
         const date = field("#easy-document-date").value;
         if (/^\d{4}-\d{2}-\d{2}$/.test(date)) selection[0].date = date;
         selection[0].code = field("#easy-document-code").value;
       }
     };
+    const snapshot = () => JSON.stringify([draft.title, draft.section, draft.description, draft.signers,
+      draft.eventTime, draft.visibilityScope, draft.internalNote, selection.map((cell) => [cell.date, cell.code])]);
+    const isDirty = () => { remember(); return snapshot() !== baseline; };
     const presetCode = () => {
       const codes = [...new Set(selection.map((cell) => cell.code))];
       return codes.length === 1 && documentCodeChoices.some(([code]) => code === codes[0]) ? codes[0] : "";
+    };
+    const officeName = (form) => (form?.extension === "xlsx" ? "Excel" : "Word");
+    const refreshPreview = async () => {
+      const frame = field("#easy-document-live-frame");
+      const status = field("#easy-document-live-status");
+      if (!frame) return;
+      remember();
+      const cell = selection[Math.min(previewIndex, selection.length - 1)];
+      const template = draft.templates[cell.code] || "neutral";
+      const sequence = ++previewSequence;
+      status.classList.remove("is-error");
+      status.textContent = "Önizleme hazırlanıyor…";
+      try {
+        const result = await api(`${API}/documents/preview`, json("POST", {
+          cell, template, section: draft.section, description: draft.description,
+          title: draft.title, event_time: draft.eventTime,
+        }));
+        if (sequence !== previewSequence) return;
+        frame.srcdoc = result.html;
+        status.textContent = `${result.person} · ${result.date} · ${result.name} (.${result.extension}) · oluşturulacak belgenin aynısı`;
+      } catch (error) {
+        if (sequence !== previewSequence) return;
+        frame.srcdoc = "";
+        status.classList.add("is-error");
+        status.textContent = error.message;
+      }
+    };
+    const schedulePreview = () => {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshPreview, 300);
+    };
+    const reloadTemplates = async () => {
+      try { ({ forms } = await api(`${API}/templates`)); } catch (error) { showError(error); return; }
+      if (!dialog.open) return;
+      remember();
+      render();
+    };
+    const editTemplate = async (templateId, office) => {
+      const editor = window.formTemplateEditor;
+      if (!editor?.openTemplate) { showError(new Error("Şablon düzenleyici bu ekranda kullanılamıyor.")); return; }
+      const settings = document.querySelector("#form-settings-dialog");
+      settings?.addEventListener("close", reloadTemplates, { once: true });
+      try { await editor.openTemplate(templateId, { tab: "content", office }); } catch (error) { showError(error); }
     };
     const render = () => {
       const codes = [...new Set(selection.map((cell) => cell.code))];
@@ -478,80 +581,140 @@
         const available = supportedCodes.has(code)
           ? forms.filter((item) => item.status === "active"
             && (item.category === code || item.category === "GENEL"))
+            .sort((a, b) => (a.category === code ? 0 : 1) - (b.category === code ? 0 : 1))
           : [];
-        const choices = [`<option value="neutral"${!available.length ? " selected" : ""}>Durum kay?t formu (n?tr)</option>`,
-          ...available.map((item, index) =>
-            `<option value="${escape(item.id)}"${index === 0 ? " selected" : ""}>${escape(item.name)} (.${escape(item.extension)})</option>`)]
+        const remembered = draft.templates[code];
+        const chosen = remembered === "neutral" || available.some((item) => item.id === remembered)
+          ? remembered : (available[0]?.id || "neutral");
+        draft.templates[code] = chosen;
+        const choices = [`<option value="neutral"${chosen === "neutral" ? " selected" : ""}>Durum kayıt formu (nötr)</option>`,
+          ...available.map((item) =>
+            `<option value="${escape(item.id)}"${item.id === chosen ? " selected" : ""}>${escape(item.name)} (.${escape(item.extension)})</option>`)]
           .join("");
-        return `<label class="dialog-field">${escape(codeLabels[code] || `Kod ${code || "yok"}`)} formu
-          <select data-template-code="${escape(code)}">${choices}</select>
-        </label>`;
+        const form = available.find((item) => item.id === chosen);
+        return `<div class="doc-template">
+          <label class="dialog-field">${escape(codeLabels[code] || `Kod ${code || "yok"}`)} için belge
+            <select data-template-code="${escape(code)}">${choices}</select>
+          </label>
+          <div class="doc-template-actions">${form ? `
+            <button type="button" class="button button-light" data-edit-template="${escape(form.id)}">Şablonu düzenle</button>
+            <button type="button" class="button button-light" data-office-template="${escape(form.id)}">${officeName(form)}'de düzenle</button>`
+            : '<span class="doc-step-hint">Nötr form: personel, tarih, durum ve açıklama tablosu.</span>'}
+          </div>
+        </div>`;
       }).join("");
-      const rows = selection.map((cell) => `<li>${escape(nameById.get(cell.employee_id) || `Personel ${cell.employee_id}`)} ?
-          ${escape(cell.date)} ? ${escape(codeLabels[cell.code] || cell.code || "kod yok")}
-          ? ayr? belge olarak dahil edilir</li>`).join("");
+      const rows = selection.map((cell) => `<li>${escape(nameById.get(cell.employee_id) || `Personel ${cell.employee_id}`)} ·
+          ${escape(cell.date)} · ${escape(codeLabels[cell.code] || cell.code || "kod yok")}</li>`).join("");
       const current = selection[0];
       const codeChoices = documentCodeChoices.some(([code]) => code === current.code)
         ? documentCodeChoices : [[current.code, `Kod ${current.code}`], ...documentCodeChoices];
-      const editor = editable ? `<fieldset class="easy-document-editor"><legend>Bu tutana?? d?zenle</legend>
+      const editor = editable ? `<div class="doc-grid easy-document-editor">
           <label class="dialog-field">Tarih <input type="date" id="easy-document-date" value="${escape(current.date)}"></label>
-          <label class="dialog-field">Tutanak t?r? <select id="easy-document-code">${codeChoices.map(([code, label]) =>
+          <label class="dialog-field">Tutanak türü <select id="easy-document-code">${codeChoices.map(([code, label]) =>
             `<option value="${escape(code)}"${code === current.code ? " selected" : ""}>${escape(label)}</option>`).join("")}</select></label>
-        </fieldset>` : "";
+        </div>` : "";
       const presets = documentPresets();
-      const presetFields = `<fieldset class="easy-document-presets"><legend>Tutanak ?ablonlar?</legend>
+      const presetFields = `<details class="easy-document-presets"${draft.preset ? " open" : ""}>
+          <summary>Kayıtlı metin şablonları (${presets.length})</summary>
           <div class="easy-document-actions">
-            <select id="easy-document-preset" aria-label="Kay?tl? tutanak ?ablonu">
-              <option value="">${presets.length ? "Kay?tl? ?ablon se?in?" : "Hen?z kay?tl? ?ablon yok"}</option>
+            <select id="easy-document-preset" aria-label="Kayıtlı tutanak şablonu">
+              <option value="">${presets.length ? "Kayıtlı şablon seçin…" : "Henüz kayıtlı şablon yok"}</option>
               ${presets.map((preset) => `<option value="${escape(preset.name)}"${preset.name === draft.preset ? " selected" : ""}>${escape(preset.name)}</option>`).join("")}
             </select>
             <button type="button" class="button button-light" id="easy-document-preset-apply"${presets.length ? "" : " disabled"}>Uygula</button>
             <button type="button" class="button button-light" id="easy-document-preset-delete"${presets.length ? "" : " disabled"}>Sil</button>
           </div>
           <div class="easy-document-actions">
-            <input id="easy-document-preset-name" maxlength="60" placeholder="Yeni ?ablon ad?" aria-label="Yeni tutanak ?ablonu ad?">
-            <button type="button" class="button button-outline" id="easy-document-preset-save">?ablon olarak kaydet</button>
+            <input id="easy-document-preset-name" maxlength="60" placeholder="Yeni şablon adı" aria-label="Yeni tutanak şablonu adı">
+            <button type="button" class="button button-outline" id="easy-document-preset-save">Şablon olarak kaydet</button>
           </div>
-          <small>Ba?l?k, t?r, b?l?m ve a??klama birlikte saklan?r; sonraki tutanaklarda tek t?kla uygulan?r.</small>
-        </fieldset>`;
+          <small>Başlık, tür, bölüm ve açıklama birlikte saklanır; sonraki tutanaklarda tek tıkla uygulanır.</small>
+        </details>`;
+      const previewChoices = selection.length > 1
+        ? `<select id="easy-document-preview-cell" aria-label="Önizlenen kayıt">${selection.map((cell, index) =>
+          `<option value="${index}"${index === previewIndex ? " selected" : ""}>${escape(nameById.get(cell.employee_id) || `Personel ${cell.employee_id}`)} · ${escape(cell.date)}</option>`).join("")}</select>`
+        : "";
       openPanel(
-        editable ? "Tutanak / belge haz?rla" : "Se?ili g?nler i?in form",
+        editable ? "Tutanak / belge hazırla" : "Seçili günler için belge",
         editable
-          ? "Tarihi, t?r? ve metni yaln?zca bu tutanak i?in de?i?tirebilirsiniz. S?k kulland???n?z i?eri?i ?ablon olarak saklay?n."
-          : "Her se?ili personel/tarih i?in ayr? bir g?nl?k belge haz?rlan?r. Aradaki g?nler eklenmez; ki?iler birle?tirilmez.",
-        `<p><strong>${selection.length} kay?t</strong> ? tamam? ayr? belgeye al?n?r</p>
-          <ul class="easy-document-selection">${rows}</ul>
-          ${editor}
-          ${presetFields}
-          ${templateFields}
-          <p>Rapor (R) ve ?ablonsuz t?rlerde n?tr form kullan?l?r: personel, tarih, durum ve a??klama.</p>
-          <label class="dialog-field">Tutanak ba?l??? <input id="easy-document-title" maxlength="120"
-            placeholder="?rn. ??e gelmeme tutana??" value="${escape(draft.title)}"></label>
-          <label class="dialog-field">B?l?m <input id="easy-document-section" maxlength="80" value="${escape(draft.section)}"></label>
-          <label class="dialog-field">A??klama <textarea id="easy-document-description" maxlength="500" rows="3">${escape(draft.description)}</textarea></label>
-          <p>Olu?turulan kay?tlar <strong>Taslak</strong> olarak saklan?r. Ard?ndan ?nizleyip yazd?rabilir veya istedi?iniz klas?re kaydedebilirsiniz.</p>
-          <label class="dialog-field">Olay saati (isteğe bağlı)
-            <input id="easy-document-event-time" type="time" value="${escape(draft.eventTime)}">
-          </label>
-          <div id="easy-document-field-preview" role="status" aria-live="polite"></div>
-          <label class="dialog-field">Belge görünürlük kapsamı
-            <select id="easy-document-visibility">
-              <option value="internal"${draft.visibilityScope === "internal" ? " selected" : ""}>Yalnız yönetici / iç kullanım</option>
-              <option value="staff"${draft.visibilityScope === "staff" ? " selected" : ""}>Personele gösterilebilir</option>
-            </select>
-          </label>
-          <label class="dialog-field">Yalnız yönetici iç notu
-            <textarea id="easy-document-internal-note" maxlength="500" rows="2">${escape(draft.internalNote)}</textarea>
-          </label>
-          <label class="dialog-field">İmzacı adları (her satıra bir kişi)
-            <textarea id="easy-document-signers" maxlength="800" rows="2" placeholder="İmzacı adını yazın">${escape(draft.signers)}</textarea>
-          </label>
-          <div class="dialog-actions">
-            ${typeof options.onBack === "function" ? `<button type="button" class="button button-light" id="easy-document-back">${escape(options.backLabel || "? Geri d?n")}</button>` : ""}
-            <button type="button" class="button button-primary" id="easy-document-generate"${batchUncertain || batchPending ? " disabled" : ""}>${selection.length === 1 ? "Tasla?? olu?tur" : "Ayr? taslaklar? olu?tur"}</button>
+          ? "Belge türünü seçin, bilgileri doldurun; sağdaki önizleme oluşturulacak belgenin aynısıdır."
+          : "Her seçili personel/tarih için ayrı bir günlük belge hazırlanır. Aradaki günler eklenmez; kişiler birleştirilmez.",
+        `<div class="doc-prep">
+          <div class="doc-prep-form">
+            <section class="doc-step" aria-labelledby="easy-doc-step-type">
+              <h3 id="easy-doc-step-type"><span class="doc-step-no" aria-hidden="true">1</span>Belge türü</h3>
+              <p class="doc-step-hint">Belgeler ve şablonlar sayfasındaki şablonlar kullanılır; düzenlediğiniz son hali geçerlidir.</p>
+              ${templateFields}
+              ${presetFields}
+            </section>
+            <section class="doc-step" aria-labelledby="easy-doc-step-people">
+              <h3 id="easy-doc-step-people"><span class="doc-step-no" aria-hidden="true">2</span>Personel ve tarih</h3>
+              <p class="doc-step-hint"><strong>${selection.length} kayıt</strong> · her biri ayrı belge olur.</p>
+              <ul class="easy-document-selection">${rows}</ul>
+              ${editor}
+            </section>
+            <section class="doc-step" aria-labelledby="easy-doc-step-fields">
+              <h3 id="easy-doc-step-fields"><span class="doc-step-no" aria-hidden="true">3</span>Belge bilgileri</h3>
+              <div class="doc-grid">
+                <label class="dialog-field doc-wide">Tutanak başlığı <input id="easy-document-title" maxlength="120"
+                  placeholder="Örn. İşe gelmeme tutanağı" value="${escape(draft.title)}"></label>
+                <label class="dialog-field">Bölüm <input id="easy-document-section" maxlength="80" value="${escape(draft.section)}"></label>
+                <label class="dialog-field">Olay saati (isteğe bağlı)
+                  <input id="easy-document-event-time" type="time" value="${escape(draft.eventTime)}">
+                </label>
+                <label class="dialog-field doc-wide">Açıklama <textarea id="easy-document-description" maxlength="500" rows="3">${escape(draft.description)}</textarea></label>
+              </div>
+              <div id="easy-document-field-preview" role="status" aria-live="polite"></div>
+            </section>
+            <section class="doc-step" aria-labelledby="easy-doc-step-sign">
+              <h3 id="easy-doc-step-sign"><span class="doc-step-no" aria-hidden="true">4</span>Görünürlük ve imza</h3>
+              <div class="doc-grid">
+                <label class="dialog-field">Belge görünürlük kapsamı
+                  <select id="easy-document-visibility">
+                    <option value="internal"${draft.visibilityScope === "internal" ? " selected" : ""}>Yalnız yönetici / iç kullanım</option>
+                    <option value="staff"${draft.visibilityScope === "staff" ? " selected" : ""}>Personele gösterilebilir</option>
+                  </select>
+                </label>
+                <label class="dialog-field">İmzacı adları (her satıra bir kişi)
+                  <textarea id="easy-document-signers" maxlength="800" rows="2" placeholder="İmzacı adını yazın">${escape(draft.signers)}</textarea>
+                </label>
+                <label class="dialog-field doc-wide">Yalnız yönetici iç notu
+                  <textarea id="easy-document-internal-note" maxlength="500" rows="2">${escape(draft.internalNote)}</textarea>
+                </label>
+              </div>
+            </section>
           </div>
-          <div id="easy-document-generation-result" role="status" aria-live="polite">${batchUncertain ? `<p>İşlem sonucu belirsiz. Yeniden denemeden önce belge kayıtlarını kontrol edin.</p><button type="button" class="button button-light" id="easy-documents-uncertain-review">Belge kayıtlarını aç</button>` : ""}</div>`,
+          <aside class="doc-prep-preview" aria-labelledby="easy-doc-step-preview">
+            <div class="doc-prep-preview-head">
+              <h3 id="easy-doc-step-preview"><span class="doc-step-no" aria-hidden="true">5</span>Önizleme</h3>
+              ${previewChoices}
+            </div>
+            <p id="easy-document-live-status" role="status" aria-live="polite">Önizleme hazırlanıyor…</p>
+            <iframe id="easy-document-live-frame" title="Oluşturulacak belgenin önizlemesi" sandbox="allow-same-origin"></iframe>
+          </aside>
+        </div>
+        <div class="doc-prep-footer dialog-actions">
+          <p>Kayıtlar <strong>Taslak</strong> olarak Belge kayıtlarına düşer; ardından önizleyip yazdırabilir veya dosyaya kaydedebilirsiniz.</p>
+          ${typeof options.onBack === "function" ? `<button type="button" class="button button-light" id="easy-document-back">${escape(options.backLabel || "← Geri dön")}</button>` : ""}
+          <button type="button" class="button button-primary" id="easy-document-generate"${batchUncertain || batchPending ? " disabled" : ""}>${selection.length === 1 ? "Belgeyi oluştur" : `${selection.length} ayrı belge oluştur`}</button>
+        </div>
+        <div id="easy-document-generation-result" role="status" aria-live="polite">${batchUncertain ? `<p>İşlem sonucu belirsiz. Yeniden denemeden önce belge kayıtlarını kontrol edin.</p><button type="button" class="button button-light" id="easy-documents-uncertain-review">Belge kayıtlarını aç</button>` : ""}</div>`,
       );
+      dialog.classList.add("doc-prep-mode");
+      closeGuard = () => !isDirty() || window.confirm("Hazırlanan belge bilgileri kullanılmadı. Pencere kapatılsın mı?");
+      body.querySelector(".doc-prep").addEventListener("input", schedulePreview);
+      body.querySelector(".doc-prep").addEventListener("change", (event) => {
+        if (event.target.id === "easy-document-preview-cell") previewIndex = Number(event.target.value);
+        if (event.target.matches("[data-template-code]")) { remember(); render(); return; }
+        schedulePreview();
+      });
+      body.querySelector(".doc-prep").addEventListener("click", (event) => {
+        const edit = event.target.closest("[data-edit-template]");
+        const office = event.target.closest("[data-office-template]");
+        if (edit) editTemplate(edit.dataset.editTemplate, false);
+        if (office) editTemplate(office.dataset.officeTemplate, true);
+      });
+      refreshPreview();
       field("#easy-documents-uncertain-review")?.addEventListener("click", openCenter);
       if (editable) {
         field("#easy-document-date").addEventListener("change", () => { remember(); render(); });
@@ -579,35 +742,35 @@
       field("#easy-document-preset-apply").addEventListener("click", () => {
         remember();
         const preset = documentPresets().find((item) => item.name === draft.preset);
-        if (!preset) { showError(new Error("Uygulanacak ?ablonu se?in.")); return; }
+        if (!preset) { showError(new Error("Uygulanacak şablonu seçin.")); return; }
         Object.assign(draft, {
           title: preset.title || "", section: preset.section || "", description: preset.description || "",
           eventTime: preset.event_time || "",
         });
         if (editable && documentCodeChoices.some(([code]) => code === preset.code)) selection[0].code = preset.code;
         render();
-        if (typeof toast === "function") toast(`?${preset.name}? ?ablonu uyguland?.`);
+        if (typeof toast === "function") toast(`“${preset.name}” şablonu uygulandı.`);
       });
       field("#easy-document-preset-delete").addEventListener("click", async (event) => {
         remember();
-        if (!draft.preset) { showError(new Error("Silinecek ?ablonu se?in.")); return; }
-        if (!window.confirm(`?${draft.preset}? tutanak ?ablonu silinsin mi?`)) return;
+        if (!draft.preset) { showError(new Error("Silinecek şablonu seçin.")); return; }
+        if (!window.confirm(`“${draft.preset}” tutanak şablonu silinsin mi?`)) return;
         event.currentTarget.disabled = true;
         try {
           await storeDocumentPresets(documentPresets().filter((item) => item.name !== draft.preset));
           draft.preset = "";
           render();
-          if (typeof toast === "function") toast("Tutanak ?ablonu silindi.");
+          if (typeof toast === "function") toast("Tutanak şablonu silindi.");
         } catch (error) { showError(error); event.currentTarget.disabled = false; }
       });
       field("#easy-document-preset-save").addEventListener("click", async (event) => {
         const button = event.currentTarget;
         const name = field("#easy-document-preset-name").value.trim().replace(/\s+/g, " ");
         remember();
-        if (!name) { showError(new Error("?ablon i?in bir ad yaz?n.")); field("#easy-document-preset-name").focus(); return; }
+        if (!name) { showError(new Error("Şablon için bir ad yazın.")); field("#easy-document-preset-name").focus(); return; }
         const existing = documentPresets();
         const replaced = existing.some((item) => item.name.toLowerCase() === name.toLowerCase());
-        if (replaced && !window.confirm(`?${name}? adl? ?ablon g?ncellensin mi?`)) return;
+        if (replaced && !window.confirm(`“${name}” adlı şablon güncellensin mi?`)) return;
         const preset = {
           name, title: draft.title.trim(), code: presetCode(), section: draft.section.trim(),
           description: draft.description.trim(), event_time: draft.eventTime,
@@ -617,7 +780,7 @@
           await storeDocumentPresets([...existing.filter((item) => item.name.toLowerCase() !== name.toLowerCase()), preset]);
           draft.preset = name;
           render();
-          if (typeof toast === "function") toast(replaced ? "Tutanak ?ablonu g?ncellendi." : "Tutanak ?ablonu kaydedildi.");
+          if (typeof toast === "function") toast(replaced ? "Tutanak şablonu güncellendi." : "Tutanak şablonu kaydedildi.");
         } catch (error) { showError(error); button.disabled = false; }
       });
       let generatedDocuments = [];
@@ -669,6 +832,7 @@
             Yalnız başarısızları yeniden dene (${failedCells.length})</button>` : ""}
           <button type="button" class="button button-light" id="easy-documents-refresh">Belge kayıtlarını aç</button>`;
         resultNode.querySelector("#easy-documents-refresh").addEventListener("click", openCenter);
+        resultNode.scrollIntoView?.({ block: "end", behavior: "smooth" });
         resultNode.querySelector("#easy-documents-retry")?.addEventListener("click", async (event) => {
           const button = event.currentTarget;
           if (batchPending || batchUncertain) return;
@@ -719,7 +883,7 @@
         remember();
         if (!confirmStaffVisibility(draft.visibilityScope, "belge oluşturma")) return;
         if (editable && !/^\d{4}-\d{2}-\d{2}$/.test(field("#easy-document-date").value)) {
-          showError(new Error("Tutanak i?in ge?erli bir tarih se?in."));
+          showError(new Error("Tutanak için geçerli bir tarih seçin."));
           return;
         }
         batchPending = true;
@@ -729,6 +893,7 @@
           const result = await sendBatch(selection, updateBatchProgress);
           generatedDocuments = result.documents;
           failedCells = result.failures;
+          baseline = snapshot();
           batchProgressStatus = `${selection.length}/${selection.length} belge işlendi; 0 kaldı. İşlem tamamlandı.`;
           renderBatchResult();
         } catch (error) {
@@ -744,6 +909,8 @@
       });
     };
     render();
+    remember();
+    baseline = snapshot();
   }
 
   async function openRelated() {
@@ -1244,6 +1411,8 @@
   if (typeof EXTRAS_MENU !== "undefined") {
     const entries = [
       ["Belge ve tutanak dosyası", openCenter],
+      ...(typeof openFormSettings === "function"
+        ? [["Belge ve form bilgileri", () => openFormSettings().catch(showError)]] : []),
       ["İlişkili kayıtlar", openRelated],
       ["Yayımlanmış vardiya paylaşımı", () => openShares().catch(showError)],
       ["Yedeği incele", openBackups],

@@ -18,7 +18,8 @@ DEFAULT_SHIFT_TYPES: list[dict[str, Any]] = [
     {"id": "yarim", "label": "Yarım gün", "color": "#fff2cc", "from": "", "to": ""},
 ]
 
-MENU_VIEWS = ("view:schedule", "view:attendance", "view:archive", "view:templates")
+MENU_VIEWS = ("view:schedule", "view:attendance", "view:archive", "view:templates", "view:settings")
+MENU_MAX_ITEMS = 96 + len(MENU_VIEWS)
 RING_SIZES = (160, 190, 220, 260, 300, 340)
 MENU_LABEL_MODES = ("show", "hide")
 
@@ -42,6 +43,7 @@ DEFAULTS: dict[str, Any] = {
         "ring_items": None, "labels": MENU_LABEL_MODES[0],
     },
     "easy_ribbons": {"schedule": True, "attendance": True},
+    "strip_layouts": {},
     "easy_workspaces": [],
     "easy_active_workspace": "",
     "easy_guide": {"step": 0, "completed": [], "dismissed": False},
@@ -100,17 +102,24 @@ def _menu_item_id(item: Any) -> bool:
 
 def _easy_menu(value: Any) -> dict[str, Any]:
     required = {"order", "hidden"}
-    optional = {"ring_enabled", "ring_size", "ring_items", "labels"}
+    optional = {"ring_enabled", "ring_size", "ring_items", "ring_floating", "labels"}
     if not isinstance(value, dict) or not required <= set(value) <= required | optional:
         raise ValueError("Menü düzeni, sıralama ve gizlenen sekmeleri içermelidir.")
     order, hidden = value["order"], value["hidden"]
+    if isinstance(order, list) and "view:settings" not in order and all(view in order for view in MENU_VIEWS[:-1]):
+        # Menus saved before the Ayarlar page existed keep their order; the new page joins after the last page tab.
+        order = list(order)
+        last_page = max(index for index, item in enumerate(order)
+                        if not (isinstance(item, str) and item.startswith("tool:")))
+        order.insert(last_page + 1, "view:settings")
     labels = value.get("labels", MENU_LABEL_MODES[0])
     if labels not in MENU_LABEL_MODES:
         raise ValueError("Menü şeridi sayfa adı ayarı 'show' veya 'hide' olmalıdır.")
     ring_enabled = value.get("ring_enabled", True)
     ring_size = value.get("ring_size", RING_SIZES[1])
     ring_items = value.get("ring_items")
-    if not isinstance(ring_enabled, bool) or type(ring_size) is not int or ring_size not in RING_SIZES:
+    if (not isinstance(ring_enabled, bool) or type(ring_size) is not int or not 112 <= ring_size <= 400
+            or type(value.get("ring_floating", False)) is not bool):
         raise ValueError("Amblem kısayol halkası ayarları geçersiz.")
     ring_ids = [item for item in ring_items if item is not None] if isinstance(ring_items, list) else []
     if ring_items is not None and (
@@ -119,8 +128,8 @@ def _easy_menu(value: Any) -> dict[str, Any]:
         or len(set(ring_ids)) != len(ring_ids)
     ):
         raise ValueError("Kısayol halkasında en fazla 12 farklı geçerli öğe bulunabilir.")
-    if not isinstance(order, list) or not len(MENU_VIEWS) <= len(order) <= 100:
-        raise ValueError("Menü sıralaması 4-100 öğe içermelidir.")
+    if not isinstance(order, list) or not len(MENU_VIEWS) <= len(order) <= MENU_MAX_ITEMS:
+        raise ValueError(f"Menü sıralaması {len(MENU_VIEWS)}-{MENU_MAX_ITEMS} öğe içermelidir.")
     for item in order:
         if not isinstance(item, str) or not item or len(item) > 140 or re.search(r"[\x00-\x1f\x7f]", item):
             raise ValueError("Menü öğesi geçersiz.")
@@ -135,6 +144,7 @@ def _easy_menu(value: Any) -> dict[str, Any]:
     return {
         "order": list(order), "hidden": list(hidden),
         "ring_enabled": ring_enabled, "ring_size": ring_size,
+        **({"ring_floating": True} if value.get("ring_floating") else {}),
         "ring_items": None if ring_items is None else list(ring_items),
         "labels": labels,
     }
@@ -146,6 +156,28 @@ def _easy_ribbons(value: Any) -> dict[str, bool]:
     ):
         raise ValueError("Vardiya ve Puantaj araç şeritleri için açık/kapalı seçimi gereklidir.")
     return dict(value)
+
+
+def _strip_layouts(value: Any) -> dict:
+    if not isinstance(value, dict) or len(value) > 40:
+        raise ValueError("Şerit listesi geçersiz.")
+    def key(item):
+        return isinstance(item, str) and 0 < len(item) <= 140 and not re.search(r"[\x00-\x1f\x7f]", item)
+    def ids(items, limit):
+        return isinstance(items, list) and len(items) <= limit and all(map(key, items)) and len(items) == len(set(items))
+    for scope, layout in value.items():
+        if (not re.fullmatch(r"[a-z][a-z0-9-]{0,59}", scope) or not isinstance(layout, dict)
+                or set(layout) != {"collapsed", "order", "hidden", "names", "groups"}
+                or type(layout["collapsed"]) is not bool or not ids(layout["order"], 180) or not ids(layout["hidden"], 180)):
+            raise ValueError("Şerit düzeni geçersiz.")
+        names, groups = layout["names"], layout["groups"]
+        if (not isinstance(names, dict) or len(names) > 180 or not isinstance(groups, dict) or len(groups) > 20
+                or any(not key(k) or not isinstance(v, str) or not v.strip() or len(v) > 60 for k, v in names.items())
+                or any(not re.fullmatch(r"group:custom-[a-z0-9-]{1,60}", k) or k not in names or not ids(v, 40)
+                       or not v or not all(_menu_item_id(x) and not x.startswith("group:custom-") for x in v)
+                       for k, v in groups.items())):
+            raise ValueError("Şerit başlığının adı veya kısayolları geçersiz.")
+    return value
 
 
 def _easy_workspaces(value: Any) -> list[dict[str, Any]]:
@@ -207,6 +239,8 @@ def normalize(payload: Any) -> dict[str, Any]:
         result["easy_menu"] = _easy_menu(payload["easy_menu"])
     if "easy_ribbons" in payload:
         result["easy_ribbons"] = _easy_ribbons(payload["easy_ribbons"])
+    if "strip_layouts" in payload:
+        result["strip_layouts"] = _strip_layouts(payload["strip_layouts"])
     if "easy_workspaces" in payload:
         result["easy_workspaces"] = _easy_workspaces(payload["easy_workspaces"])
     if "easy_active_workspace" in payload:

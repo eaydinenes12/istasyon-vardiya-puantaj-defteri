@@ -33,6 +33,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URL;
+import java.time.LocalDate;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
@@ -42,6 +43,7 @@ import javax.net.ssl.HttpsURLConnection;
 public final class MainActivity extends Activity {
     private static final String PREFERENCES = "connection";
     private String origin = "";
+    private String widgetScreen = "";
     private WebView browser;
     private LinearLayout container;
     private TextView notice;
@@ -52,6 +54,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        widgetScreen = state == null ? widgetScreen(getIntent()) : state.getString("pendingWidgetScreen", "");
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -63,6 +66,39 @@ public final class MainActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private static String widgetScreen(Intent intent) {
+        String s = intent == null ? null : intent.getStringExtra(DayWidget.SCREEN);
+        return "schedule".equals(s) || "attendance".equals(s) || "requests".equals(s) ? s : "";
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("pendingWidgetScreen", widgetScreen);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        String target = widgetScreen(intent);
+        if (target.isEmpty()) return;
+        leave(() -> {
+            widgetScreen = target;
+            if (browser != null) browser.loadUrl(origin + "/?mode=auto&client=manager");
+        });
+    }
+
+    private void openWidgetDestination(WebView w) {
+        String target = widgetScreen;
+        if (target.isEmpty()) return;
+        w.evaluateJavascript("!!document.querySelector('nav.workspace-nav')", ready -> {
+            if (w != browser || !target.equals(widgetScreen) || !"true".equals(ready)) return;
+            widgetScreen = "";
+            if ("requests".equals(target)) return;
+            LocalDate today = LocalDate.now();
+            int week = (today.withDayOfMonth(1).getDayOfWeek().getValue() - 1 + today.getDayOfMonth() - 1) / 7;
+            w.loadUrl(origin + "/manager/" + target + "?mode=auto&client=manager&day=" + today + "&week=" + week);
+        });
     }
 
     private LinearLayout frame() {
@@ -230,7 +266,10 @@ public final class MainActivity extends Activity {
                                 notice.setText("Eski sunucu: mevcut altı işlem kullanılabilir. Haftalık çizelge, aylık puantaj, "
                                         + "personel ve görev ekranları için yönetici sunucu adayı v2 gerekir.");
                                 notice.setVisibility(View.VISIBLE);
-                            } else notice.setVisibility(View.GONE);
+                            } else {
+                                notice.setVisibility(View.GONE);
+                                openWidgetDestination(w);
+                            }
                         });
             }
 

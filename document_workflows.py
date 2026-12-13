@@ -413,6 +413,45 @@ def _neutral_status_form(person_name, day, code, description, title="", event_ti
     return output.getvalue()
 
 
+def preview_document(handler, store, payload):
+    """Render exactly what one batch document would contain, without storing anything."""
+    if not _admin_required(handler, store):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {
+        "cell", "template", "section", "description", "title", "event_time",
+    }:
+        raise ValueError("Belge önizleme bilgisi geçersiz.")
+    cell = normalize_selection([payload["cell"]])[0]
+    for key, limit in (("section", 80), ("description", 500), ("title", 120)):
+        if not isinstance(payload[key], str) or len(payload[key].strip()) > limit:
+            raise ValueError("Belge alanları geçersiz.")
+    event_time = payload["event_time"]
+    if not isinstance(event_time, str) or (event_time and not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", event_time)):
+        raise ValueError("Olay saati SS:DD biçiminde olmalıdır.")
+    person = next((item for item in store.people() if item["id"] == cell["employee_id"]), None)
+    if person is None:
+        raise ValueError("Personel bulunamadı.")
+    template_id = payload["template"]
+    if template_id == "neutral":
+        content, extension = _neutral_status_form(
+            person["name"], cell["date"], cell["code"], payload["description"].strip(),
+            payload["title"].strip(), event_time), "docx"
+        name = "Durum kayıt formu (nötr)"
+    else:
+        if cell["code"] not in ("G", "S", "Ü"):
+            raise ValueError("Bu kod için yalnız nötr Durum kayıt formu kullanılabilir.")
+        template = forms.get_template(store.connection, template_id)
+        if template["category"] not in (cell["code"], "GENEL"):
+            raise ValueError("Seçilen form şablonu bu kodla eşleşmiyor.")
+        content = forms.generate(
+            template, person["name"], cell["date"], cell["date"], cell["code"],
+            payload["section"].strip(), payload["description"].strip(), event_time,
+        )
+        extension, name = template["extension"], template["name"]
+    return {"html": forms.preview_layout(content, extension), "text": forms.preview(content, extension),
+            "name": name, "extension": extension, "person": person["name"], "date": cell["date"]}
+
+
 def create_documents_batch_result(handler, store, payload, progress_callback=None):
     if not _admin_required(handler, store):
         return None
@@ -1924,6 +1963,11 @@ def handle_write(handler, method, path):
             result = create_document(handler, store, payload)
             if result is not None:
                 handler._json({"document": result}, 201)
+            return True
+        if method == "POST" and path == prefix + "documents/preview":
+            result = preview_document(handler, store, handler._read_json(20_000))
+            if result is not None:
+                handler._json(result)
             return True
         if method == "POST" and path == prefix + "documents/batch":
             result = create_documents_batch_result(handler, store, handler._read_json(2_000_000))

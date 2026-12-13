@@ -217,7 +217,7 @@ def _navigation_action(message: str) -> dict | None:
         (("puantaj", "attendance"), "attendance", "Puantaj"),
         (("vardiya", "schedule"), "schedule", "Vardiya"),
         (("arşiv", "arsiv", "archive"), "archive", "Arşiv"),
-        (("şablon", "sablon", "template"), "templates", "Tablo şablonları"),
+        (("şablon", "sablon", "template", "tutanak", "belge"), "templates", "Belgeler ve şablonlar"),
     )
     for terms, view, label in sections:
         if any(term in command for term in terms):

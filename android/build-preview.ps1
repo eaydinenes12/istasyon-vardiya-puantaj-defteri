@@ -25,8 +25,7 @@ try {
     [xml]$manifest = Get-Content -LiteralPath 'android\AndroidManifest.xml' -Raw -Encoding UTF8
     $androidNamespace = 'http://schemas.android.com/apk/res/android'
     $manifest.manifest.SetAttribute('package', 'tr.vardiyapuantaj.mobile.preview')
-    $manifest.manifest.SetAttribute('versionCode', $androidNamespace, '3')
-    $manifest.manifest.SetAttribute('versionName', $androidNamespace, '1.2.0-preview')
+    $manifest.manifest.SetAttribute('versionName', $androidNamespace, '1.3.0-preview')
     $manifest.manifest.application.SetAttribute('label', $androidNamespace, 'Vardiya Yonetici Aday')
     $manifest.manifest.application.activity.SetAttribute('name', $androidNamespace, 'tr.vardiyapuantaj.mobile.MainActivity')
     $manifest.manifest.application.activity.SetAttribute('label', $androidNamespace, 'Vardiya Yonetici Aday')
@@ -34,10 +33,11 @@ try {
     function Assert-Native { if ($LASTEXITCODE -ne 0) { throw "Android build command failed: $LASTEXITCODE" } }
     & "$tools\aapt2.exe" compile --dir 'android\res' -o $resources
     Assert-Native
-    & "$tools\aapt2.exe" link -I $platform --manifest $previewManifest -o $unsigned $resources
+    $generated = Join-Path $out 'generated'
+    & "$tools\aapt2.exe" link -I $platform --java $generated --custom-package tr.vardiyapuantaj.mobile --manifest $previewManifest -o $unsigned $resources
     Assert-Native
-    $source = 'android\src\tr\vardiyapuantaj\mobile\MainActivity.java'
-    & "$env:JAVA_HOME\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $platform -d $classes $source
+    $sources = @(Get-ChildItem 'android\src', $generated -Recurse -Filter '*.java' | ForEach-Object FullName)
+    & "$env:JAVA_HOME\bin\javac.exe" -encoding UTF-8 --release 8 -classpath $platform -d $classes @sources
     Assert-Native
     $bytecode = @(Get-ChildItem -LiteralPath $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
     & "$tools\d8.bat" --min-api 26 --lib $platform --output $dex @bytecode

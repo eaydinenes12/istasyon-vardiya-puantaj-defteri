@@ -2899,13 +2899,15 @@ with Store(sys.argv[1]) as store:
         self.assertNotIn(b"/easy-menu.js", normal)
         easy_scripts = (
             b"/easy-mode.js", b"/easy-hubs.js", b"/easy-menu.js", b"/easy-assistant.js", b"/linked-leave.js",
-            b"/document-workflows.js", b"/data-continuity.js", b"/operations.js",
+            b"/document-workflows.js", b"/data-continuity.js", b"/operations.js", b"/strip-menus.js",
         )
         self.server.easy_mode = True
         status, _, easy = self.request("/")
         self.assertEqual(status, 200)
         self.assertIn(b'<script src="/easy-mode.js" defer>', easy)
         self.assertIn(b'<script src="/easy-menu.js" defer>', easy)
+        self.assertNotIn(b"/strip-menus.js", normal)
+        self.assertLess(easy.index(b'<script src="/easy-menu.js" defer>'), easy.index(b'<script src="/strip-menus.js" defer>'))
         self.assertLess(easy.index(b'<script src="/easy-mode.js" defer>'), easy.index(b'<script src="/easy-hubs.js" defer>'))
         self.assertLess(easy.index(b'<script src="/easy-hubs.js" defer>'), easy.index(b'<script src="/easy-menu.js" defer>'))
         self.assertIn(b'href="/easy-mode.css"', easy)
@@ -2973,11 +2975,13 @@ with Store(sys.argv[1]) as store:
             "easy_menu": menu, "density": "compact",
         })
         self.assertEqual(status, 200, result)
+        menu = {**menu, "order": [*menu["order"], "view:settings"]}
         self.assertEqual(self.json_request("/api/ui-settings")[1]["settings"]["easy_menu"], menu)
         invalid_menus = [
             None, {}, {"order": [], "hidden": []},
             {**menu, "order": menu["order"] + ["view:schedule"]},
             {**menu, "order": menu["order"][1:]},
+            {**menu, "order": [item for item in menu["order"] if item != "view:archive"]},
             {**menu, "order": list(ui_settings.MENU_VIEWS) + ["view:unknown"]},
             {**menu, "order": list(ui_settings.MENU_VIEWS) + ["tool:"]},
             {**menu, "order": list(ui_settings.MENU_VIEWS) + ["tool: Personel"]},
@@ -2988,6 +2992,8 @@ with Store(sys.argv[1]) as store:
             {**menu, "order": list(ui_settings.MENU_VIEWS) + ["group:Personel\n"]},
             {**menu, "order": menu["order"] + ["group:Personel"]},
             {**menu, "order": list(ui_settings.MENU_VIEWS) + [True]},
+            {**menu, "order": [{}, *ui_settings.MENU_VIEWS[:-1]]},
+            {**menu, "order": [[], *ui_settings.MENU_VIEWS[:-1]]},
             {**menu, "order": list(ui_settings.MENU_VIEWS) + [f"tool:{i}" for i in range(97)]},
             {**menu, "hidden": ["tool:Personel kartı"]},
             {**menu, "hidden": ["group: Personel"]},
@@ -2995,7 +3001,9 @@ with Store(sys.argv[1]) as store:
             {**menu, "extra": True},
             {**menu, "ring_enabled": "false"},
             {**menu, "ring_enabled": 1},
-            {**menu, "ring_size": 280},
+            {**menu, "ring_size": 111},
+            {**menu, "ring_size": 401},
+            {**menu, "ring_floating": "true"},
             {**menu, "ring_size": False},
             {**menu, "ring_items": "view:schedule"},
             {**menu, "ring_items": ["view:schedule", "view:schedule"]},
@@ -3045,6 +3053,34 @@ with Store(sys.argv[1]) as store:
         self.assertEqual(status, 200, result)
         self.assertEqual(result["settings"]["easy_menu"], defaults)
         self.assertEqual(result["settings"]["density"], "compact")
+
+    def test_saved_menus_from_older_versions_gain_settings_without_losing_choices(self):
+        legacy = {
+            "order": ["view:attendance", "group:Personel", "view:schedule", "view:templates", "view:archive",
+                      "tool:Personel listesi (Ctrl+Shift+P)"],
+            "hidden": ["view:archive"], "ring_enabled": False, "ring_size": 300,
+            "ring_items": ["group:Personel", None, "view:schedule"], "labels": "hide",
+        }
+        workspace = {"name": "Eski düzen", "menu": {**legacy, "order": [*legacy["order"][:5], "tool:Personel kartı"]},
+                     "ribbons": {"schedule": False, "attendance": True}, "zoom": {"schedule": 90, "attendance": 100}}
+        with Store(self.server.data_path) as store:
+            store._write_setting("ui_settings", {"easy_menu": legacy, "easy_workspaces": [workspace],
+                                                 "easy_active_workspace": "Eski düzen", "density": "comfortable"})
+            store.connection.commit()
+        status, result = self.json_request("/api/ui-settings", "PUT", {"density": "compact"})
+        self.assertEqual(status, 200, result)
+        settings = result["settings"]
+        self.assertEqual(settings["density"], "compact")
+        self.assertEqual(settings["easy_menu"], {**legacy, "order": [*legacy["order"][:5], "view:settings",
+                                                                       legacy["order"][5]]})
+        self.assertEqual(settings["easy_workspaces"][0]["menu"]["order"],
+                         [*legacy["order"][:5], "view:settings", "tool:Personel kartı"])
+        self.assertEqual(settings["easy_workspaces"][0]["ribbons"], workspace["ribbons"])
+        full = {**legacy, "order": [*legacy["order"][:5], *[f"tool:Araç {index}" for index in range(95)]]}
+        status, result = self.json_request("/api/ui-settings", "PUT", {"easy_menu": full})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["settings"]["easy_menu"]["order"],
+                         [*legacy["order"][:5], "view:settings", *full["order"][5:]])
 
     def test_easy_ribbon_visibility_is_independent_and_rejects_invalid_updates_atomically(self):
         defaults = {"schedule": True, "attendance": True}
@@ -3349,6 +3385,182 @@ with Store(sys.argv[1]) as store:
             deletion = store.change_history(action="form_template.delete")[0]["details"]
         self.assertEqual(deletion["before"]["status"], "active")
         self.assertIsNone(deletion["after"])
+
+    def test_form_template_preview_reads_saved_or_new_file_without_writing(self):
+        doc = Document()
+        doc.add_paragraph("Sayın {{personel}}, {{durum}} · {{donem}}")
+        stream = BytesIO()
+        doc.save(stream)
+        new_file = {"filename": "yeni.docx", "content": base64.b64encode(stream.getvalue()).decode()}
+        with Store(self.server.data_path) as store:
+            before = store.connection.execute("SELECT COUNT(*), SUM(LENGTH(content)) FROM form_templates").fetchone()
+            history = len(store.change_history())
+        status, sample = self.json_request("/api/forms/template-preview", "POST",
+                                           {**new_file, "category": "S", "mode": "sample"})
+        self.assertEqual(status, 200, sample)
+        self.assertIn("Örnek Personel, Yıllık izin", sample["text"])
+        self.assertEqual(sample["tokens"], ["donem", "durum", "personel"])
+        status, fields = self.json_request("/api/forms/template-preview", "POST",
+                                           {**new_file, "category": "S", "mode": "fields"})
+        self.assertEqual(status, 200)
+        self.assertIn("{{personel}}", fields["text"])
+        # Built-in Excel form has merged cells in its first row; its layout preview must still render.
+        status, stored = self.json_request("/api/forms/template-preview", "POST",
+                                           {"id": "overtime", "category": "GENEL", "mode": "sample"})
+        self.assertEqual(status, 200, stored)
+        self.assertIn("<table", stored["html"])
+        for invalid in ({"category": "G", "mode": "sample"},
+                        {"id": "overtime", **new_file, "category": "G", "mode": "sample"},
+                        {**new_file, "category": "G", "mode": "draft"},
+                        {"filename": "x.pdf", "content": new_file["content"], "category": "G", "mode": "sample"}):
+            self.assertEqual(self.json_request("/api/forms/template-preview", "POST", invalid)[0], 400, invalid)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(tuple(store.connection.execute(
+                "SELECT COUNT(*), SUM(LENGTH(content)) FROM form_templates").fetchone()), tuple(before))
+            self.assertEqual(len(store.change_history()), history)
+
+    def test_template_content_is_edited_in_its_own_format_versioned_and_restored(self):
+        import forms
+        from openpyxl.xml.functions import tostring
+        person = self.add_person()
+        absence = (Path(forms.ROOT) / "absence.docx").read_bytes()
+        status, model = self.json_request("/api/forms/editor", "POST", {"id": "absence"})
+        self.assertEqual(status, 200, model)
+        self.assertEqual(model["kind"], "docx")
+        title = model["blocks"][0]
+        body = next(b for b in model["blocks"] if b["type"] == "paragraph" and "{{personel}}" in b["text"])
+        edits = [
+            {"op": "text", "key": title["key"], "text": "İşe gelmeme tespit tutanağı"},
+            {"op": "text", "key": body["key"], "text": body["text"].replace("planlanan", "önceden planlanan")},
+            {"op": "insert_after", "key": body["key"], "text": "Bölüm: {{bolum}}"},
+            {"op": "format", "key": title["key"], "align": "center"},
+        ]
+        with Store(self.server.data_path) as store:
+            before_history = len(store.change_history())
+        status, preview = self.json_request("/api/forms/template-preview", "POST",
+                                            {"id": "absence", "edits": edits, "category": "G", "mode": "sample"})
+        self.assertEqual(status, 200, preview)
+        self.assertIn("İşe gelmeme tespit tutanağı", preview["text"])
+        self.assertIn("Bölüm: Örnek bölüm", preview["text"])
+        self.assertEqual(preview["warnings"], [])
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT content FROM form_templates WHERE id='absence'").fetchone()[0], absence, "preview never writes")
+            self.assertEqual(len(store.change_history()), before_history)
+        # Removing a field needs explicit confirmation, and is then saved with a version of the old file.
+        dropped = [{"op": "text", "key": body["key"], "text": "Personel işe gelmedi."}]
+        status, result = self.json_request("/api/forms/edit-save", "POST",
+                                           {"id": "absence", "edits": dropped, "accept_warnings": False})
+        self.assertEqual((status, result["saved"]), (200, False))
+        self.assertTrue(any("{{personel}}" in item for item in result["warnings"]))
+        status, result = self.json_request("/api/forms/edit-save", "POST",
+                                           {"id": "absence", "edits": edits, "accept_warnings": False})
+        self.assertEqual((status, result), (200, {"saved": True, "warnings": []}))
+        status, versions = self.json_request("/api/forms/versions", "POST", {"id": "absence"})
+        self.assertEqual(status, 200)
+        self.assertEqual([item["source"] for item in versions["versions"]], ["edit"])
+        self.assertTrue(versions["factory"])
+        self.assertFalse(versions["factory_current"])
+        # Generated documents use the edited template and stay valid Word files with the original styles.
+        status, _, content = self.request("/api/forms/generate", "POST", {
+            "id": "absence", "person_id": person["id"], "start": "2026-10-30", "end": "2026-10-30",
+            "category": "G", "section": "Peron"})
+        self.assertEqual(status, 200)
+        generated = Document(BytesIO(content))
+        texts = [p.text for p in generated.paragraphs]
+        self.assertEqual(texts[0], "İşe gelmeme tespit tutanağı")
+        self.assertEqual(generated.paragraphs[0].style.name, "Title")
+        self.assertEqual(int(generated.paragraphs[0].alignment), 1)
+        self.assertIn("Ayşe Yılmaz, 30.10.2026 tarihinde önceden planlanan çalışma yerinde bulunmadı.", texts)
+        self.assertEqual(texts[texts.index("Ayşe Yılmaz, 30.10.2026 tarihinde önceden planlanan çalışma yerinde bulunmadı.") + 1],
+                         "Bölüm: Peron")
+        self.assertFalse(any("{{" in text for text in texts))
+        # Excel: edit a text cell next to merged cells; borders, merges and widths are untouched.
+        leave = (Path(forms.ROOT) / "leave.xlsx").read_bytes()
+        status, model = self.json_request("/api/forms/editor", "POST", {"id": "annual"})
+        self.assertEqual((status, model["kind"], model["locked"]), (200, "xlsx", False))
+        sheet = model["sheets"][0]
+        self.assertTrue(sheet["merges"])
+        covered = sheet["covered"][0]
+        status, result = self.json_request("/api/forms/edit-save", "POST", {"id": "annual", "accept_warnings": False,
+            "edits": [{"op": "cell", "sheet": sheet["name"], "ref": covered, "value": "x"}]})
+        self.assertEqual(status, 400, "merged child cells are not editable")
+        status, result = self.json_request("/api/forms/edit-save", "POST", {"id": "annual", "accept_warnings": False,
+            "edits": [{"op": "cell", "sheet": sheet["name"], "ref": "B2", "value": "ÖRNEK İSTASYON A.Ş."}]})
+        self.assertEqual((status, result["saved"]), (200, True), result)
+        status, _, content = self.request("/api/forms/generate", "POST", {
+            "id": "annual", "person_id": person["id"], "start": "2026-10-30", "end": "2026-11-02", "category": "S"})
+        self.assertEqual(status, 200)
+        original, edited = load_workbook(BytesIO(leave)).active, load_workbook(BytesIO(content)).active
+        self.assertEqual(edited["B2"].value, "ÖRNEK İSTASYON A.Ş.")
+        self.assertEqual(edited["D21"].value, "Ayşe Yılmaz")
+        self.assertEqual(set(map(str, edited.merged_cells.ranges)), set(map(str, original.merged_cells.ranges)))
+        self.assertEqual({k: v.width for k, v in edited.column_dimensions.items()},
+                         {k: v.width for k, v in original.column_dimensions.items()})
+        for row in original.iter_rows():
+            for cell in row:
+                self.assertEqual(tostring(edited[cell.coordinate].border.to_tree()), tostring(cell.border.to_tree()))
+                self.assertEqual(tostring(edited[cell.coordinate].font.to_tree()), tostring(cell.font.to_tree()))
+        # Restore the previous version, then the factory template; each step keeps a version.
+        status, versions = self.json_request("/api/forms/versions", "POST", {"id": "absence"})
+        self.assertEqual(self.json_request("/api/forms/restore", "POST",
+                                           {"id": "absence", "version": versions["versions"][0]["id"]})[0], 200)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT content FROM form_templates WHERE id='absence'").fetchone()[0], absence)
+        status, versions = self.json_request("/api/forms/versions", "POST", {"id": "absence"})
+        self.assertEqual([item["source"] for item in versions["versions"]], ["restore", "edit"])
+        self.assertTrue(versions["factory_current"])
+        self.assertEqual(self.json_request("/api/forms/restore", "POST", {"id": "absence", "version": "factory"})[0], 400)
+        self.assertEqual(self.json_request("/api/forms/restore", "POST", {"id": "annual", "version": "factory"})[0], 200)
+        with Store(self.server.data_path) as store:
+            self.assertEqual(store.connection.execute(
+                "SELECT content FROM form_templates WHERE id='annual'").fetchone()[0], leave)
+            kinds = [item["action"] for item in store.change_history()[:4]]
+        self.assertIn("form_template.content", kinds)
+        self.assertEqual((Path(forms.ROOT) / "absence.docx").read_bytes(), absence, "embedded default is never written")
+        for invalid in ({"id": "absence", "edits": [{"op": "text", "key": "p999", "text": "x"}], "accept_warnings": False},
+                        {"id": "absence", "edits": [], "accept_warnings": False},
+                        {"id": "absence", "edits": [{"op": "drop", "key": "p0"}], "accept_warnings": False},
+                        {"id": "absence", "edits": edits}):
+            self.assertEqual(self.json_request("/api/forms/edit-save", "POST", invalid)[0], 400, invalid)
+
+    def test_template_office_round_trip_validates_the_saved_working_copy(self):
+        import forms
+        opened = []
+        self.server.open_file = opened.append
+        status, session = self.json_request("/api/forms/office-open", "POST", {"id": "warning"})
+        self.assertEqual(status, 200, session)
+        self.assertEqual(session["app"], "Word")
+        working = Path(opened[0])
+        self.assertEqual(working.parent, self.server.data_path.parent / "form-edit")
+        payload = {"id": "warning", "office": session["office"], "accept_warnings": False}
+        status, result = self.json_request("/api/forms/office-import", "POST", payload)
+        self.assertEqual(status, 400)
+        self.assertIn("henüz kaydedilmiş değişiklik yok", result["error"])
+        working.write_bytes(b"not a document")
+        status, result = self.json_request("/api/forms/office-import", "POST", payload)
+        self.assertEqual(status, 400)
+        self.assertIn("geçerli bir .docx", result["error"])
+        doc = Document(BytesIO((Path(forms.ROOT) / "warning.docx").read_bytes()))
+        doc.add_paragraph("Word'de eklenen satır {{tarih}}")
+        stream = BytesIO()
+        doc.save(stream)
+        working.write_bytes(stream.getvalue())
+        status, preview = self.json_request("/api/forms/template-preview", "POST", {
+            "id": "warning", "office": session["office"], "category": "G", "mode": "fields"})
+        self.assertEqual(status, 200, preview)
+        self.assertIn("Word'de eklenen satır {{tarih}}", preview["text"])
+        status, result = self.json_request("/api/forms/office-import", "POST", payload)
+        self.assertEqual((status, result["saved"]), (200, True), result)
+        self.assertFalse(working.exists(), "working copy is removed after import")
+        status, versions = self.json_request("/api/forms/versions", "POST", {"id": "warning"})
+        self.assertEqual(versions["versions"][0]["source"], "office")
+        self.assertEqual(self.json_request("/api/forms/office-import", "POST", payload)[0], 400)
+        self.server.open_file = None
+        status, result = self.json_request("/api/forms/office-open", "POST", {"id": "warning"})
+        self.assertEqual(status, 400)
+        self.assertIn("uygulama içi düzenleyiciyi", result["error"])
 
     def test_form_settings_add_replace_delete_and_split_run(self):
         person = self.add_person()
@@ -4196,6 +4408,28 @@ with Store(sys.argv[1]) as store:
         )
         self.assertEqual(status, 400)
         self.assertIn("birlikte", result["error"])
+
+    def test_quick_entry_schedule_keys_are_single_unique_turkish_letters(self):
+        entries = [
+            {"id": "preset-work-0700", "preset": "work-0700", "label": "07:00–15:00", "code": "X",
+             "start": "07:00", "end": "15:00", "schedule_key": "ç"},
+            {"id": "evening", "label": "Akşam", "code": "X", "start": "15:00", "end": "23:00", "schedule_key": "i"},
+            {"id": "rest", "label": "Dinlenme", "code": "H", "start": "", "end": ""},
+        ]
+        status, saved = self.json_request("/api/quick-entries", "PUT", {"entries": entries})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual([item.get("schedule_key") for item in saved["entries"]], ["Ç", "İ", None])
+        self.assertEqual([item["code"] for item in saved["entries"]], ["X", "X", "H"])
+        for bad, message in (("Çİ", "tek bir harf"), ("7", "tek bir harf"), (5, "tek bir harf")):
+            with self.subTest(bad=bad):
+                status, result = self.json_request("/api/quick-entries", "PUT", {"entries": [{**entries[1], "schedule_key": bad}]})
+                self.assertEqual(status, 400)
+                self.assertIn(message, result["error"])
+        status, result = self.json_request("/api/quick-entries", "PUT", {"entries": [
+            entries[0], {**entries[1], "schedule_key": "Ç"}]})
+        self.assertEqual(status, 400)
+        self.assertIn("Her harf tek girişe", result["error"])
+        self.assertEqual(self.json_request("/api/quick-entries")[1]["entries"], saved["entries"])
 
     def test_holiday_save_rejects_stale_revision_without_overwriting(self):
         import scheduling
@@ -5882,7 +6116,7 @@ with Store(sys.argv[1]) as store:
                 for callback in self.callbacks:
                     callback()
 
-        window = SimpleNamespace(events=SimpleNamespace(loaded=Event()))
+        window = SimpleNamespace(events=SimpleNamespace(loaded=Event(), closed=Event()))
         fake_webview = SimpleNamespace(
             create_window=lambda *args, **kwargs: window,
             start=lambda **kwargs: window.events.loaded.fire(),
@@ -11566,6 +11800,94 @@ with Store(sys.argv[1]) as store:
         self.assertEqual(leave_entitlement("2010-01-01", "", on)["days"], 26)
         self.assertIsNone(leave_entitlement("", "", on))
 
+    def test_day_widget_summary_reports_only_counts_and_keeps_authorization(self):
+        first, second = self.add_person("Widget Bir"), self.add_person("Widget İki")
+        status, _ = self.json_request("/api/schedule", "PUT", {"month": "2026-12", "revision": "", "entries": [
+            {"row_id": "a", "employee_id": first["id"], "section": "MARKET", "slot": 1,
+             "days": {"2026-12-14": {"kind": "work", "start": "07:00", "end": "15:00"}}},
+            {"row_id": "b", "employee_id": second["id"], "section": "MARKET", "slot": 2,
+             "days": {"2026-12-14": {"kind": "annual_leave"}}},
+        ]})
+        self.assertEqual(status, 200)
+        with Store(self.server.data_path) as store, store.connection:
+            store.connection.executemany(
+                "INSERT INTO portal_requests(employee_id,kind,start_date,end_date,details,status,created_at) "
+                "VALUES(?,?,?,?,?,?,1)",
+                [(first["id"], "leave", "2027-02-01", "2027-02-02", "gizli açıklama", "pending"),
+                 (second["id"], "leave", "2026-12-01", "2026-12-01", "", "approved")])
+        status, summary = self.json_request("/api/dashboard?date=2026-12-14&summary=widget")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(summary), {"working", "off", "pending", "as_of"})
+        self.assertEqual((summary["working"], summary["off"], summary["pending"]), (1, 1, 1))
+        self.assertEqual(self.json_request("/api/dashboard?date=2026-12-14")[1]["pending"], 1)
+        with Store(self.server.data_path) as store:
+            store.save_user("Yönetici", "abcdef", "admin")
+        self.assertEqual(self.json_request("/api/dashboard?date=2026-12-14&summary=widget")[0], 401)
+
+    def test_device_presentation_preferences_validate_and_survive_a_new_port(self):
+        import device_appearance
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "data" / "vardiya_puantaj.sqlite3"
+            with patch.dict(os.environ, {"LOCALAPPDATA": temporary}):
+                folder = device_appearance.directory(database)
+                self.assertEqual(folder, device_appearance.directory(Path(temporary) / "data" / ".." / "data" /
+                                                                     "vardiya_puantaj.sqlite3"))
+                self.assertNotEqual(folder, device_appearance.directory(Path(temporary) / "other.sqlite3"))
+            first = DesktopAPI("http://127.0.0.1:1111", appearance_dir=folder)
+            first.save_presentation_preference("vp-appearance", '{"theme":"dark","accent":"","size":"normal"}')
+            first.save_presentation_preference("vp-ring-position-v1", '{"x":0.25,"y":1}')
+            first.save_presentation_preference("vp-dashboard", '{"hidden":["Yarın çalışacak"]}')
+            first.save_presentation_preference("vp-workspace-brand-v1", None)
+            for key, value in (("vp-session", "{}"), ("vp-appearance", '{"theme":"<b>"}'),
+                               ("vp-ring-position-v1", '{"x":2,"y":0}'), ("vp-dashboard", "[]"),
+                               ("vp-workspace-brand-v1", '{"mode":"company","logo":"https://example.test/a.png"}'),
+                               ("vp-appearance", "x" * 600)):
+                with self.subTest(key=key, value=value[:30]), self.assertRaises(ValueError):
+                    first.save_presentation_preference(key, value)
+            restored = DesktopAPI("http://127.0.0.1:2222", appearance_dir=folder).load_presentation_preferences()
+            self.assertEqual(restored, {
+                "vp-appearance": '{"theme":"dark","accent":"","size":"normal"}',
+                "vp-ring-position-v1": '{"x":0.25,"y":1}', "vp-dashboard": '{"hidden":["Yarın çalışacak"]}',
+                "vp-workspace-brand-v1": None})
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(k + ".json" for k in restored))
+            (folder / "vp-dashboard.json").write_text('{"hidden":[1]}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                device_appearance.load(folder)
+
+    def test_desktop_day_widget_is_reused_on_top_and_closes_with_the_main_window(self):
+        from types import SimpleNamespace
+        widget = Mock()
+        widget.events.closed.is_set.return_value = False
+        webview = Mock()
+        webview.create_window.return_value = widget
+        api = DesktopAPI("http://127.0.0.1:3333")
+        api._window = Mock(x=-11, y=-1091)
+        api._window.native.scale_factor = 1.5
+        webview.screens = [SimpleNamespace(x=0, y=0, width=1920, height=1080),
+                           SimpleNamespace(x=0, y=-1080, width=1920, height=1080)]
+        with patch.dict("sys.modules", {"webview": webview}):
+            api.open_day_widget()
+            api.open_day_widget()
+            self.assertEqual(webview.create_window.call_count, 1)
+            args, options = webview.create_window.call_args
+            self.assertEqual(args[1], "http://127.0.0.1:3333/day-widget.html")
+            self.assertTrue(options["on_top"])
+            self.assertNotIn("js_api", options)
+            self.assertEqual((round(options["x"] * 1.5), round(options["y"] * 1.5)), (25, -1019))
+            widget.restore.assert_called_once()
+            widget.show.assert_called_once()
+            widget.events.closed.is_set.return_value = True
+            webview.screens = webview.screens[:1]
+            api.open_day_widget()
+            self.assertEqual(webview.create_window.call_count, 2)
+            self.assertNotIn("x", webview.create_window.call_args.kwargs)
+            widget.events.closed.is_set.return_value = False
+            api._close_with_main()
+            widget.destroy.assert_called_once()
+            with self.assertRaises(RuntimeError):
+                api.open_day_widget()
+        self.assertEqual(webview.create_window.call_count, 2)
+
     def test_extra_tools_cover_limits_notes_profiles_swaps_and_month_package(self):
         import zipfile
 
@@ -13635,6 +13957,60 @@ with Store(sys.argv[1]) as store:
                 self.assertFalse(store.connection.in_transaction)
             self.assertEqual(store.employee_profile(person["id"])["home_section"], "MARKET")
             self.assertTrue(store.people()[0]["active"])
+
+    def test_detailed_person_creation_is_atomic_and_reuses_profile_validation(self):
+        status, result = self.json_request("/api/people", "POST", {
+            "name": "  Ayrıntılı   Sentetik  ",
+            "profile": {"title": "Vardiya sorumlusu", "home_section": "MARKET",
+                        "skills": ["Kasa"], "hire_date": "2025-01-01", "staff_type": "nonshift",
+                        "fixed_pattern": ["X", "X", "X", "X", "X", "H", "H"]},
+        })
+        self.assertEqual(status, 201, result)
+        person = result["person"]
+        self.assertEqual(person["name"], "Ayrıntılı Sentetik")
+        profile = self.json_request(f"/api/employee-profile?employee_id={person['id']}")[1]["profile"]
+        self.assertEqual((profile["title"], profile["staff_type"], profile["skills"]),
+                         ("Vardiya sorumlusu", "nonshift", ["Kasa"]))
+        choices = self.json_request("/api/employee-profile/options")[1]
+        self.assertIn("Vardiya sorumlusu", choices["options"]["title"])
+        self.assertIn("Kasa", choices["options"]["skills"])
+        self.assertIn("MARKET", choices["options"]["home_section"])
+        self.assertEqual(choices["profile"]["title"], "")
+        with Store(self.server.data_path) as store:
+            before = (store.people(), store.employee_profiles(), store.change_history())
+        for payload in (
+            {"name": "Geçersiz Sentetik", "profile": {"hire_date": "2025-01-02", "exit_date": "2025-01-01"}},
+            {"name": "Geçersiz Sentetik", "profile": {"weekly_hours_history": [{"effective_date": "2025-01-01", "hours": -1}]}},
+            {"name": "ayrıntılı sentetik", "profile": {"title": "Başka görev"}},
+            {"name": "Geçersiz Sentetik", "profile": None},
+        ):
+            self.assertEqual(self.json_request("/api/people", "POST", payload)[0], 400)
+            with Store(self.server.data_path) as store:
+                self.assertEqual((store.people(), store.employee_profiles(), store.change_history()), before)
+
+    def test_detailed_person_creation_keeps_permissions_and_rechecks_authorization(self):
+        status, _, admin = self.cookie_request("/api/users", "PUT",
+            {"username": "Yönetici", "password": "test-parola", "role": "admin"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.cookie_request("/api/users", "PUT",
+            {"username": "Okuyucu", "password": "test-parola", "role": "viewer"}, cookie=admin)[0], 200)
+        _, _, viewer = self.cookie_request("/api/auth/login", "POST",
+            {"username": "Okuyucu", "password": "test-parola"})
+        self.assertEqual(self.cookie_request("/api/people", "POST",
+            {"name": "Yetkisiz", "profile": {"title": "Deneme"}}, cookie=viewer)[0], 403)
+        self.assertEqual(self.cookie_request("/api/employee-profile/options", cookie=viewer)[0], 403)
+        with Store(self.server.data_path) as store:
+            calls = []
+            def authorize():
+                calls.append(True)
+                if len(calls) == 2:
+                    raise ValueError("Yetki değişti.")
+            with self.assertRaisesRegex(ValueError, "Yetki değişti"):
+                store.add_person("Yetki Denemesi", authorize=authorize, profile={"title": "Deneme"})
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(store.people(), [])
+            self.assertEqual(store.employee_profiles(), {})
+            self.assertFalse(store.connection.in_transaction)
 
     def test_person_profile_http_rechecks_real_session_after_backup(self):
         person = self.add_person("Kart Yetkisi")

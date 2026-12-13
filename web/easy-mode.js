@@ -15,7 +15,7 @@
     schedule: "Vardiya planla",
     attendance: "Puantajı kontrol et",
     archive: "Kayıtlı aylar",
-    templates: "Tablo şablonları",
+    templates: "Belgeler ve şablonlar",
   };
   nav.querySelectorAll("[data-view]").forEach((button) => {
     button.textContent = navLabels[button.dataset.view] || button.textContent;
@@ -64,7 +64,14 @@
       if (restoreFocus) activeGroup?.querySelector(".easy-tool-heading").focus();
       activeGroup = null;
     };
-    const openGroupFlyout = (group, reveal = null) => {
+    let hoverTimer = 0;
+    const cancelHover = () => clearTimeout(hoverTimer);
+    // Every close path (Esc, outside click, tool launch) hides the menu; the flyout must follow.
+    new MutationObserver(() => {
+      if (toolsMenu.hidden) { cancelHover(); closeGroupFlyout(); }
+    }).observe(toolsMenu, { attributes: true, attributeFilter: ["hidden"] });
+    const openGroupFlyout = (group, reveal = null, focus = true) => {
+      cancelHover();
       closeGroupFlyout();
       const heading = group.querySelector(".easy-tool-heading");
       groupFlyout.replaceChildren();
@@ -101,15 +108,16 @@
       groupFlyout.hidden = false;
       const rect = heading.getBoundingClientRect();
       const width = groupFlyout.getBoundingClientRect().width;
-      const height = Math.min(groupFlyout.scrollHeight, window.innerHeight - 16);
+      const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      const height = Math.min(groupFlyout.scrollHeight * zoom, window.innerHeight - 16);
       const right = rect.right + 4;
       const left = right + width <= window.innerWidth - 8
         ? right : Math.max(8, rect.left - width - 4);
       const top = Math.max(8, Math.min(rect.top, window.innerHeight - height - 8));
-      groupFlyout.style.left = `${left}px`;
-      groupFlyout.style.top = `${top}px`;
-      groupFlyout.style.maxHeight = `${Math.max(32, window.innerHeight - top - 8)}px`;
-      (revealed || groupFlyout.querySelector("button:not(:disabled):not([hidden])"))?.focus();
+      groupFlyout.style.left = `${left / zoom}px`;
+      groupFlyout.style.top = `${top / zoom}px`;
+      groupFlyout.style.maxHeight = `${Math.max(32, window.innerHeight - top - 8) / zoom}px`;
+      if (focus) (revealed || groupFlyout.querySelector("button:not(:disabled):not([hidden])"))?.focus();
     };
     toolsMenu.addEventListener("easy-reveal-tool", (event) => {
       const original = event.target;
@@ -168,7 +176,8 @@
       ["Vardiya planlama", ["Bugünün özeti", "Yeni ay", "Otomatik vardiya", "Vardiya döngüsü", "Vardiya değişimi", "Alternatif senaryolar", "Asgari kadro", "Tatil takvimi", "Yayınlanan plan farkı", "Görev panosu"]],
       ["Puantaj ve bordro", ["Ay sonu kontrol", "PDKS", "Puantaj", "SGK", "Bordro ekleri", "Geçmiş puantaj"]],
       ["Raporlar ve çıktılar", ["Özel raporlar", "Adil dağılım", "Denkleştirme", "Devamsızlık", "Tahmini personel", "Grafikler", "Yönetici özeti", "Yazdırma", "Vardiya programı PDF", "Ay sonu paketi", "Excel çıktı", "E-posta"]],
-      ["Tablo ve görünüm", ["Toplu giriş çalışma", "Örnek tablo", "Çalışma düzenleri", "Kaydetmeden önce", "Bölümler ve satırlar", "Vardiya türleri", "Şablon kitaplığı", "Biçimi şablona", "Görünüm:", "Sıkı / rahat"]],
+      ["Belgeler ve şablonlar", ["Belge ve tutanak", "Belge ve form bilgileri", "Çıktı sürüm izleri", "Şablon kitaplığı", "Biçimi şablona"]],
+      ["Tablo ve görünüm", ["Toplu giriş çalışma", "Örnek tablo", "Çalışma düzenleri", "Kaydetmeden önce", "Bölümler ve satırlar", "Vardiya türleri", "Görünüm:", "Sıkı / rahat"]],
       ["Yedekleme ve veri", ["Güvenli veri aktarımı", "Seçili yedek kurtarma", "Çevrimdışı çalışma paketi", "Yedeği incele", "Bulut yedeği", "Veri sağlığı", "Ayarları dışa", "Örnek veri"]],
       ["Yönetim ve kontroller", ["Operasyon merkezi", "Kullanıcılar", "Kayıt kilidi", "Şubeler", "Telefondan", "Yasal uyum", "Uyarı", "Eksik / hatalı"]],
       ["Yardım ve güncelleme", ["Kullanım ve hız", "Göreve göre yönlendirme", "Risksiz örnek", "Klavye kısayolları", "Başlangıç rehberi", "Uygulama bilgisi", "Uygulama güncelleme", "Yenilikler", "Sorun raporu"]],
@@ -222,10 +231,23 @@
       items.hidden = true;
       items.append(...grouped[index]);
       group.append(heading, items);
+      heading.addEventListener("pointerenter", event => {
+        cancelHover();
+        if (event.pointerType !== "mouse" || activeGroup === group || toolsMenu.hidden) return;
+        hoverTimer = setTimeout(() => {
+          if (!toolsMenu.hidden && heading.matches(":hover") && heading.getClientRects().length) openGroupFlyout(group, null, false);
+        }, 120);
+      });
+      heading.addEventListener("pointerleave", cancelHover);
       groups.push(group);
     });
     toolsMenu.replaceChildren(...groups);
+    const toolsHint = document.createElement("p");
+    toolsHint.className = "easy-tools-hint";
+    toolsHint.textContent = "İpucu: Fareyle bir başlığın üzerinde durun, alt menü açılır. Menü şeridine sağ tıklayarak düzenleyin.";
+    toolsMenu.append(toolsHint);
     toolsMenu.addEventListener("keydown", (event) => {
+      cancelHover();
       if (event.target.matches("input, textarea")) return;
       const active = document.activeElement;
       const group = active.closest(".easy-tool-group");

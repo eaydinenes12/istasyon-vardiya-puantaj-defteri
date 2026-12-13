@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#18354b">
   <title>Vardiya Planı ve Puantaj</title>
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/workspace-appearance.css">
+  <link rel="stylesheet" href="/workspace-forms.css">
 </head>
 <body>
   <div id="app-loader" class="app-loader" role="status" aria-live="polite">
@@ -49,6 +51,7 @@
         <button class="nav-tab" data-view="attendance" type="button">Puantaj</button>
         <button class="nav-tab" data-view="archive" type="button">Arşiv</button>
         <button class="nav-tab" data-view="templates" type="button">Tablo şablonları</button>
+        <button class="nav-tab" data-view="settings" type="button">Ayarlar</button>
         <button class="topbar-assistant" id="open-live-assistant" type="button" aria-haspopup="dialog">Canlı asistan</button>
       </nav>
       <button class="topbar-help" id="open-guide" type="button" aria-label="Başlangıç rehberini aç" aria-haspopup="dialog" title="Başlangıç rehberi">?</button>
@@ -58,12 +61,28 @@
     </header>
 
     <main>
+      <section id="settings-view" class="view" aria-labelledby="settings-title">
+        <div class="control-strip"></div>
+        <div class="settings-center">
+          <h1 id="settings-title" tabindex="-1">Ayarlar</h1>
+          <p>Sayfa ayarlarını tek yerden düzenleyin. Buradaki değişiklikler sayfa içindeki aynı ayarlara uygulanır.</p>
+          <div class="settings-center-layout">
+            <nav class="settings-page-list" aria-label="Ayar sayfaları"></nav>
+            <label class="settings-page-picker">Ayarlarını düzenleyeceğiniz sayfa<select id="settings-page-select"></select></label>
+            <div id="settings-center-content"></div>
+          </div>
+        </div>
+      </section>
       <section id="archive-view" class="view" aria-labelledby="archive-title">
         <div class="control-strip"></div>
         <div class="archive-content">
           <h1 id="archive-title">Kayıtlı aylar</h1>
           <p>Bu bilgisayarda kaydedilen vardiya ve puantaj düzeltmeleri. Açıp düzenleyebilir, seçili personel/dönem için Excel'e aktarabilir veya ayrı ayrı silebilirsiniz.</p>
           <p>Puantaj vardiyalardan hesaplanır; vardiya silinirse puantaj da değişir. Personel, biçimlendirme ve dışa aktarılan dosyalar burada silinmez.</p>
+          <nav class="workspace-index" aria-label="Arşivde gezin">
+            <a href="#archive-periods">Kayıtlı dönemler</a><a href="#backup-title">Yedekler</a><a href="#history-title">Değişiklik geçmişi</a>
+          </nav>
+          <h2 id="archive-periods" tabindex="-1">Kayıtlı dönemler</h2>
           <div class="archive-tabs" role="group" aria-label="Arşiv türü">
             <button class="button button-primary" type="button" data-archive-kind="schedule" aria-pressed="true">Vardiya arşivi</button>
             <button class="button button-outline" type="button" data-archive-kind="attendance" aria-pressed="false">Puantaj arşivi</button>
@@ -81,7 +100,7 @@
           <div id="archive-list" aria-live="polite"></div>
           <section class="backup-manager" aria-labelledby="backup-title">
             <div class="backup-heading">
-              <h2 id="backup-title">Yedekler</h2>
+              <h2 id="backup-title" tabindex="-1">Yedekler</h2>
               <button id="create-backup" class="button button-outline" type="button">Şimdi yedekle</button>
             </div>
             <p id="backup-operation-result" role="status" aria-live="polite"></p>
@@ -108,7 +127,7 @@
           </section>
           <section class="backup-manager" aria-labelledby="history-title">
             <div class="backup-heading">
-              <h2 id="history-title">Değişiklik geçmişi</h2>
+              <h2 id="history-title" tabindex="-1">Değişiklik geçmişi</h2>
               <form id="user-name-form" class="user-name-form">
                 <label for="user-name-input">Kaydı yapan</label>
                 <input id="user-name-input" type="text" maxlength="60" placeholder="Yerel kullanıcı" autocomplete="name">
@@ -125,10 +144,13 @@
         <div class="archive-content template-settings">
           <h1 id="templates-title">Tablo şablonları</h1>
           <p>Vardiya ve puantaj tablolarının tüm aylarda kullanılan şablonunu buradan yönetin. Değişiklikler kayıtlı vardiya ve puantaj verilerini değiştirmez; yalnızca tabloların görünümünü ve Excel çıktısını etkiler.</p>
+          <nav class="workspace-index" aria-label="Şablon seçimi">
+            <a href="#template-schedule-title">Vardiya şablonu</a><a href="#template-attendance-title">Puantaj şablonu</a>
+          </nav>
           <div class="template-cards">
             <article class="template-card" data-template-kind="schedule" aria-labelledby="template-schedule-title">
               <header>
-                <h2 id="template-schedule-title">Vardiya listesi</h2>
+                <h2 id="template-schedule-title" tabindex="-1">Vardiya listesi</h2>
                 <span class="template-badge" data-template-badge>Özgün şablon</span>
               </header>
               <p class="template-meta" data-template-meta></p>
@@ -152,7 +174,7 @@
             </article>
             <article class="template-card" data-template-kind="attendance" aria-labelledby="template-attendance-title">
               <header>
-                <h2 id="template-attendance-title">Puantaj listesi</h2>
+                <h2 id="template-attendance-title" tabindex="-1">Puantaj listesi</h2>
                 <span class="template-badge" data-template-badge>Özgün şablon</span>
               </header>
               <p class="template-meta" data-template-meta></p>
@@ -724,22 +746,90 @@
       <button class="button button-primary" id="form-save" type="button">Formu kaydet</button>
     </div>
   </dialog>
-  <dialog class="quick-entry-dialog forms-dialog" id="form-settings-dialog" aria-labelledby="form-settings-title">
+  <dialog class="quick-entry-dialog forms-dialog form-settings-dialog" id="form-settings-dialog" aria-labelledby="form-settings-title">
     <div class="dialog-heading">
-      <div><h2 id="form-settings-title">Form ayarları</h2><p>Yeni şablon ekleyin veya mevcut şablonu güncelleyin.</p></div>
+      <div><h2 id="form-settings-title">Form ayarları</h2><p>Şablonu seçin, önizlemede görün; değiştirip önizleyerek güncelleyin. Kaydet'e basana kadar hiçbir şey yazılmaz.</p></div>
       <button class="icon-button dialog-close" type="button" data-close-dialog="form-settings-dialog" aria-label="Kapat">×</button>
     </div>
+    <div class="form-settings-layout">
+    <div class="form-settings-main">
     <p class="dialog-help">Word (.docx) veya Excel (.xlsx), en fazla 5 MB. Değişkenler: <code>{{personel}}</code>, <code>{{bolum}}</code>, <code>{{aciklama}}</code>, <code>{{baslangic}}</code>, <code>{{bitis}}</code>, <code>{{aralik}}</code>, <code>{{donem}}</code>, <code>{{tarih}}</code>, <code>{{durum}}</code>. Şablon bölüm/açıklama alanlarını kullanıyorsa formda bu bilgileri girin. Word'de metin, tablo, üst ve alt bilgiler; Excel'de metin hücreleri desteklenir. Değişken olmayan alanları çıktı dosyasında elle doldurun.</p>
     <div id="form-settings-list"></div>
-    <form id="form-settings-form">
+    <div class="form-settings-tabs" role="tablist" aria-label="Şablon işlemleri">
+      <button type="button" role="tab" id="form-tab-info" aria-controls="form-settings-form" aria-selected="true" data-form-tab="info">Bilgiler ve dosya</button>
+      <button type="button" role="tab" id="form-tab-content" aria-controls="form-template-editor" aria-selected="false" data-form-tab="content" disabled>İçeriği düzenle</button>
+      <button type="button" role="tab" id="form-tab-versions" aria-controls="form-template-versions" aria-selected="false" data-form-tab="versions" disabled>Sürüm geçmişi</button>
+    </div>
+    <section id="form-template-editor" class="form-template-editor" role="tabpanel" aria-labelledby="form-tab-content" hidden>
+      <div class="tpl-office" id="tpl-office">
+        <p class="tpl-office-text">Şablonu kendi biçiminde düzenleyin: metni aşağıda değiştirin ya da bilgisayardaki <strong id="tpl-office-app">Word</strong> ile açın.</p>
+        <button class="button button-light" type="button" id="tpl-office-open">Word'de düzenle</button>
+      </div>
+      <div class="tpl-office-session" id="tpl-office-session" role="status" hidden>
+        <p id="tpl-office-session-text"></p>
+        <div class="tpl-office-actions">
+          <button class="button button-primary" type="button" id="tpl-office-import">Değişiklikleri al</button>
+          <button class="button button-light" type="button" id="tpl-office-preview">Önizle</button>
+          <button class="button button-light" type="button" id="tpl-office-discard">Vazgeç</button>
+        </div>
+      </div>
+      <div class="tpl-toolbar" role="toolbar" aria-label="Şablon düzenleme araçları">
+        <label class="tpl-field-picker">Alan ekle <select id="tpl-field"><option value="">Alan seçin…</option></select></label>
+        <div class="tpl-format" role="group" aria-label="Biçim">
+          <button type="button" class="tpl-tool" data-tpl-format="bold" aria-pressed="false" title="Kalın"><strong>K</strong></button>
+          <button type="button" class="tpl-tool" data-tpl-align="left" title="Sola hizala">Sol</button>
+          <button type="button" class="tpl-tool" data-tpl-align="center" title="Ortala">Orta</button>
+          <button type="button" class="tpl-tool" data-tpl-align="right" title="Sağa hizala">Sağ</button>
+        </div>
+        <div class="tpl-structure" role="group" aria-label="Paragraf" data-tpl-docx-only>
+          <button type="button" class="tpl-tool" id="tpl-add-paragraph">+ Paragraf</button>
+          <button type="button" class="tpl-tool" id="tpl-delete-paragraph">Paragrafı sil</button>
+        </div>
+      </div>
+      <div class="tpl-sheet-tabs" id="tpl-sheet-tabs" role="tablist" aria-label="Excel sayfaları" hidden></div>
+      <p class="tpl-hint" id="tpl-hint" role="note"></p>
+      <div class="tpl-canvas" id="tpl-canvas"></div>
+      <ul class="tpl-warnings" id="tpl-warnings" role="alert" hidden></ul>
+      <div class="dialog-footer tpl-footer">
+        <span class="tpl-dirty" id="tpl-dirty" role="status" aria-live="polite">Değişiklik yok.</span>
+        <button class="button button-light" type="button" id="tpl-revert" disabled>Değişiklikleri geri al</button>
+        <button class="button button-primary" type="button" id="tpl-save" disabled>İçeriği kaydet</button>
+      </div>
+    </section>
+    <section id="form-template-versions" class="form-template-versions" role="tabpanel" aria-labelledby="form-tab-versions" hidden>
+      <p class="dialog-help">Her kayıttan önce şablonun önceki hali saklanır (en fazla 30 sürüm). Bir sürümü önizleyip ona dönebilirsiniz; dönmeden önce mevcut hal de sürüm olarak saklanır.</p>
+      <div class="tpl-factory" id="tpl-factory" hidden>
+        <span id="tpl-factory-text">Uygulamayla gelen fabrika şablonu</span>
+        <button class="button button-light" type="button" data-tpl-version-preview="factory">Önizle</button>
+        <button class="button button-light" type="button" data-tpl-version-restore="factory">Fabrika şablonuna dön</button>
+      </div>
+      <ol class="tpl-version-list" id="tpl-version-list"></ol>
+    </section>
+    <form id="form-settings-form" role="tabpanel" aria-labelledby="form-tab-info">
       <input id="form-settings-id" type="hidden">
+      <p id="form-settings-editing" class="form-settings-editing" role="status">Yeni şablon ekleniyor.</p>
       <div class="forms-fields">
         <label>Form adı <input id="form-settings-name" maxlength="100" required></label>
         <label>Durum <select id="form-settings-category"><option value="G">İşe gelmedi · G</option><option value="S">Yıllık izin · S</option><option value="Ü">Ücretsiz izin · Ü</option><option value="GENEL">Genel</option></select></label>
-        <label class="forms-wide">Şablon dosyası <input id="form-settings-file" type="file" accept=".docx,.xlsx" required></label>
+        <label class="forms-wide">Şablon dosyası <input id="form-settings-file" type="file" accept=".docx,.xlsx"><span class="form-settings-file-hint">Mevcut şablonu güncellerken dosya seçmezseniz kayıtlı dosya korunur.</span></label>
       </div>
       <div class="dialog-footer"><button class="button button-light" id="form-settings-reset" type="button">Yeni form</button><button class="button button-primary" type="submit">Şablonu kaydet</button></div>
     </form>
+    </div>
+    <section class="form-settings-preview" aria-labelledby="form-settings-preview-title">
+      <div class="form-settings-preview-head">
+        <h3 id="form-settings-preview-title">Şablon önizlemesi</h3>
+        <div class="form-settings-preview-mode" role="radiogroup" aria-label="Önizleme biçimi">
+          <label><input type="radio" name="form-settings-preview-mode" value="sample" checked> Örnek değerlerle</label>
+          <label><input type="radio" name="form-settings-preview-mode" value="fields"> Değişken adlarıyla</label>
+        </div>
+      </div>
+      <p id="form-settings-preview-status" class="form-settings-preview-status" role="status" aria-live="polite">Önizlemek için listeden bir şablon seçin veya dosya ekleyin.</p>
+      <p id="form-settings-preview-tokens" class="form-settings-preview-tokens"></p>
+      <iframe id="form-settings-preview-frame" class="form-preview-frame form-settings-preview-frame" title="Belge şablonunun önizlemesi"
+        sandbox="allow-same-origin"></iframe>
+    </section>
+    </div>
   </dialog>
   <dialog class="quick-entry-dialog import-dialog" id="import-dialog" aria-labelledby="import-title">
     <div class="dialog-heading">
@@ -884,7 +974,7 @@
     <div class="dialog-heading">
       <div>
         <h2 id="quick-entry-settings-title">Hızlı giriş ayarları</h2>
-        <p>Her seçeneğe puantaj kodu, isteğe bağlı giriş ve çıkış saati tanımlayın.</p>
+        <p>Her seçeneğe puantaj kodu, isteğe bağlı giriş ve çıkış saati ve Vardiya tablosu tuşu tanımlayın.</p>
       </div>
       <button class="icon-button dialog-close" type="button" data-close-dialog="quick-entry-settings-dialog" aria-label="Pencereyi kapat">×</button>
     </div>
@@ -915,8 +1005,10 @@
         <button class="button button-light" id="reset-quick-entry-form" type="button">Temizle</button>
       </div>
     </form>
+    <section class="custom-entry-section schedule-key-editor" id="quick-entry-key-editor" aria-label="Vardiya tablosu tuşları"></section>
     <section id="quick-table-display" class="custom-entry-section"></section>
     <div class="custom-entry-section">
+      <button class="button button-light" id="open-shift-types" type="button">Vardiya türleri ve renkleri…</button>
       <h3>Hızlı giriş renkleri</h3>
       <p class="dialog-help">Renk seçimi sonraki hücre girişlerine uygulanır; mevcut vardiyalar değişmez.</p>
       <div id="quick-entry-color-list" class="preset-color-list"></div>
@@ -977,6 +1069,8 @@
   <script src="/app.js" defer></script>
   <script src="/live-assistant.js" defer></script>
   <script src="/format-tools.js" defer></script>
+  <script src="/device-appearance.js" defer></script>
+  <script src="/appearance-brand.js" defer></script>
   <script src="/extras.js" defer></script>
   <script src="/work-editor.js" defer></script>
   <script src="/easy-usability.js" defer></script>
@@ -992,5 +1086,8 @@
     <script src="/workspace.js" defer></script>
   <script src="/controls.js" defer></script>
   <script src="/grid.js" defer></script>
+  <script src="/page-settings.js" defer></script>
+  <script src="/workspace-forms.js" defer></script>
+<script src="/form-template-editor.js" defer></script>
 </body>
 </html>

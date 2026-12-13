@@ -56,7 +56,8 @@
     "Vardiya planlama": { short: "Plan araçları", icon: "planner", text: "Yeni ay, otomatik vardiya, değişimler, tatil takvimi ve plan kontrolleri." },
     "Puantaj ve bordro": { short: "Bordro", icon: "money", text: "PDKS aktarımı, puantaj kontrolleri, SGK ve bordro ekleri." },
     "Raporlar ve çıktılar": { short: "Raporlar", icon: "chart", text: "Raporlar, grafikler, PDF ve Excel çıktıları, e-posta gönderimi." },
-    "Tablo ve görünüm": { short: "Görünüm", icon: "palette", text: "Renk ve tema ayarları, tablo düzeni, şablonlar ve vardiya türleri." },
+    "Tablo ve görünüm": { short: "Görünüm", icon: "palette", text: "Renk ve tema ayarları, tablo düzeni, toplu giriş ve vardiya türleri." },
+    "Belgeler ve şablonlar": { short: "Belgeler", icon: "file", text: "Tutanak ve belgeler, belge ve form bilgileri, çıktı izleri ile vardiya ve puantaj tablo şablonları tek sayfada." },
     "Yedekleme ve veri": { short: "Veri", icon: "database", text: "Yedekler, güvenli veri aktarımı, veri sağlığı ve çevrimdışı paketler." },
     "Yönetim ve kontroller": { short: "Yönetim", icon: "shield", text: "Kullanıcılar, kayıt kilidi, şubeler, uyarılar ve yasal uyum." },
     "Yardım ve güncelleme": { short: "Yardım", icon: "help", text: "Rehberler, klavye kısayolları, güncellemeler ve sorun bildirimi." },
@@ -85,16 +86,24 @@
         text: "Görünüm penceresi, vardiya türlerinin renkleri, sıkı / rahat tablo ve örnek tablo görünümü." },
       { key: "duzen", title: "Tablo düzeni ve giriş", tools: ["Toplu giriş çalışma", "Bölümler ve satırlar", "Çalışma düzenleri", "Kaydetmeden önce"],
         text: "Toplu giriş, bölüm ve satır düzeni, çalışma düzenleri ve kaydetmeden önceki değişiklikler." },
-      { key: "sablon", title: "Şablon ve biçim", tools: ["Şablon kitaplığı", "Biçimi şablona"],
-        text: "Kayıtlı tablo şablonları ve tablo biçimini şablona döndürme." },
+    ],
+    "Belgeler ve şablonlar": [
+      { key: "belgeler", title: "Tutanak ve belgeler", tools: ["Belge ve tutanak", "Çıktı sürüm izleri"],
+        text: "Tutanak, belge ve yazışma kayıtlarını oluşturun, arayın, düzenleyin; taslak, çıktı ve imzalı nüsha geçmişini izleyin." },
+      { key: "form", title: "Belge ve form bilgileri", tools: ["Belge ve form bilgileri"],
+        text: "Tüm belge ve çıktılarda kullanılan kurum başlığı, imza alanları ve form tercihleri." },
+      { key: "sablon", title: "Tablo şablonları", tools: ["Şablon kitaplığı", "Biçimi şablona"],
+        text: "Kayıtlı şablon kitaplığı ve tablo biçimini şablona döndürme. Vardiya ve puantaj Excel şablonları bu sayfanın altında." },
     ],
   };
   // Only these pages take over their tools' menu and ring shortcuts; other sectioned pages just group their tiles.
-  const ROUTED_HUBS = new Set(["Personel"]);
+  const DOCS_HUB = "Belgeler ve şablonlar";
+  const ROUTED_HUBS = new Set(["Personel", DOCS_HUB]);
   const APPEARANCE_HUB = "Tablo ve görünüm";
   const OTHER_SECTION = { key: "diger", title: "Diğer araçlar", tools: [], text: "Bu başlıktaki diğer araçlar." };
-  // Renamed tools keep working from saved menu order, ring items and usage counts.
-  const LEGACY_IDS = { "tool:Personel ana sayfası": "tool:Personel özeti" };
+  // Renamed tools and pages keep working from saved menu order, ring items and usage counts.
+  // The documents page is the existing Tablo şablonları page (view:templates), so its heading never adds a second tab.
+  const LEGACY_IDS = { "tool:Personel ana sayfası": "tool:Personel özeti", [`group:${DOCS_HUB}`]: "view:templates" };
   const canonicalId = (id) => LEGACY_IDS[id] || id;
   const ICON_RULES = [
     [/ay sonu kontrol/, "check"],
@@ -304,7 +313,7 @@
 
   async function closeDialog(dialog, askDirty = true) {
     if (!dialog.open) return true;
-    if (askDirty && dirty.has(dialog)
+    if (askDirty && !dialog.dataset.draftGuard && dirty.has(dialog)
         && !window.confirm("Açık araçta kaydedilmemiş değişiklikler olabilir. Kapatılsın mı?")) return false;
     if (!dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) {
       toast("Açık araç şu anda kapatılamıyor.", true);
@@ -562,6 +571,7 @@
     const busy = Boolean(panel.dataset.busy);
     panel.querySelector("input").disabled = !allowed;
     panel.querySelector('button[type="submit"]').disabled = !allowed || busy;
+    panel.querySelector("[data-add-detailed]").disabled = !allowed || busy;
     panel.querySelector("[data-add-denied]").hidden = allowed;
   }
 
@@ -573,7 +583,8 @@
     panel.setAttribute("aria-labelledby", `${id}-title`);
     panel.innerHTML = `<div class="easy-hub-add-text">
         <h2 id="${id}-title">Yeni personel ekle</h2>
-        <p>Ad soyadı yazıp ekleyin; kişi aktif personele katılır. Görev, bölüm ve diğer bilgileri kartından tamamlayın.</p>
+        <p>Yalnız ad soyad ile hızlıca ekleyin veya görev, bölüm ve çalışma bilgilerini tek seferde tamamlayın.</p>
+        <button class="button button-outline" type="button" data-add-detailed>Ayrıntılı personel ekle</button>
         <p class="easy-hub-add-denied" data-add-denied hidden>Personel eklemek için yönetici yetkisi gereklidir.</p>
       </div>
       <form class="easy-hub-add-form" novalidate>
@@ -589,6 +600,11 @@
     const input = form.elements.name;
     const status = panel.querySelector(".easy-hub-add-status");
     const card = panel.querySelector(".easy-hub-add-card");
+    panel.querySelector("[data-add-detailed]").addEventListener("click", (event) => {
+      const base = hub.entries.find((entry) => entry.plain === "Personel kartı");
+      if (!base) { toast("Personel kartı henüz hazır değil. Yeniden deneyin.", true); return; }
+      launch(hub, { ...base, plain: "Ayrıntılı personel ekle", run: () => openEmployeeCard("", { create: true }) }, event.currentTarget);
+    });
     let added = null;
     input.addEventListener("input", () => {
       if (input.getAttribute("aria-invalid") !== "true") return;
@@ -765,13 +781,28 @@
   function createHub(group, label, slug) {
     const info = HUB_INFO[label] || { short: label, icon: iconFor(label), text: `${label} başlığındaki araçlar.` };
     const id = `group:${label}`;
-    const view = `hub-${slug}`;
-    const section = document.createElement("section");
+    // The documents page takes over the existing Tablo şablonları view, which keeps its table template cards below the tools.
+    const host = label === DOCS_HUB ? document.querySelector("#templates-view") : null;
+    const view = host ? "templates" : `hub-${slug}`;
+    const section = host || document.createElement("section");
+    if (host) {
+      const old = host.querySelector(".template-settings > h1");
+      if (old) {
+        const heading = document.createElement("h2");
+        heading.id = "template-tables-title";
+        heading.tabIndex = -1;
+        heading.textContent = "Vardiya ve puantaj tablo şablonları";
+        old.replaceWith(heading);
+        heading.parentElement.setAttribute("aria-labelledby", heading.id);
+        heading.parentElement.setAttribute("role", "region");
+      }
+    }
     section.id = `${view}-view`;
-    section.className = "view easy-hub-view";
+    section.classList.add("view", "easy-hub-view");
+    if (host) section.classList.add("easy-docs-page");
     section.dataset.hub = id;
     section.setAttribute("aria-labelledby", `${view}-title`);
-    section.innerHTML = `<div class="control-strip easy-hub-strip" hidden></div>
+    const markup = `<div class="control-strip easy-hub-strip" hidden></div>
       <header class="easy-hub-header">
         <span class="easy-hub-mark">${icon(info.icon)}</span>
         <div class="easy-hub-titles">
@@ -795,7 +826,17 @@
         <div class="easy-hub-tiles"></div>
         <div class="easy-hub-slot"></div>
       </div>`;
-    main.insertBefore(section, [...main.children].find((node) => node.matches(".easy-isolation-note")) || null);
+    if (host) {
+      // Keep the view's own control strip (the main navigation docks there); add the page parts before the template cards.
+      const template = document.createElement("template");
+      template.innerHTML = markup;
+      template.content.firstElementChild.remove();
+      const anchor = host.querySelector(":scope > .archive-content");
+      host.insertBefore(template.content, anchor);
+    } else {
+      section.innerHTML = markup;
+      main.insertBefore(section, [...main.children].find((node) => node.matches(".easy-isolation-note")) || null);
+    }
     const hub = {
       id, label, slug, view, group, section, info,
       short: info.short,
@@ -821,7 +862,7 @@
       launcher: null,
       followUntil: 0,
     };
-    section.querySelector(".easy-hub-header-actions").prepend(starButton(id, label, true));
+    section.querySelector(".easy-hub-header-actions").prepend(starButton(canonicalId(id), label, true));
     hub.toggle.addEventListener("click", () => {
       writeStore(RIBBON_KEY, ribbonOpen() ? "closed" : "open");
       hubs.forEach(applyRibbon);
@@ -862,7 +903,8 @@
       });
     }
     hub.ribbon.addEventListener("keydown", (event) => {
-      const items = [...hub.ribbon.querySelectorAll(".easy-hub-ribbon-item:not(:disabled)")];
+      const items = [...hub.ribbon.querySelectorAll(".easy-hub-ribbon-item:not(:disabled):not(.strip-item-hidden)")]
+        .sort((a, b) => Number(a.style.order) - Number(b.style.order));
       const index = items.indexOf(document.activeElement);
       if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
@@ -1061,9 +1103,11 @@
   }
 
   window.easyHubs = {
-    list: () => [...hubs.values()].map(({ id, label, short, icon: name, view, info }) => ({
-      id, label, short, icon: name, view, description: info.text,
-    })),
+    list: () => [...hubs.values()].filter((hub) => !TABLE_VIEWS.has(hub.view) && hub.view !== "templates")
+      .map(({ id, label, short, icon: name, view, info }) => ({
+        id, label, short, icon: name, view, description: info.text,
+      })),
+    openDocuments: () => open(`group:${DOCS_HUB}`, { focus: true }),
     open,
     openAppearance: openAppearancePanel,
     openGroup: (label) => open(`group:${normalize(label)}`, { focus: true }),

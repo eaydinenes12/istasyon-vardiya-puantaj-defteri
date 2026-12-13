@@ -384,7 +384,7 @@ function wsDashboardEditor(dialog) {
         <button type="button" class="icon-button" data-move="${index}" data-dir="1" aria-label="${escapeHtml(key)} aşağı"${index === keys.length - 1 ? " disabled" : ""}>↓</button></span></li>`).join("")}</ol>
       <button type="button" class="button button-light" data-reset>Varsayılan düzen</button>`;
   };
-  const save = (prefs) => { localStorage.setItem("vp-dashboard", JSON.stringify(prefs)); wsApplyDashboard(dialog); render(); };
+  const save = (prefs) => { deviceAppearance.save("vp-dashboard", prefs); wsApplyDashboard(dialog); render(); };
   editor.addEventListener("change", (event) => {
     const box = event.target.closest("[data-card]");
     if (!box) return;
@@ -394,7 +394,11 @@ function wsDashboardEditor(dialog) {
     save({ ...prefs, hidden: [...hidden] });
   });
   editor.addEventListener("click", (event) => {
-    if (event.target.closest("[data-reset]")) { localStorage.removeItem("vp-dashboard"); location.reload(); return; }
+    if (event.target.closest("[data-reset]")) {
+      deviceAppearance.save("vp-dashboard", null);
+      openDashboard().catch(error => toast(error.message, true));
+      return;
+    }
     const button = event.target.closest("[data-move]");
     if (!button) return;
     const keys = [...grid.querySelectorAll(".dashboard-card")].map(wsCardKey);
@@ -423,7 +427,34 @@ openDashboard = async function wsDashboard() {
     button.addEventListener("click", () => wsDashboardEditor(dialog));
     actions.prepend(button);
   }
+  if (actions && window.pywebview?.api?.open_day_widget && !actions.querySelector("[data-day-widget]")) {
+    const launch = document.createElement("button");
+    launch.type = "button";
+    launch.className = "button button-outline";
+    launch.dataset.dayWidget = "";
+    launch.textContent = "Masaüstü widget’ını aç";
+    launch.addEventListener("click", async () => {
+      launch.disabled = true;
+      try { await window.pywebview.api.open_day_widget(); }
+      catch (error) { toast(`Gün özeti penceresi açılamadı: ${error.message}`, true); }
+      finally { launch.disabled = false; }
+    });
+    actions.prepend(launch);
+  }
+  if (!dialog.querySelector("[data-ws-dash-help]")) {
+    const help = document.createElement("p");
+    help.className = "dialog-help";
+    help.dataset.wsDashHelp = "";
+    help.textContent = window.pywebview?.api?.open_day_widget
+      ? "Kartları düzenle ile kartları gösterin, gizleyin ve sıralayın. Masaüstü widget’ı günün sayılarını küçük, üstte kalan bir pencerede izler; Android ana ekran widget’ı yönetici mobil uygulamasıyla gelir."
+      : "Kartları düzenle ile kartları gösterin, gizleyin ve sıralayın. Masaüstü widget’ı Windows uygulamasında, Android ana ekran widget’ı yönetici mobil uygulamasında açılır.";
+    (actions || dialog.querySelector(".extras-body"))?.before(help);
+  }
 };
+document.addEventListener("vp-device-appearance-ready", () => {
+  const dialog = document.querySelector("#dashboard-dialog[open]");
+  if (dialog) wsApplyDashboard(dialog);
+});
 
 /* ---------- Yeni ay sihirbazı (58) ---------- */
 

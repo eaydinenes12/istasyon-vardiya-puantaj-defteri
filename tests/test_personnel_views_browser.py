@@ -84,7 +84,7 @@ class PersonnelViewBrowserTests(unittest.TestCase):
         if not chrome.exists():
             self.skipTest("Chrome is not installed")
         script = (Path(__file__).resolve().parents[1] / "web" / "extras.js").read_text(encoding="utf-8")
-        script = script[script.index("async function openEmployeeCard("):script.index("/* ---------- Kişiye özel vardiya döngüsü")]
+        script = script[script.index("function employeeCardCanDiscard("):script.index("/* ---------- Kişiye özel vardiya döngüsü")]
         setup = """
           window.state = {people:[{id:1,name:"Birinci",active:true},{id:2,name:"İkinci",active:true}],schedule:{entries:[]}};
           window.extrasDialog = () => document.querySelector("dialog");

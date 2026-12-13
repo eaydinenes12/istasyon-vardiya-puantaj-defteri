@@ -479,10 +479,7 @@ function gridScheduleKeydown(event) {
   const entries = allQuickEntries();
   let matches = [];
   if (/^[1-9]$/.test(key)) matches = entries[Number(key) - 1] ? [entries[Number(key) - 1]] : [];
-  else {
-    const letter = key.toLocaleUpperCase("tr-TR");
-    matches = entries.filter((entry) => String(entry.code || "").toLocaleUpperCase("tr-TR") === letter);
-  }
+  else matches = scheduleShortcuts().get(scheduleKeyLetter(key))?.entries || [];
   if (!matches.length) return;
   event.preventDefault();
   event.stopPropagation();

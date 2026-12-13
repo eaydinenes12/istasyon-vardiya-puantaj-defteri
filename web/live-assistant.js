@@ -22,7 +22,7 @@
     schedule: "Vardiya",
     attendance: "Puantaj",
     archive: "Arşiv",
-    templates: "Tablo şablonları",
+    templates: "Belgeler ve şablonlar",
   };
   const attendanceLabels = {
     X: "Çalışma", H: "Hafta tatili", "G.Ç": "Geceden çıkış", S: "Yıllık izin",

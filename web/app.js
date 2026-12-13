@@ -112,6 +112,9 @@ const state = {
   formTemplates: [],
   formCell: null,
   formPreviewSequence: 0,
+  formSettingsPreviewSequence: 0,
+  formSettingsFile: null,
+  formSettingsBaseline: "",
   formOpening: false,
   toastTimer: null,
   uiSettings: {
@@ -924,9 +927,10 @@ function allQuickEntries({ includeHidden = false } = {}) {
   const presets = DEFAULT_QUICK_ENTRIES.map((preset) => {
     const override = presetOverride(preset.id);
     if (!override) return { ...preset };
-    const merged = { ...preset, label: override.label, hidden: Boolean(override.hidden), overridden: true };
+    const merged = { ...preset, label: override.label, hidden: Boolean(override.hidden), overridden: !presetOverrideIsKeyOnly(preset, override) };
     if (preset.kind === "work") Object.assign(merged, { start: override.start, end: override.end, code: override.code });
     if (override.shift_type) merged.shift_type = override.shift_type;
+    if (override.schedule_key) merged.schedule_key = override.schedule_key;
     return merged;
   });
   const customs = state.quickEntries.filter((entry) => !entry.preset).map((entry) => ({ ...entry, custom: true }));
@@ -956,11 +960,143 @@ function quickEntryTimeText(entry) {
   return entry.start ? `${displayTime(entry.start)}–${displayTime(entry.end, true)}` : "saat yok";
 }
 
+const SCHEDULE_KEY_LETTERS = [..."ABCÇDEFGĞHIİJKLMNOÖPQRSŞTUÜVWXYZ"];
+
+function scheduleKeyLetter(value) {
+  const letter = String(value ?? "").trim().toLocaleUpperCase("tr-TR");
+  return SCHEDULE_KEY_LETTERS.includes(letter) ? letter : "";
+}
+
+function presetOverrideIsKeyOnly(preset, override) {
+  return Boolean(override?.schedule_key) && override.label === preset.label && !override.hidden && !override.shift_type
+    && (preset.kind !== "work" || (override.start === preset.start && override.end === preset.end && override.code === preset.code));
+}
+
+// A letter typed in a selected Vardiya cell: an assigned Vardiya key wins; otherwise a one-letter attendance
+// code still works for entries without their own key (H, S, R…), as before.
+function scheduleShortcuts() {
+  const all = allQuickEntries({ includeHidden: true });
+  const shortcuts = new Map();
+  for (const entry of all) {
+    const letter = scheduleKeyLetter(entry.schedule_key);
+    if (letter) shortcuts.set(letter, { source: "key", owner: entry, entries: entry.hidden ? [] : [entry] });
+  }
+  for (const entry of all) {
+    const letter = scheduleKeyLetter(entry.code);
+    if (entry.hidden || scheduleKeyLetter(entry.schedule_key) || !letter || shortcuts.get(letter)?.source === "key") continue;
+    const slot = shortcuts.get(letter) || { source: "code", entries: [] };
+    slot.entries.push(entry);
+    shortcuts.set(letter, slot);
+  }
+  return shortcuts;
+}
+
+function scheduleShortcutFor(entry, shortcuts = scheduleShortcuts()) {
+  const own = scheduleKeyLetter(entry.schedule_key);
+  if (own) return { letter: own, source: "key" };
+  const letter = scheduleKeyLetter(entry.code);
+  const slot = letter ? shortcuts.get(letter) : null;
+  return slot?.source === "code" && slot.entries.length === 1 && quickEntryKey(slot.entries[0]) === quickEntryKey(entry)
+    ? { letter, source: "code" } : null;
+}
+
+function scheduleShortcutText(shortcut) {
+  return shortcut ? `Vardiya tuşu: ${shortcut.letter}${shortcut.source === "code" ? " (puantaj kodu)" : ""}` : "Vardiya tuşu yok";
+}
+
+function renderScheduleKeyEditors() {
+  const editors = document.querySelectorAll(".schedule-key-editor");
+  if (!editors.length) return;
+  const all = allQuickEntries({ includeHidden: true });
+  const shortcuts = scheduleShortcuts();
+  editors.forEach((editor, editorIndex) => {
+    const status = editor.querySelector(".schedule-key-status")?.textContent || "";
+    const rows = allQuickEntries().map((entry, entryIndex) => {
+      const key = quickEntryKey(entry);
+      const own = scheduleKeyLetter(entry.schedule_key);
+      const codeLetter = scheduleKeyLetter(entry.code);
+      const codeSlot = !own && codeLetter ? shortcuts.get(codeLetter) : null;
+      const none = codeSlot?.source === "code"
+        ? codeSlot.entries.length === 1 ? `Puantaj kodu (${codeLetter})` : `Puantaj kodu ${codeLetter} · seçim açılır`
+        : "Tuş yok";
+      const options = SCHEDULE_KEY_LETTERS.map((letter) => {
+        const owner = all.find((other) => quickEntryKey(other) !== key && scheduleKeyLetter(other.schedule_key) === letter);
+        const slot = shortcuts.get(letter);
+        const codeOwner = !owner && slot?.source === "code" && slot.entries.length === 1 && quickEntryKey(slot.entries[0]) !== key
+          ? slot.entries[0] : null;
+        const note = owner ? ` — ${owner.label}${owner.hidden ? " (gizli)" : ""}` : codeOwner ? ` — ${codeOwner.label} (puantaj kodu)` : "";
+        return `<option value="${letter}"${letter === own ? " selected" : ""}${owner || codeOwner ? " disabled" : ""}>${escapeHtml(letter + note)}</option>`;
+      }).join("");
+      const id = `schedule-key-${editorIndex}-${entryIndex}`;
+      return `<div class="schedule-key-row"><span class="entry-swatch" style="background:${entry.color}"></span>
+        <label for="${id}"><strong>${escapeHtml(entry.label)}</strong><span>${escapeHtml(quickEntryTimeText(entry))} · Puantaj: ${escapeHtml(entry.code)}</span></label>
+        <select id="${id}" data-schedule-key-entry="${escapeHtml(key)}"><option value="">${escapeHtml(none)}</option>${options}</select></div>`;
+    }).join("");
+    editor.innerHTML = `<h3>Vardiya tablosu tuşları</h3>
+      <p class="dialog-help">Vardiya tablosunda hücre seçiliyken bu harfe basınca giriş uygulanır. Puantaj kodunu değiştirmez;
+        tuşu olmayan girişlerde tek harfli puantaj kodu (H, S, R…) eskisi gibi çalışır. Seçim hemen kaydedilir.</p>
+      <div class="schedule-key-list">${rows}</div><output class="schedule-key-status" role="status" aria-live="polite">${escapeHtml(status)}</output>`;
+  });
+}
+
+async function setQuickEntryScheduleKey(key, value, control) {
+  const entry = quickEntryByKey(key);
+  const editor = control.closest(".schedule-key-editor");
+  const say = (text, error = false) => {
+    const output = (editor?.isConnected ? editor : document).querySelector(".schedule-key-status");
+    if (output) { output.textContent = text; output.classList.toggle("is-error", error); }
+    toast(text, error);
+  };
+  if (!entry) return;
+  if (!accessCan("schedule.write")) {
+    control.value = scheduleKeyLetter(entry.schedule_key);
+    say("Vardiya tuşu atamak için vardiya düzenleme yetkisi gerekir.", true);
+    return;
+  }
+  const letter = scheduleKeyLetter(value);
+  const owner = letter && allQuickEntries({ includeHidden: true })
+    .find((other) => quickEntryKey(other) !== key && scheduleKeyLetter(other.schedule_key) === letter);
+  if (owner) {
+    control.value = scheduleKeyLetter(entry.schedule_key);
+    say(`${letter} tuşu “${owner.label}” girişinde. Önce oradan kaldırın.`, true);
+    return;
+  }
+  const withKey = (item) => {
+    const next = { ...item };
+    if (letter) next.schedule_key = letter; else delete next.schedule_key;
+    return next;
+  };
+  let entries = storedQuickEntries();
+  if (entry.custom) entries = entries.map((item) => item.id === entry.id ? withKey(item) : item);
+  else {
+    const preset = DEFAULT_QUICK_ENTRIES.find((item) => item.id === entry.id);
+    const current = presetOverride(preset.id);
+    const base = current ? { ...current }
+      : { id: `preset-${preset.id}`, preset: preset.id, label: preset.label, code: preset.code, start: preset.start || "", end: preset.end || "" };
+    entries = entries.filter((item) => item.preset !== preset.id);
+    const next = withKey(base);
+    if (letter || !current || !presetOverrideIsKeyOnly(preset, current)) entries.push(next);
+  }
+  control.disabled = true;
+  try {
+    await persistQuickEntries(entries);
+    say(letter ? `${letter} tuşu “${entry.label}” girişine atandı.` : `“${entry.label}” için vardiya tuşu kaldırıldı.`);
+  } catch (error) {
+    control.value = scheduleKeyLetter(entry.schedule_key);
+    say(error.message, true);
+  } finally {
+    control.disabled = false;
+  }
+}
+
 function quickEntryButton(entry, dialog = false) {
   const key = quickEntryKey(entry);
   const className = `shift-chip ${entry.style || "custom-shift-chip"}`;
   const targetAttribute = dialog ? `data-cell-preset="${escapeHtml(key)}"` : `data-preset-id="${escapeHtml(key)}" draggable="true"`;
-  return `<button class="${className}" style="background:${entry.color};color:${readableColor(entry.color)}" type="button" ${targetAttribute} title="${escapeHtml(entry.label)} · Puantaj: ${escapeHtml(entry.code)}"><span>${escapeHtml(entry.label)}</span><b class="chip-code">${escapeHtml(entry.code)}</b></button>`;
+  const shortcut = scheduleShortcutFor(entry);
+  const keyBadge = shortcut?.source === "key" ? `<kbd class="chip-key" aria-hidden="true">${escapeHtml(shortcut.letter)}</kbd>` : "";
+  const title = `${entry.label} · Puantaj: ${entry.code}${shortcut ? ` · ${scheduleShortcutText(shortcut)}` : ""}`;
+  return `<button class="${className}" style="background:${entry.color};color:${readableColor(entry.color)}" type="button" ${targetAttribute} title="${escapeHtml(title)}"><span>${escapeHtml(entry.label)}</span>${keyBadge}<b class="chip-code">${escapeHtml(entry.code)}</b></button>`;
 }
 
 function renderQuickEntryPalette() {
@@ -1003,16 +1139,19 @@ function renderQuickEntrySettings() {
   </div>`;
   renderShiftTypeOptions(el("#quick-entry-shift-type")?.value || "");
   const list = el("#custom-quick-entry-list");
+  const shortcuts = scheduleShortcuts();
   list.innerHTML = allQuickEntries({ includeHidden: true }).map((entry) => {
     const key = quickEntryKey(entry);
     const type = shiftTypeById(entry.shift_type || classifyShift(entry.start, entry.end));
     const badge = entry.custom ? "Özel" : entry.overridden ? "Hazır · düzenlendi" : "Hazır";
+    const shortcut = entry.hidden ? null : scheduleShortcutFor(entry, shortcuts);
     const actions = entry.custom
       ? `<button class="button button-light danger-button" type="button" data-delete-quick-entry="${escapeHtml(entry.id)}">Sil</button>`
       : `<button class="button button-light" type="button" data-toggle-quick-entry="${escapeHtml(entry.id)}">${entry.hidden ? "Göster" : "Gizle"}</button>`
         + (entry.overridden ? `<button class="button button-light" type="button" data-reset-quick-entry="${escapeHtml(entry.id)}">Varsayılana dön</button>` : "");
-    return `<div class="custom-entry-row${entry.hidden ? " is-hidden-entry" : ""}"><span class="entry-swatch" style="background:${entry.color}"></span><div><strong>${escapeHtml(entry.label)}</strong><span>${escapeHtml(entry.code)} · ${escapeHtml(quickEntryTimeText(entry))}${type ? ` · ${escapeHtml(type.label)}` : ""} · ${badge}${entry.hidden ? " · gizli" : ""}</span></div><div class="custom-entry-actions"><button class="button button-light" type="button" data-edit-quick-entry="${escapeHtml(key)}">Düzenle</button>${actions}</div></div>`;
+    return `<div class="custom-entry-row${entry.hidden ? " is-hidden-entry" : ""}"><span class="entry-swatch" style="background:${entry.color}"></span><div><strong>${escapeHtml(entry.label)}</strong><span>${escapeHtml(entry.code)} · ${escapeHtml(quickEntryTimeText(entry))}${type ? ` · ${escapeHtml(type.label)}` : ""} · ${badge}${entry.hidden ? " · gizli" : ""}${shortcut ? ` · ${escapeHtml(scheduleShortcutText(shortcut))}` : ""}</span></div><div class="custom-entry-actions"><button class="button button-light" type="button" data-edit-quick-entry="${escapeHtml(key)}">Düzenle</button>${actions}</div></div>`;
   }).join("");
+  renderScheduleKeyEditors();
 }
 
 async function persistQuickEntries(entries, message) {
@@ -1074,8 +1213,15 @@ async function togglePresetHidden(id) {
 }
 
 async function resetPresetEntry(id) {
+  const preset = DEFAULT_QUICK_ENTRIES.find((item) => item.id === id);
+  const current = presetOverride(id);
+  const entries = storedQuickEntries().filter((entry) => entry.preset !== id);
+  if (preset && current?.schedule_key) {
+    entries.push({ id: current.id, preset: id, label: preset.label, code: preset.code,
+      start: preset.start || "", end: preset.end || "", schedule_key: current.schedule_key });
+  }
   try {
-    await persistQuickEntries(storedQuickEntries().filter((entry) => entry.preset !== id), "Hazır giriş varsayılan haline döndü.");
+    await persistQuickEntries(entries, "Hazır giriş varsayılan haline döndü.");
   } catch (error) {
     toast(error.message, true);
   }
@@ -1386,6 +1532,29 @@ function resetQuickEntryForm() {
   setQuickEntryFormMode(null);
   renderShiftTypeOptions("");
   updateQuickEntryTypePreview();
+  state.quickEntryFormBaseline = quickEntryFormSnapshot();
+}
+
+function quickEntryFormSnapshot() {
+  return JSON.stringify(["#quick-entry-id", "#quick-entry-label", "#quick-entry-code", "#quick-entry-start",
+    "#quick-entry-end", "#quick-entry-shift-type"].map((selector) => el(selector)?.value ?? ""));
+}
+
+// Each part of Hızlı giriş ayarları saves on its own; saving one part must not hide another part's unsaved draft.
+function quickEntrySettingsDirty() {
+  const form = state.quickEntryFormBaseline !== undefined && quickEntryFormSnapshot() !== state.quickEntryFormBaseline;
+  const colors = Boolean(state.quickEntryColorDraft)
+    && JSON.stringify(state.quickEntryColorDraft) !== JSON.stringify(state.workbookSettings.quick_colors);
+  return form || colors || (typeof tableDisplayDirty === "function" && tableDisplayDirty());
+}
+
+function openQuickEntrySettings() {
+  resetQuickEntryForm();
+  state.quickEntryColorDraft = { ...state.workbookSettings.quick_colors };
+  renderQuickEntrySettings();
+  renderTableDisplaySettings();
+  el("#quick-entry-settings-dialog").showModal();
+  installStickyFormActions(el("#quick-entry-settings-dialog"));
 }
 
 function updateQuickEntryTypePreview() {
@@ -1419,6 +1588,7 @@ function editQuickEntry(key) {
   setQuickEntryFormMode(entry);
   el("#save-quick-entry").textContent = "Hızlı girişi güncelle";
   updateQuickEntryTypePreview();
+  state.quickEntryFormBaseline = quickEntryFormSnapshot();
   el("#quick-entry-label").focus();
 }
 
@@ -1455,10 +1625,12 @@ async function saveQuickEntry(event) {
     };
     if (shiftType) override.shift_type = shiftType;
     if (existing.hidden) override.hidden = true;
+    if (existing.schedule_key) override.schedule_key = existing.schedule_key;
     entries = entries.filter((entry) => entry.preset !== preset.id).concat(override);
   } else {
     const updated = { id: existing?.id || newRowId(), label, code, start, end };
     if (shiftType) updated.shift_type = shiftType;
+    if (existing?.schedule_key) updated.schedule_key = existing.schedule_key;
     entries = existing ? entries.map((entry) => entry.id === existing.id ? updated : entry) : [...entries, updated];
   }
   try {
@@ -3212,7 +3384,7 @@ function currentViewHelp(view = state.view) {
     schedule: "Vardiya: personeli satıra seçin, günlere saat veya durum girin; uyarıları kontrol edip kaydedin.",
     attendance: "Puantaj: vardiyadan hesaplanan kodları ve uyarıları kontrol edin; gereken düzeltmeleri girip kaydedin.",
     archive: "Kayıtlı aylar: dönemi açabilir veya yedeği inceleyebilirsiniz. Geri yükleme canlı kayıtları değiştirebilir.",
-    templates: "Tablo şablonları: çıktı yerleşimini inceleyin; şablon değiştirmeden önce mevcut dosyayı koruyun.",
+    templates: "Belgeler ve şablonlar: tutanak ve belgeleri, form bilgilerini ve tablo şablonlarını buradan yönetin; şablon değiştirmeden önce mevcut dosyayı koruyun.",
   };
   return summaries[view] || "";
 }
@@ -4457,8 +4629,16 @@ function scheduleEntryChanges(baseline, entries) {
 // ----- Live attendance preview of the unsaved schedule draft (read-only; never saved) -----
 const attendancePreview = {
   open: false, timer: 0, sequence: 0, pending: false, week: -1, baseline: null, baselineKey: "", result: null,
+  reveal: false,
 };
 const PREVIEW_WEEKDAYS = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"];
+
+// The panel sits below the viewport-high schedule frame; opening it must bring it on screen.
+function revealAttendancePreview() {
+  const panel = el("#schedule-attendance-preview");
+  if (!panel || panel.hidden) return;
+  panel.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
 
 function attendancePreviewDays() {
   const weeks = weekStarts(state.scheduleMonth);
@@ -4497,6 +4677,7 @@ function renderAttendancePreview() {
   if (!draft) {
     table.replaceChildren();
     table.hidden = true;
+    if (!attendancePreview.pending) attendancePreview.reveal = false;
     return;
   }
   table.hidden = false;
@@ -4528,6 +4709,10 @@ function renderAttendancePreview() {
   parts.push(changed ? `${changed} hücre kayıtlı puantajdan farklı` : "kayıtlı puantajla aynı");
   if (leaving.length) parts.push(`puantajdan çıkacak: ${leaving.join(", ")}`);
   setAttendancePreviewStatus(attendancePreview.pending ? "Hesaplanıyor…" : parts.join(" · "), attendancePreview.pending);
+  if (attendancePreview.reveal && !attendancePreview.pending) {
+    attendancePreview.reveal = false;
+    revealAttendancePreview();
+  }
 }
 
 function queueAttendancePreview(delay = 350) {
@@ -4588,8 +4773,11 @@ function setAttendancePreviewOpen(open) {
   toggle.classList.toggle("active", open);
   if (open) {
     attendancePreview.baselineKey = "";
+    attendancePreview.reveal = true;
+    revealAttendancePreview();
     queueAttendancePreview(0);
   } else {
+    attendancePreview.reveal = false;
     clearTimeout(attendancePreview.timer);
     attendancePreview.sequence += 1;
     attendancePreview.pending = false;
@@ -5645,11 +5833,7 @@ async function loadAttendance(saveContext = null) {
   state.attendance.availablePeople = result.available_people || [];
   state.attendance.missingPeople = result.missing_people || [];
   state.attendance.rosterSources = result.roster_sources || {};
-  state.overtimeSettings = result.overtime_settings;
-  el("#overtime-weekly-limit").value = String(state.overtimeSettings.weekly_limit_hours);
-  el("#overtime-daily-limit").value = String(state.overtimeSettings.daily_limit_hours ?? 8);
-  el("#overtime-week-start").value = String(state.overtimeSettings.week_start);
-  el("#overtime-break-rules").value = formatBreakRules(state.overtimeSettings.break_rules);
+  renderOvertimeSettings(result.overtime_settings);
   state.attendance.rows.forEach((person) => {
     person.baseCodes = { ...person.automatic_codes };
   });
@@ -5665,6 +5849,14 @@ async function loadAttendance(saveContext = null) {
   if (state.attendanceMonth !== month) return false;
   state.balanceSummary = balances;
   renderBalanceSummary();
+}
+
+function renderOvertimeSettings(settings) {
+  state.overtimeSettings = settings;
+  el("#overtime-weekly-limit").value = String(settings.weekly_limit_hours);
+  el("#overtime-daily-limit").value = String(settings.daily_limit_hours ?? 8);
+  el("#overtime-week-start").value = String(settings.week_start);
+  el("#overtime-break-rules").value = formatBreakRules(settings.break_rules);
 }
 
 function formatBreakRules(rules) {
@@ -6428,10 +6620,15 @@ function invalidateTemplateCache() {
 async function openTemplateEditorDialog(kind) {
   if (!["schedule", "attendance"].includes(kind)) throw new Error("Düzenlenecek tablo türü geçersiz.");
   const previousView = state.view;
-  if (!await switchView(kind)) return;
+  const settingsContext = window.pageSettings?.beginTemplateEditor();
+  if (!await switchView(kind)) {
+    settingsContext?.finish();
+    return;
+  }
   const templateIndex = kind === "schedule" ? (state.weekIndex >= 5 ? 1 : state.weekIndex) : 0;
   if (!(kind === "schedule" ? state.schedule : state.attendance) || !state.templates[kind]?.[templateIndex]) {
     await switchView(previousView);
+    settingsContext?.finish();
     throw new Error("Tablo şablonu yüklenemedi; önce bağlantıyı kontrol edip yeniden deneyin.");
   }
   state.templateEdit = kind;
@@ -6456,6 +6653,7 @@ async function openTemplateEditorDialog(kind) {
     view.before(placeholder);
     dialog.append(heading, view);
     document.body.append(dialog);
+    settingsContext?.showBackground();
     const nav = el(".main-nav");
     const topbar = el(".topbar");
     if (nav && topbar && nav.parentElement !== topbar) {
@@ -6474,7 +6672,7 @@ async function openTemplateEditorDialog(kind) {
       state.formatMode = false;
       state.templateEdit = null;
       view.querySelectorAll("[data-format-mode]").forEach((input) => { input.checked = false; });
-      switchView(previousView).catch((error) => toast(error.message, true));
+      switchView(previousView).catch((error) => toast(error.message, true)).finally(() => settingsContext?.finish());
     }, { once: true });
     dialog.showModal();
     view.querySelector(".template-edit-banner")?.scrollIntoView({ block: "nearest" });
@@ -6486,6 +6684,7 @@ async function openTemplateEditorDialog(kind) {
     state.templateEdit = null;
     view.querySelectorAll("[data-format-mode]").forEach((input) => { input.checked = false; });
     if (state.view !== previousView) await switchView(previousView);
+    settingsContext?.finish();
     throw error;
   }
 }
@@ -6500,7 +6699,9 @@ async function replaceWorkbookSheets(mutator, message) {
 }
 
 function installTableTemplatePage() {
-  el("#templates-view").addEventListener("click", async (event) => {
+  // Listen on the cards themselves: page settings may show them inside the central Ayarlar page or a hub.
+  const cards = el("#templates-view .template-cards");
+  cards.addEventListener("click", async (event) => {
     const button = event.target.closest("button");
     const card = event.target.closest("[data-template-kind]");
     if (!button || !card) return;
@@ -6540,7 +6741,7 @@ function installTableTemplatePage() {
       if (error.name !== "AbortError") toast(error.message, true);
     }
   });
-  el("#templates-view").addEventListener("change", async (event) => {
+  cards.addEventListener("change", async (event) => {
     const input = event.target.closest("[data-template-upload]");
     if (!input) return;
     const kind = input.closest("[data-template-kind]").dataset.templateKind;
@@ -6837,14 +7038,15 @@ function historyGroupDetails(item) {
         typeof entry.start === "string" && typeof entry.end === "string" &&
         (entry.shift_type === undefined || typeof entry.shift_type === "string") &&
         (entry.preset === undefined || typeof entry.preset === "string") &&
-        (entry.hidden === undefined || typeof entry.hidden === "boolean")) &&
+        (entry.hidden === undefined || typeof entry.hidden === "boolean") &&
+        (entry.schedule_key === undefined || typeof entry.schedule_key === "string")) &&
       new Set(list.map((entry) => entry.id)).size === list.length;
     const before = item.details?.before, after = item.details?.after;
     if (valid(before) && valid(after)) {
       const oldEntries = new Map(before.map((entry) => [entry.id, entry]));
       const newEntries = new Map(after.map((entry) => [entry.id, entry]));
       const describe = (entry) => entry
-        ? `${entry.label} · Kod: ${entry.code} · Saat: ${entry.start ? `${entry.start}–${entry.end}` : "Yok"} · Tür: ${entry.shift_type || "Yok"} · Hazır giriş: ${entry.preset || "Yok"} · ${entry.hidden ? "Gizli" : "Görünür"}`
+        ? `${entry.label} · Kod: ${entry.code} · Saat: ${entry.start ? `${entry.start}–${entry.end}` : "Yok"} · Tür: ${entry.shift_type || "Yok"} · Hazır giriş: ${entry.preset || "Yok"} · ${entry.hidden ? "Gizli" : "Görünür"}${entry.schedule_key ? ` · Vardiya tuşu: ${entry.schedule_key}` : ""}`
         : "Kayıt yok";
       const ids = [...new Set([...oldEntries.keys(), ...newEntries.keys()])]
         .filter((id) => describe(oldEntries.get(id)) !== describe(newEntries.get(id)));
@@ -9755,30 +9957,127 @@ async function loadForms() {
   state.formTemplates = result.forms;
 }
 
+function formSettingsSnapshot() {
+  return JSON.stringify([el("#form-settings-id").value, el("#form-settings-name").value.trim(),
+    el("#form-settings-category").value, state.formSettingsFile?.name || ""]);
+}
+
+function formSettingsDirty() {
+  return Boolean(el("#form-settings-dialog")?.open) && (formSettingsSnapshot() !== state.formSettingsBaseline
+    || Boolean(window.formTemplateEditor?.dirty?.()));
+}
+window.formSettingsDirty = formSettingsDirty;
+
+function markFormSettingsClean() {
+  state.formSettingsBaseline = formSettingsSnapshot();
+}
+
 function resetFormSettings() {
   el("#form-settings-form").reset();
   el("#form-settings-id").value = "";
+  state.formSettingsFile = null;
+  el("#form-settings-editing").textContent = "Yeni şablon ekleniyor.";
+  markFormSettingsClean();
+  highlightFormSettingsRow();
+  document.dispatchEvent(new CustomEvent("vp:form-template-selected", { detail: { id: "" } }));
+  previewFormTemplate();
+}
+
+function highlightFormSettingsRow() {
+  const id = el("#form-settings-id").value;
+  document.querySelectorAll("#form-settings-list .form-settings-row").forEach((row) => {
+    if (row.dataset.formRow === id && id) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
+  });
+}
+
+function formSettingsPreviewMode() {
+  return document.querySelector("input[name='form-settings-preview-mode']:checked")?.value || "sample";
+}
+
+async function previewFormTemplate() {
+  const sequence = ++state.formSettingsPreviewSequence;
+  const status = el("#form-settings-preview-status");
+  const tokens = el("#form-settings-preview-tokens");
+  const frame = el("#form-settings-preview-frame");
+  const id = el("#form-settings-id").value;
+  const file = state.formSettingsFile;
+  const name = el("#form-settings-name").value.trim() || "Adsız şablon";
+  const mode = formSettingsPreviewMode();
+  if (!file && !id) {
+    frame.srcdoc = "";
+    tokens.textContent = "";
+    status.textContent = "Önizlemek için listeden bir şablon seçin veya dosya ekleyin.";
+    return;
+  }
+  status.textContent = "Önizleme hazırlanıyor…";
+  const extra = !file && id ? window.formTemplateEditor?.previewExtra?.() : null;
+  const source = file ? { filename: file.name, content: file.content } : { id, ...(extra?.payload || {}) };
+  try {
+    const result = await request("/api/forms/template-preview", {
+      method: "POST", vpSuppressSaved: true, vpPreview: true,
+      body: JSON.stringify({ ...source, category: el("#form-settings-category").value, mode }),
+    });
+    if (sequence !== state.formSettingsPreviewSequence) return;
+    frame.srcdoc = result.html;
+    tokens.textContent = result.tokens.length
+      ? `Kullanılan değişkenler: ${result.tokens.map((token) => `{{${token}}}`).join(", ")}`
+      : "Bu şablonda değişken yok; tüm alanlar sabit metin.";
+    if (!file && id) window.formTemplateEditor?.showWarnings?.(result.warnings || []);
+    status.textContent = `${name} · ${file ? `yeni dosya: ${file.name} (henüz kaydedilmedi)` : extra?.label || "kayıtlı şablon"}`
+      + ` · ${mode === "sample" ? "örnek değerlerle" : "değişken adlarıyla"}`;
+  } catch (error) {
+    if (sequence !== state.formSettingsPreviewSequence) return;
+    frame.srcdoc = "";
+    tokens.textContent = "";
+    status.textContent = error.message;
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = () => reject(new Error("Dosya okunamadı."));
+    reader.readAsDataURL(file);
+  });
 }
 
 function renderFormSettings() {
   el("#form-settings-list").innerHTML = state.formTemplates.length
-    ? state.formTemplates.map((form) => `<div class="form-settings-row">
+    ? state.formTemplates.map((form) => `<div class="form-settings-row" data-form-row="${escapeHtml(form.id)}">
         <span>${escapeHtml(form.name)} · ${escapeHtml(form.category)} · ${escapeHtml(form.extension.toUpperCase())}
           · ${({ draft: "Taslak", active: "Kullanıma açık", retired: "Kullanımdan kaldırıldı" })[form.status] || "Durum belirsiz"}</span>
         ${form.status === "draft" ? `<button class="button button-light" type="button" data-form-status="active" data-form-id="${escapeHtml(form.id)}">Kullanıma aç</button>` : ""}
         ${form.status === "active" ? `<button class="button button-light" type="button" data-form-status="retired" data-form-id="${escapeHtml(form.id)}">Kullanımdan kaldır</button>` : ""}
         <button class="button button-light" type="button" data-form-download="${escapeHtml(form.id)}">Şablonu indir</button>
-        <button class="button button-light" type="button" data-form-replace="${escapeHtml(form.id)}">Güncelle</button>
+        <button class="button button-light" type="button" data-form-replace="${escapeHtml(form.id)}">Önizle ve güncelle</button>
         <button class="button button-light" type="button" data-form-delete="${escapeHtml(form.id)}">Sil</button>
       </div>`).join("")
     : "<p>Henüz form şablonu yok.</p>";
+  highlightFormSettingsRow();
 }
 
 async function openFormSettings() {
   await loadForms();
-  resetFormSettings();
   renderFormSettings();
+  resetFormSettings();
   el("#form-settings-dialog").showModal();
+  const first = state.formTemplates[0];
+  if (first) editFormTemplate(first);
+}
+
+function editFormTemplate(form) {
+  el("#form-settings-id").value = form.id;
+  el("#form-settings-name").value = form.name;
+  el("#form-settings-category").value = form.category;
+  el("#form-settings-file").value = "";
+  state.formSettingsFile = null;
+  el("#form-settings-editing").textContent = `Güncelleniyor: ${form.name}. Alanları değiştirin veya yeni dosya seçin; önizleme anında yenilenir.`;
+  markFormSettingsClean();
+  highlightFormSettingsRow();
+  document.dispatchEvent(new CustomEvent("vp:form-template-selected", { detail: { id: form.id } }));
+  return previewFormTemplate();
 }
 
 function selectFormOptions() {
@@ -10136,7 +10435,41 @@ function registerFormEvents() {
       if (error.name !== "AbortError") toast(error.message, true);
     } finally { button.disabled = false; }
   });
-  el("#form-settings-reset").addEventListener("click", resetFormSettings);
+  el("#form-settings-reset").addEventListener("click", () => {
+    if (formSettingsDirty() && !window.confirm("Kaydedilmemiş şablon değişikliklerinden vazgeçilsin mi?")) return;
+    resetFormSettings();
+  });
+  el("#form-settings-name").addEventListener("input", () => {
+    clearTimeout(state.formSettingsNameTimer);
+    state.formSettingsNameTimer = setTimeout(previewFormTemplate, 250);
+  });
+  el("#form-settings-category").addEventListener("change", previewFormTemplate);
+  document.querySelectorAll("input[name='form-settings-preview-mode']").forEach((input) =>
+    input.addEventListener("change", previewFormTemplate));
+  el("#form-settings-file").addEventListener("change", async (event) => {
+    const file = event.target.files[0];
+    if (!file) { state.formSettingsFile = null; previewFormTemplate(); return; }
+    if (file.size > 5000000) {
+      event.target.value = "";
+      toast("En fazla 5 MB boyutunda bir şablon seçin.", true);
+      return;
+    }
+    try {
+      state.formSettingsFile = { name: file.name, content: await readFileAsBase64(file) };
+      if (!el("#form-settings-name").value.trim()) el("#form-settings-name").value = file.name.replace(/\.(docx|xlsx)$/i, "");
+      await previewFormTemplate();
+    } catch (error) { toast(error.message, true); }
+  });
+  el("#form-settings-dialog").addEventListener("cancel", (event) => {
+    // Embedded in Ayarlar the workspace asks once before closing; ask here only for the standalone dialog.
+    if (event.currentTarget.classList.contains("settings-embedded")) return;
+    if (formSettingsDirty() && !window.confirm("Kaydedilmemiş şablon değişikliklerinden vazgeçilsin mi?")) event.preventDefault();
+  });
+  el("#form-settings-dialog").querySelector("[data-close-dialog]").addEventListener("click", (event) => {
+    if (formSettingsDirty() && !window.confirm("Kaydedilmemiş şablon değişikliklerinden vazgeçilsin mi?")) {
+      event.stopImmediatePropagation();
+    }
+  }, { capture: true });
   el("#form-settings-list").addEventListener("click", async (event) => {
     const edit = event.target.closest("[data-form-replace]");
     const remove = event.target.closest("[data-form-delete]");
@@ -10153,15 +10486,15 @@ function registerFormEvents() {
         await request("/api/forms/status", { method: "POST", body: JSON.stringify({ id, status }) });
         await loadForms(); renderFormSettings();
       } else if (edit) {
-        el("#form-settings-id").value = id;
-        el("#form-settings-name").value = form.name;
-        el("#form-settings-category").value = form.category;
-        el("#form-settings-file").value = "";
-        el("#form-settings-file").focus();
+        if (el("#form-settings-id").value !== id && formSettingsDirty()
+          && !window.confirm("Kaydedilmemiş şablon değişikliklerinden vazgeçilsin mi?")) return;
+        await editFormTemplate(form);
+        el("#form-settings-name").focus({ preventScroll: true });
       } else if (remove) {
         if (!window.confirm(`${form.name} şablonu silinsin mi?`)) return;
         await request("/api/forms/delete", { method: "POST", body: JSON.stringify({ id }) });
-        await loadForms(); renderFormSettings(); resetFormSettings();
+        await loadForms(); renderFormSettings();
+        if (el("#form-settings-id").value === id) resetFormSettings();
       } else if (download) {
         const environment = await request("/api/environment");
         if (environment.desktop) {
@@ -10178,23 +10511,31 @@ function registerFormEvents() {
   });
   el("#form-settings-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const file = el("#form-settings-file").files[0];
-    if (!file || file.size > 5000000) { toast("En fazla 5 MB boyutunda bir şablon seçin.", true); return; }
+    const id = el("#form-settings-id").value;
+    if (!state.formSettingsFile && !id) { toast("Yeni şablon için bir Word veya Excel dosyası seçin.", true); return; }
     const button = event.currentTarget.querySelector("button[type='submit']");
     button.disabled = true;
     try {
-      const data = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error("Dosya okunamadı."));
-        reader.readAsDataURL(file);
-      });
-      await request("/api/forms", { method: "POST", body: JSON.stringify({
-        id: el("#form-settings-id").value, name: el("#form-settings-name").value,
+      let { formSettingsFile: file } = state;
+      if (!file) {
+        // Updating name or status only: keep the stored file as it is.
+        const current = state.formTemplates.find((item) => item.id === id);
+        if (!current) throw new Error("Form şablonu bulunamadı.");
+        const blob = await request(`/api/forms/template?id=${encodeURIComponent(id)}`);
+        file = { name: `form.${current.extension}`, content: await readFileAsBase64(blob) };
+      }
+      const result = await request("/api/forms", { method: "POST", body: JSON.stringify({
+        id, name: el("#form-settings-name").value,
         category: el("#form-settings-category").value, filename: file.name,
-        content: data.split(",")[1],
+        content: file.content,
       }) });
-      await loadForms(); renderFormSettings(); resetFormSettings();
+      state.formSettingsFile = null;
+      el("#form-settings-file").value = "";
+      el("#form-settings-id").value = result.id;
+      markFormSettingsClean();
+      await loadForms(); renderFormSettings();
+      const saved = state.formTemplates.find((item) => item.id === result.id);
+      if (saved) await editFormTemplate(saved);
       toast("Form şablonu kaydedildi.");
     } catch (error) { toast(error.message, true); }
     finally { button.disabled = false; }
@@ -10421,14 +10762,14 @@ function registerEvents() {
     }
   });
   el("#open-quick-entry-settings").addEventListener("click", () => {
-    resetQuickEntryForm();
-    state.quickEntryColorDraft = { ...state.workbookSettings.quick_colors };
-    renderQuickEntrySettings();
-    renderTableDisplaySettings();
-    el("#quick-entry-settings-dialog").showModal();
-    installStickyFormActions(el("#quick-entry-settings-dialog"));
+    if (window.pageSettings?.route("quick")) return;
+    openQuickEntrySettings();
   });
   el("#quick-entry-settings-dialog").addEventListener("close", discardQuickEntryColorDraft);
+  document.addEventListener("change", (event) => {
+    const control = event.target.closest?.("[data-schedule-key-entry]");
+    if (control) setQuickEntryScheduleKey(control.dataset.scheduleKeyEntry, control.value, control);
+  });
   el("#quick-entry-form").addEventListener("submit", saveQuickEntry);
   el("#reset-quick-entry-form").addEventListener("click", resetQuickEntryForm);
   el("#custom-quick-entry-list").addEventListener("click", (event) => {

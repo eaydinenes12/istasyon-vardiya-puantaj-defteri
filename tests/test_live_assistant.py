@@ -140,6 +140,7 @@ class LiveAssistantTests(unittest.TestCase):
             ("Vardiya sayfasına geç", "schedule"),
             ("Arşivi göster", "archive"),
             ("Tablo şablonlarını aç", "templates"),
+            ("Tutanakları göster", "templates"),
         ):
             with self.subTest(phrase=phrase), patch.object(
                 live_assistant, "list_models", return_value=["qwen2.5:1.5b"]

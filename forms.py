@@ -12,11 +12,13 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from docx import Document
+from docx.oxml.ns import qn
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table
 from docx.text.paragraph import Paragraph
 from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
 
 
 ROOT = Path(__file__).resolve().parent / "templates" / "forms"
@@ -34,6 +36,14 @@ def initialize(connection):
         extension TEXT NOT NULL, content BLOB NOT NULL,
         status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('draft','active','retired'))
     )""")
+    connection.execute("""CREATE TABLE IF NOT EXISTS form_template_versions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, template_id TEXT NOT NULL,
+        created_at TEXT NOT NULL, source TEXT NOT NULL, actor TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL, category TEXT NOT NULL, extension TEXT NOT NULL, content BLOB NOT NULL
+    )""")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS form_template_versions_template ON form_template_versions(template_id, id)"
+    )
     columns = {row[1] for row in connection.execute("PRAGMA table_info(form_templates)")}
     if "status" not in columns:
         connection.execute(
@@ -123,7 +133,9 @@ def save_template(connection, payload):
         raise ValueError("Form dosyası okunamadı.") from exc
     validate_content(extension, content)
     if template_id:
-        get_template(connection, template_id)
+        before = get_template(connection, template_id)
+        if before["content"] != content or before["extension"] != extension:
+            record_version(connection, before, "upload")
         connection.execute(
             "UPDATE form_templates SET name=?,category=?,extension=?,content=? WHERE id=?",
             (name.strip(), category, extension, content, template_id),
@@ -154,6 +166,442 @@ def set_template_status(connection, template_id, status):
 def delete_template(connection, template_id):
     get_template(connection, template_id)
     connection.execute("DELETE FROM form_templates WHERE id=?", (template_id,))
+    connection.execute("DELETE FROM form_template_versions WHERE template_id=?", (template_id,))
+
+
+# --- Şablon içeriğini düzenleme, sürümler ve fabrika şablonu --------------------
+
+MAX_VERSIONS = 30
+SOURCES = {
+    "upload": "Dosya yüklendi", "edit": "Uygulamada düzenlendi", "office": "Word/Excel'de düzenlendi",
+    "restore": "Önceki sürüme dönüldü", "factory": "Fabrika şablonuna dönüldü",
+}
+ANY_TOKEN = re.compile(r"\{\{\s*([^{}]{0,40}?)\s*\}\}")
+TOKEN_LABELS = {
+    "personel": "Personel adı", "bolum": "Bölüm", "aciklama": "Açıklama", "baslangic": "Başlangıç tarihi",
+    "bitis": "Bitiş tarihi", "aralik": "Tarih aralığı", "donem": "Dönem cümlesi", "tarih": "Düzenleme tarihi",
+    "durum": "Puantaj durumu", "olay_saati": "Olay saati",
+}
+XLSX_EDIT_ROWS, XLSX_EDIT_COLUMNS = 250, 40
+
+
+def _now():
+    from datetime import datetime
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def record_version(connection, row, source, actor=""):
+    """Keep the content that is about to be replaced so it can be restored later."""
+    connection.execute(
+        """INSERT INTO form_template_versions
+           (template_id, created_at, source, actor, name, category, extension, content)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (row["id"], _now(), source if source in SOURCES else "edit", actor or "",
+         row["name"], row["category"], row["extension"], row["content"]),
+    )
+    stale = connection.execute(
+        "SELECT id FROM form_template_versions WHERE template_id=? ORDER BY id DESC LIMIT -1 OFFSET ?",
+        (row["id"], MAX_VERSIONS),
+    ).fetchall()
+    connection.executemany("DELETE FROM form_template_versions WHERE id=?", [(item[0],) for item in stale])
+
+
+def factory_item(template_id):
+    for item in json.loads((ROOT / "manifest.json").read_text(encoding="utf-8")):
+        if item["id"] == template_id:
+            return item
+    return None
+
+
+def list_versions(connection, template_id):
+    row = get_template(connection, template_id)
+    versions = [
+        {"id": item["id"], "created_at": item["created_at"], "source": item["source"],
+         "source_label": SOURCES.get(item["source"], item["source"]), "actor": item["actor"],
+         "name": item["name"], "extension": item["extension"], "size": item["size"]}
+        for item in connection.execute(
+            """SELECT id, created_at, source, actor, name, extension, LENGTH(content) AS size
+               FROM form_template_versions WHERE template_id=? ORDER BY id DESC""", (template_id,))
+    ]
+    factory = factory_item(template_id)
+    factory_same = bool(factory) and (ROOT / factory["file"]).read_bytes() == row["content"]
+    return {"versions": versions, "factory": bool(factory), "factory_current": factory_same}
+
+
+def version_content(connection, template_id, version_id):
+    if version_id == "factory":
+        item = factory_item(template_id)
+        if item is None:
+            raise ValueError("Bu şablonun fabrika sürümü yok; kendi eklediğiniz bir şablon.")
+        return item["extension"], (ROOT / item["file"]).read_bytes()
+    if not isinstance(version_id, int) or isinstance(version_id, bool):
+        raise ValueError("Sürüm seçimi geçersiz.")
+    row = connection.execute(
+        "SELECT extension, content FROM form_template_versions WHERE id=? AND template_id=?",
+        (version_id, template_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Şablon sürümü bulunamadı.")
+    return row["extension"], row["content"]
+
+
+def restore_version(connection, template_id, version_id, actor=""):
+    row = get_template(connection, template_id)
+    extension, content = version_content(connection, template_id, version_id)
+    if content == row["content"] and extension == row["extension"]:
+        raise ValueError("Seçilen sürüm zaten kullanılan şablonla aynı.")
+    record_version(connection, row, "factory" if version_id == "factory" else "restore", actor)
+    connection.execute(
+        "UPDATE form_templates SET extension=?, content=? WHERE id=?", (extension, content, template_id)
+    )
+
+
+def replace_content(connection, template_id, extension, content, source, actor=""):
+    row = get_template(connection, template_id)
+    if extension != row["extension"]:
+        raise ValueError(f"Bu şablon .{row['extension']} biçiminde; aynı biçimde kaydedin.")
+    validate_content(extension, content)
+    if content == row["content"]:
+        raise ValueError("Şablonda değişiklik yok.")
+    record_version(connection, row, source, actor)
+    connection.execute("UPDATE form_templates SET content=? WHERE id=?", (content, template_id))
+
+
+def _text_of(content, extension):
+    template = {"extension": extension, "content": content}
+    if extension == "docx":
+        doc = Document(BytesIO(content))
+        parts = [paragraph.text for paragraph in _paragraphs(doc)]
+        for section in doc.sections:
+            for part in (section.header, section.footer):
+                parts.extend(paragraph.text for paragraph in _paragraphs(part))
+        return "\n".join(parts)
+    workbook = load_workbook(BytesIO(template["content"]))
+    return "\n".join(str(cell.value) for sheet in workbook for row in sheet for cell in row
+                     if isinstance(cell.value, str))
+
+
+def field_warnings(before_content, after_content, extension):
+    """Fields removed relative to the previous content and unknown {{...}} names are reported."""
+    before = {match.group(1) or "olay_saati" for match in TOKEN_PATTERN.finditer(_text_of(before_content, extension))}
+    after_text = _text_of(after_content, extension)
+    after = {match.group(1) or "olay_saati" for match in TOKEN_PATTERN.finditer(after_text)}
+    warnings = []
+    missing = sorted(before - after)
+    if missing:
+        warnings.append("Şu alanlar artık şablonda yok, belgeye yazılmayacak: "
+                        + ", ".join(f"{{{{{token}}}}} ({TOKEN_LABELS[token]})" for token in missing))
+    unknown = sorted({match.group(1).strip() for match in ANY_TOKEN.finditer(after_text)
+                      if match.group(1).strip() not in TOKEN_LABELS})
+    if unknown:
+        warnings.append("Tanınmayan alan adı, belgeye olduğu gibi yazılır: "
+                        + ", ".join(f"{{{{{token}}}}}" for token in unknown))
+    return warnings
+
+
+def _unsupported_parts(content):
+    with ZipFile(BytesIO(content)) as archive:
+        names = archive.namelist()
+    return [name for name in names if re.search(r"(drawings|charts|media|embeddings|vmlDrawing|pivot)", name)]
+
+
+def _run_has_object(run):
+    return bool(run._r.xpath(".//w:drawing|.//w:pict|.//w:fldChar|.//w:instrText|.//w:object"))
+
+
+def _set_paragraph_text(paragraph, text):
+    """Replace only the changed middle part so that the formatting of untouched runs survives."""
+    runs = [run for run in paragraph.runs]
+    old = "".join(run.text for run in runs)
+    if old == text:
+        return
+    if not runs:
+        paragraph.add_run(text)
+        return
+    prefix = 0
+    while prefix < min(len(old), len(text)) and old[prefix] == text[prefix]:
+        prefix += 1
+    suffix = 0
+    while (suffix < min(len(old), len(text)) - prefix
+           and old[len(old) - 1 - suffix] == text[len(text) - 1 - suffix]):
+        suffix += 1
+    start, end, middle = prefix, len(old) - suffix, text[prefix:len(text) - suffix]
+    cursor, placed = 0, False
+    spans = []
+    for run in runs:
+        spans.append((run, cursor, cursor + len(run.text)))
+        cursor += len(run.text)
+    if start == end:
+        # Insertion: continue the formatting of the text just before the caret.
+        target = next((item for item in spans if item[1] < start <= item[2]), None) \
+            or next((item for item in spans if item[1] == start), spans[-1])
+        run, run_start, _ = target
+        offset = start - run_start
+        run.text = run.text[:offset] + middle + run.text[offset:]
+        return
+    for run, run_start, run_end in spans:
+        if run_end <= start or run_start >= end:
+            continue
+        before = run.text[:max(0, start - run_start)]
+        after = run.text[max(0, end - run_start):]
+        if not placed:
+            run.text = before + middle + after
+            placed = True
+        else:
+            run.text = before + after
+
+
+def _clone_paragraph_after(paragraph, text):
+    import copy
+    element = copy.deepcopy(paragraph._p)
+    for child in list(element):
+        if child.tag != qn("w:pPr"):
+            element.remove(child)
+    paragraph._p.addnext(element)
+    clone = Paragraph(element, paragraph._parent)
+    style_run = next((run for run in paragraph.runs if run.text), None)
+    run = clone.add_run(text)
+    if style_run is not None and style_run._r.rPr is not None:
+        run._r.insert(0, copy.deepcopy(style_run._r.rPr))
+    return clone
+
+
+def _paragraph_info(paragraph):
+    runs = [run for run in paragraph.runs if run.text.strip()]
+    alignment = paragraph.alignment
+    if alignment is None and paragraph.style is not None:
+        alignment = paragraph.style.paragraph_format.alignment
+    align = {0: "left", 1: "center", 2: "right", 3: "justify"}.get(int(alignment) if alignment is not None else 0, "left")
+    style = paragraph.style.name if paragraph.style is not None else ""
+    return {
+        "text": "".join(run.text for run in paragraph.runs),
+        "bold": bool(runs) and all(run.bold or (run.bold is None and paragraph.style is not None
+                                               and paragraph.style.font.bold) for run in runs),
+        "align": align, "style": style, "heading": style.lower().startswith(("heading", "başlık", "title")),
+        "locked": any(_run_has_object(run) for run in paragraph.runs),
+    }
+
+
+def _docx_targets(doc):
+    """Stable keys for body paragraphs, table cells (merged cells once) and header/footer paragraphs."""
+    targets = {}
+    blocks = []
+    paragraph_index = table_index = 0
+    for block in _iter_blocks(doc):
+        if isinstance(block, Paragraph):
+            key = f"p{paragraph_index}"
+            paragraph_index += 1
+            targets[key] = ("paragraph", block)
+            blocks.append({"key": key, "type": "paragraph", **_paragraph_info(block)})
+        else:
+            rows, seen = [], set()
+            for row_index, row in enumerate(block.rows):
+                cells = []
+                for column_index, cell in enumerate(row.cells):
+                    if id(cell._tc) in seen:
+                        continue
+                    seen.add(id(cell._tc))
+                    key = f"t{table_index}.{row_index}.{column_index}"
+                    targets[key] = ("cell", cell)
+                    span = int(cell._tc.grid_span or 1)
+                    first = cell.paragraphs[0] if cell.paragraphs else None
+                    info = _paragraph_info(first) if first is not None else {"bold": False, "align": "left"}
+                    cells.append({"key": key, "text": "\n".join(p.text for p in cell.paragraphs),
+                                  "span": span, "bold": info["bold"], "align": info["align"],
+                                  "locked": any(_paragraph_info(p)["locked"] for p in cell.paragraphs)
+                                  or bool(cell.tables)})
+                rows.append(cells)
+            blocks.append({"key": f"t{table_index}", "type": "table", "rows": rows})
+            table_index += 1
+    for section_index, section in enumerate(doc.sections):
+        for kind, part in (("header", section.header), ("footer", section.footer)):
+            if part.is_linked_to_previous:
+                continue
+            for index, paragraph in enumerate(part.paragraphs):
+                key = f"{kind[0]}{section_index}.{index}"
+                targets[key] = ("paragraph", paragraph)
+                blocks.append({"key": key, "type": "paragraph", "area": kind, **_paragraph_info(paragraph)})
+    return blocks, targets
+
+
+def _cell_column_letter(index):
+    return get_column_letter(index)
+
+
+def editor_model(extension, content):
+    validate_content(extension, content)
+    tokens = [{"token": token, "label": label} for token, label in TOKEN_LABELS.items()]
+    if extension == "docx":
+        blocks, _ = _docx_targets(Document(BytesIO(content)))
+        return {"kind": "docx", "blocks": blocks, "fields": tokens}
+    unsupported = _unsupported_parts(content)
+    workbook = load_workbook(BytesIO(content))
+    sheets = []
+    for sheet in workbook:
+        rows = min(max(sheet.max_row, 1), XLSX_EDIT_ROWS)
+        columns = min(max(sheet.max_column, 1), XLSX_EDIT_COLUMNS)
+        covered, merges = set(), []
+        for merged in sheet.merged_cells.ranges:
+            merges.append({"ref": merged.coord, "row": merged.min_row, "col": merged.min_col,
+                           "rowspan": merged.max_row - merged.min_row + 1,
+                           "colspan": merged.max_col - merged.min_col + 1})
+            for row in range(merged.min_row, merged.max_row + 1):
+                for column in range(merged.min_col, merged.max_col + 1):
+                    if (row, column) != (merged.min_row, merged.min_col):
+                        covered.add(f"{get_column_letter(column)}{row}")
+        cells = {}
+        for row in sheet.iter_rows(min_row=1, max_row=rows, max_col=columns):
+            for cell in row:
+                if cell.value is None and cell.coordinate not in covered:
+                    continue
+                if cell.coordinate in covered:
+                    continue
+                value = cell.value
+                if hasattr(value, "isoformat"):
+                    value = value.isoformat()
+                cells[cell.coordinate] = {
+                    "v": "" if value is None else str(value),
+                    "type": "formula" if cell.data_type == "f" else "number" if isinstance(cell.value, (int, float)) else "text",
+                    "bold": bool(cell.font and cell.font.b),
+                    "align": (cell.alignment.horizontal or "") if cell.alignment else "",
+                }
+        widths = []
+        for column in range(1, columns + 1):
+            dimension = sheet.column_dimensions.get(get_column_letter(column))
+            width = dimension.width if dimension is not None and dimension.width else 8.43
+            widths.append(round(min(max(width, 3), 60) * 7 + 5))
+        sheets.append({"name": sheet.title, "rows": rows, "cols": columns, "widths": widths, "merges": merges,
+                       "covered": sorted(covered), "cells": cells, "print_area": sheet.print_area or "",
+                       "truncated": sheet.max_row > rows or sheet.max_column > columns})
+    return {"kind": "xlsx", "sheets": sheets, "fields": tokens,
+            "locked": bool(unsupported),
+            "locked_reason": ("Bu Excel dosyasında resim/grafik gibi öğeler var; bozulmaması için yalnız "
+                              "'Excel'de düzenle' ile değiştirilebilir.") if unsupported else ""}
+
+
+def apply_edits(extension, content, edits):
+    """Return new template bytes; the original content is never modified in place."""
+    validate_content(extension, content)
+    if not isinstance(edits, list) or not edits or len(edits) > 2000:
+        raise ValueError("Düzenleme listesi geçersiz.")
+    output = BytesIO()
+    if extension == "docx":
+        doc = Document(BytesIO(content))
+        _, targets = _docx_targets(doc)
+        resolved = []
+        for edit in edits:
+            if not isinstance(edit, dict) or edit.get("op") not in ("text", "insert_after", "delete", "format"):
+                raise ValueError("Word düzenlemesi geçersiz.")
+            target = targets.get(edit.get("key"))
+            if target is None:
+                raise ValueError("Düzenlenen paragraf veya hücre bulunamadı; şablonu yeniden açın.")
+            text = edit.get("text", "")
+            if not isinstance(text, str) or len(text) > 5000:
+                raise ValueError("Metin en fazla 5000 karakter olabilir.")
+            resolved.append((edit, target))
+        removed = set()
+        tails = {}
+        order = {"text": 0, "format": 0, "insert_after": 1, "delete": 2}
+        resolved.sort(key=lambda pair: order[pair[0]["op"]])
+        for edit, (kind, item) in resolved:
+            op = edit["op"]
+            paragraphs = [item] if kind == "paragraph" else item.paragraphs
+            if any(id(paragraph._p) in removed for paragraph in paragraphs):
+                continue
+            if op == "text":
+                if any(_paragraph_info(paragraph)["locked"] for paragraph in paragraphs):
+                    raise ValueError("Bu bölümde resim veya alan kodu var; Word'de düzenleyin.")
+                lines = edit["text"].split("\n")
+                if kind == "paragraph":
+                    _set_paragraph_text(item, lines[0])
+                    anchor = item
+                    for line in lines[1:]:
+                        anchor = _clone_paragraph_after(anchor, line)
+                    tails[edit["key"]] = anchor
+                else:
+                    existing = list(item.paragraphs)
+                    for index, line in enumerate(lines):
+                        if index < len(existing):
+                            _set_paragraph_text(existing[index], line)
+                        else:
+                            _clone_paragraph_after(item.paragraphs[-1], line)
+                    for extra in existing[len(lines):]:
+                        extra._p.getparent().remove(extra._p)
+            elif op == "insert_after":
+                if kind != "paragraph":
+                    raise ValueError("Yeni paragraf yalnız bir paragrafın altına eklenebilir.")
+                anchor = tails.get(edit["key"], item)
+                for line in edit["text"].split("\n"):
+                    anchor = _clone_paragraph_after(anchor, line)
+                tails[edit["key"]] = anchor
+            elif op == "delete":
+                if kind != "paragraph":
+                    raise ValueError("Tablo hücresi silinemez; metnini boşaltın.")
+                if len(item._p.getparent().findall(qn("w:p"))) <= 1:
+                    raise ValueError("Bölümdeki son paragraf silinemez.")
+                removed.add(id(item._p))
+                item._p.getparent().remove(item._p)
+            else:
+                align = edit.get("align")
+                if align not in (None, "left", "center", "right", "justify") or edit.get("bold") not in (None, True, False):
+                    raise ValueError("Biçim seçimi geçersiz.")
+                for paragraph in paragraphs:
+                    if align:
+                        paragraph.alignment = {"left": 0, "center": 1, "right": 2, "justify": 3}[align]
+                    if edit.get("bold") is not None:
+                        for run in paragraph.runs:
+                            run.bold = edit["bold"]
+        doc.save(output)
+    else:
+        if _unsupported_parts(content):
+            raise ValueError("Bu Excel dosyasında resim/grafik gibi öğeler var; Excel'de düzenleyin.")
+        workbook = load_workbook(BytesIO(content))
+        for edit in edits:
+            if not isinstance(edit, dict) or edit.get("op") not in ("cell", "format"):
+                raise ValueError("Excel düzenlemesi geçersiz.")
+            if edit.get("sheet") not in workbook.sheetnames:
+                raise ValueError("Excel sayfası bulunamadı.")
+            sheet = workbook[edit["sheet"]]
+            reference = edit.get("ref")
+            if not isinstance(reference, str) or not re.fullmatch(r"[A-Z]{1,3}[1-9]\d{0,5}", reference):
+                raise ValueError("Hücre adresi geçersiz.")
+            cell = sheet[reference]
+            if cell.row > XLSX_EDIT_ROWS or cell.column > XLSX_EDIT_COLUMNS:
+                raise ValueError("Hücre düzenleme alanının dışında.")
+            for merged in sheet.merged_cells.ranges:
+                if cell.coordinate in merged and cell.coordinate != merged.start_cell.coordinate:
+                    raise ValueError(f"{reference} birleştirilmiş bir hücrenin parçası; ilk hücresini düzenleyin.")
+            if edit["op"] == "format":
+                from copy import copy as clone
+                if edit.get("bold") not in (None, True, False) or edit.get("align") not in (
+                        None, "", "left", "center", "right"):
+                    raise ValueError("Biçim seçimi geçersiz.")
+                if edit.get("bold") is not None:
+                    font = clone(cell.font)
+                    font.b = edit["bold"]
+                    cell.font = font
+                if edit.get("align") is not None:
+                    alignment = clone(cell.alignment)
+                    alignment.horizontal = edit["align"] or None
+                    cell.alignment = alignment
+                continue
+            value = edit.get("value", "")
+            if not isinstance(value, str) or len(value) > 2000:
+                raise ValueError("Hücre metni en fazla 2000 karakter olabilir.")
+            if value == "":
+                cell.value = None
+            elif isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool) \
+                    and re.fullmatch(r"-?\d+(?:[.,]\d+)?", value.strip()):
+                number = value.strip().replace(",", ".")
+                cell.value = float(number) if "." in number else int(number)
+            else:
+                cell.value = value
+                if not value.startswith("="):
+                    cell.data_type = "s"
+        workbook.save(output)
+    result = output.getvalue()
+    validate_content(extension, result)
+    return result
 
 
 def _replace_paragraph(paragraph, values):
@@ -271,6 +719,24 @@ def generate(template, person, start_text, end_text, category, section="", descr
     return output.getvalue()
 
 
+def template_preview(extension, content, category="G", mode="sample"):
+    """Show a stored or not-yet-saved template without writing anything."""
+    if mode not in ("sample", "fields"):
+        raise ValueError("Önizleme biçimi geçersiz.")
+    if category not in TYPES:
+        raise ValueError("Form türü geçersiz.")
+    validate_content(extension, content)
+    template = {"extension": extension, "content": content, "category": "GENEL"}
+    tokens = sorted(_template_tokens(template))
+    if mode == "sample":
+        today = date.today()
+        content = generate(
+            template, "Örnek Personel", today.isoformat(), date.fromordinal(today.toordinal() + 2).isoformat(),
+            category if category in ("G", "S", "Ü") else "G", "Örnek bölüm", "Örnek açıklama", "08:30",
+        )
+    return {"text": preview(content, extension), "html": preview_layout(content, extension), "tokens": tokens}
+
+
 def preview(content, extension):
     if extension == "docx":
         doc = Document(BytesIO(content))
@@ -370,7 +836,7 @@ def _xlsx_sheet_html(sheet):
                 if (row, column) != (merged.min_row, merged.min_col)
             )
     col_widths = [
-        min(240, max(36, int((sheet.column_dimensions[sheet.cell(1, col).column_letter].width or 8) * 7)))
+        min(240, max(36, int((sheet.column_dimensions[get_column_letter(col)].width or 8) * 7)))
         for col in range(1, max_column + 1)
     ]
     rows = []

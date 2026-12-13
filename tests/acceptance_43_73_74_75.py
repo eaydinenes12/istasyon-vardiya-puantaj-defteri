@@ -459,7 +459,7 @@ def run(folder):
               return result;
             })()""")
             for view, label in (("schedule", "Vardiya:"), ("attendance", "Puantaj:"),
-                                ("archive", "Kayıtlı aylar:"), ("templates", "Tablo şablonları:")):
+                                ("archive", "Kayıtlı aylar:"), ("templates", "Belgeler ve şablonlar:")):
                 if label not in (help_context.get(view) or ""):
                     raise AssertionError(f"Help omitted current view: {help_context!r}")
             if not help_context["progressUnchanged"]:
@@ -984,7 +984,7 @@ def run(folder):
               return result;
             })()""")
             for view, label in (("schedule", "Vardiya:"), ("attendance", "Puantaj:"),
-                                ("archive", "Kayıtlı aylar:"), ("templates", "Tablo şablonları:")):
+                                ("archive", "Kayıtlı aylar:"), ("templates", "Belgeler ve şablonlar:")):
                 if label not in (standard_help.get(view) or ""):
                     raise AssertionError(f"Standard guide omitted current view: {standard_help!r}")
             print("PASS 150/48: standard-mode guide describes all four main views.", flush=True)

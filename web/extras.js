@@ -123,6 +123,9 @@ const extrasContextHelp = {
 
 function extrasDialog(id, title, subtitle = "") {
   let dialog = document.getElementById(id);
+  if (dialog?.open && window.pageSettings?.mayRebuildDialog(dialog) === false) {
+    throw new Error("Bu ayarda kaydedilmemiş değişiklikler var. Önce açık ayar bölümünü tamamlayın.");
+  }
   if (!dialog) {
     dialog = document.createElement("dialog");
     dialog.id = id;
@@ -300,7 +303,7 @@ const APPEARANCE_THEMES = [
   ["rose", "Gül kurusu", "#5a2f3a", "#f7eff0", "#a24c5f"],
   ["graphite", "Grafit", "#262a2e", "#f0f0ef", "#56606a"],
   ["terracotta", "Kiremit", "#6a3524", "#f8f0ea", "#b0532f"],
-  ["mint", "Nane", "#14504c", "#eef7f4", "#1f8a76"],
+  ["mint", "Nane", "#14504c", "#eef7f4", "#1b7a69"],
   ["midnight", "Gece mavisi", "#14213d", "#eef1f8", "#3a5fb0"],
 ];
 const APPEARANCE_ACCENTS = [
@@ -348,7 +351,7 @@ function appearanceFormHtml(prefs = appearancePrefs(), name = "vp") {
   return `<fieldset class="extras-choice theme-grid"><legend>Tema</legend>${themeOptions}</fieldset>
     <fieldset class="extras-choice accent-grid"><legend>Vurgu rengi</legend>${accentOptions}</fieldset>
     <fieldset class="extras-choice"><legend>Yazı boyutu</legend>${plain("size", APPEARANCE_SIZES)}</fieldset>
-    <fieldset class="extras-choice"><legend>Renk ve okunabilirlik</legend>${plain("palette", APPEARANCE_PALETTES)}</fieldset>`;
+    <fieldset class="extras-choice"><legend>Renk ve okunabilirlik</legend>${plain("palette", APPEARANCE_PALETTES)}</fieldset>${workspaceBrand.form}`;
 }
 
 function readAppearanceForm(root, name = "vp") {
@@ -360,6 +363,7 @@ function readAppearanceForm(root, name = "vp") {
 function bindAppearanceForm(root, name = "vp", status = null) {
   const reset = root.querySelector("[data-appearance-reset]");
   const controller = new AbortController();
+  workspaceBrand.bind(root, controller.signal);
   const refresh = () => {
     const current = appearanceCurrent();
     for (const [group, value] of Object.entries(current)) {
@@ -383,7 +387,7 @@ function bindAppearanceForm(root, name = "vp", status = null) {
   return { refresh, controller };
 }
 
-function applyAppearance(prefs) {
+function applyAppearance(prefs, save = true) {
   const themes = APPEARANCE_THEMES.map(([value]) => value);
   const theme = themes.includes(prefs.theme) ? prefs.theme : "light";
   document.documentElement.dataset.theme = theme;
@@ -395,9 +399,10 @@ function applyAppearance(prefs) {
   document.documentElement.classList.toggle("palette-cb", prefs.palette === "colorblind");
   if (prefs.size && prefs.size !== "normal") document.documentElement.dataset.fontSize = prefs.size;
   else delete document.documentElement.dataset.fontSize;
-  localStorage.setItem("vp-appearance", JSON.stringify(prefs));
+  if (save) deviceAppearance.save("vp-appearance", prefs);
   document.dispatchEvent(new CustomEvent("vp-appearance-changed", { detail: { ...prefs } }));
 }
+document.addEventListener("vp-device-appearance-ready", () => applyAppearance(appearanceCurrent(), false));
 
 function openAppearance() {
   const dialog = extrasDialog("appearance-dialog", "Görünüm ve renkler", "Seçtiğiniz anda uygulanır; tercih bu bilgisayarda saklanır.");
@@ -458,6 +463,8 @@ async function openDashboard() {
     <section class="dashboard-card"><h3>Dönem uyarıları <b>${(counts.error || 0) + (counts.warning || 0)}</b></h3>${list(data.check.items,
       (item) => `<li class="severity-${escapeHtml(item.severity)}"><span>${escapeHtml(item.name)}</span><small>${escapeHtml(item.message)}</small></li>`,
       "Hata veya uyarı yok.")}</section>
+    <section class="dashboard-card"><h3>Onay bekleyen talepler <b>${data.pending}</b></h3>
+      <p class="archive-empty">${data.pending ? "Personel talepleri ekranında incelenmeyi bekliyor." : "İncelenmeyi bekleyen personel talebi yok."}</p></section>
     <section class="dashboard-card dashboard-facts"><h3>Durum</h3><dl>
       <dt>Gün türü</dt><dd>${escapeHtml(category[data.category] || data.category)}</dd>
       <dt>Etkin personel</dt><dd>${data.people.active}</dd>
@@ -873,10 +880,52 @@ function openSearch() {
 
 /* ---------- Personel kartı ---------- */
 
-async function openEmployeeCard(employeeId = "") {
-  const dialog = extrasDialog("employee-card-dialog", "Personel kartı", "İşe giriş tarihi yıllık izin hakkını hesaplar.");
+function employeeCardCanDiscard(dialog) {
+  if (dialog?.dataset.cardSaving === "true") {
+    toast("Personel kaydı tamamlanınca devam edin.", true);
+    return false;
+  }
+  if (dialog?.dataset.cardDirty !== "true") return true;
+  if (!confirm("Personel formunda kaydedilmemiş bilgiler var. Bu bilgilerden vazgeçilsin mi?")) return false;
+  dialog.dataset.cardDirty = "false";
+  return true;
+}
+
+function bindEmployeeCardGuard(dialog) {
+  if (dialog.dataset.draftGuard) return;
+  dialog.dataset.draftGuard = "personnel";
+  const markDirty = (event) => {
+    if (event.target.closest("#card-form")) dialog.dataset.cardDirty = "true";
+  };
+  dialog.addEventListener("input", markDirty);
+  dialog.addEventListener("change", markDirty);
+  dialog.addEventListener("click", (event) => {
+    if (event.target.closest("[data-extras-close]") && !employeeCardCanDiscard(dialog)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  dialog.addEventListener("cancel", (event) => {
+    if (!employeeCardCanDiscard(dialog)) event.preventDefault();
+  });
+  window.addEventListener("beforeunload", (event) => {
+    if (dialog.open && dialog.dataset.cardDirty === "true") {
+      event.preventDefault();
+      event.returnValue = "";
+    }
+  });
+}
+
+async function openEmployeeCard(employeeId = "", { create = false } = {}) {
+  if (!employeeCardCanDiscard(document.getElementById("employee-card-dialog"))) return;
+  if (create && !accessCanAdmin()) throw new Error("Personel eklemek için yönetici yetkisi gereklidir.");
+  const dialog = extrasDialog("employee-card-dialog", create ? "Ayrıntılı personel ekle" : "Personel kartı",
+    create ? "Ad ve kart bilgileri birlikte kaydedilir. Hızlı ekleme seçeneği Personel sayfasında kalır."
+      : "Kimlik, görev ve çalışma bilgilerini tek yerden düzenleyin.");
+  bindEmployeeCardGuard(dialog);
+  dialog.dataset.cardDirty = "false";
   const body = dialog.querySelector(".extras-body");
-  body.innerHTML = `<label class="extras-search"><span>Personel</span><select id="card-person"><option value="">Seçin</option>${extrasPeopleOptions(employeeId)}</select></label>
+  body.innerHTML = `<label class="extras-search" ${create ? "hidden" : ""}><span>Personel</span><select id="card-person"><option value="">Seçin</option>${extrasPeopleOptions(employeeId)}</select></label>
     <div id="card-content"></div>`;
   const select = body.querySelector("#card-person");
   const content = body.querySelector("#card-content");
@@ -884,22 +933,39 @@ async function openEmployeeCard(employeeId = "") {
   const load = async () => {
     const sequence = ++loadSequence;
     const personId = Number(select.value);
-    if (!select.value) { content.innerHTML = '<p class="archive-empty">Kartını görmek için personel seçin.</p>'; return; }
+    if (!create && !select.value) { content.innerHTML = '<p class="archive-empty">Kartını görmek için personel seçin.</p>'; return; }
     content.innerHTML = '<p role="status">Personel kartı yükleniyor…</p>';
-    if (!Number.isSafeInteger(personId) || personId < 1) {
+    if (!create && (!Number.isSafeInteger(personId) || personId < 1)) {
       content.textContent = "Personel kimliği güvenle okunamadı.";
       throw new Error("Personel kimliği güvenle okunamadı.");
     }
     let data;
     try {
-      data = await request(`/api/employee-profile?employee_id=${personId}`);
+      data = await request(create ? "/api/employee-profile/options" : `/api/employee-profile?employee_id=${personId}`);
     } catch (error) {
       if (sequence !== loadSequence || Number(select.value) !== personId) return;
       content.textContent = "Personel kartı yüklenemedi.";
       throw error;
     }
     if (sequence !== loadSequence || Number(select.value) !== personId) return;
+    data = { months: [], swaps: [], history: [], ...data };
+    dialog.dataset.cardPerson = select.value;
     const profile = data.profile;
+    const options = data.options || {};
+    const suggestions = (field, values, multiple = false) => `<div class="person-editor-choice">
+      <select data-profile-pick="${field}" ${multiple ? 'data-multiple="true"' : ""}
+        aria-label="${{ title: "Kayıtlı görevlerden seç", home_section: "Kayıtlı bölümlerden seç",
+          skills: "Kayıtlı yetkinlik ekle", experienced_skills: "Kayıtlı deneyimli görev ekle",
+          training_skills: "Kayıtlı eğitim görevi ekle" }[field]}">
+        <option value="">${multiple ? "Kayıtlı seçeneklerden ekle" : "Kayıtlı seçeneklerden seç"}</option>
+        ${(values || []).map((value) => `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("")}
+      </select>
+      <input name="${field}" maxlength="${multiple ? 400 : 80}"
+        aria-label="${{ title: "Pozisyon / görev", home_section: "Asıl bölüm", skills: "Yetkinlikler",
+          experienced_skills: "Deneyimli olduğu görevler", training_skills: "Eşlik etmesi gereken görevler" }[field]} — özel değer"
+        placeholder="${multiple ? "Birden çok değer için virgül kullanın" : "Seçin veya kendiniz yazın"}"
+        value="${escapeHtml(multiple ? (profile[field] || []).join(", ") : profile[field] || "")}">
+    </div>`;
     const balance = data.balance;
     const entitlement = balance?.entitlement;
     const datedProfileChanges = [
@@ -915,8 +981,18 @@ async function openEmployeeCard(employeeId = "") {
       })),
     ].sort((a, b) => a.date.localeCompare(b.date) || a.kind.localeCompare(b.kind));
     let weeklyHoursHistory = (profile.weekly_hours_history || []).map((item) => ({ ...item }));
-    content.innerHTML = `<form id="card-form" class="forms-fields">
-      <label>Pozisyon / görev <input name="title" maxlength="80" value="${escapeHtml(profile.title)}"></label>
+    content.innerHTML = `<form id="card-form" class="person-editor">
+      <nav class="person-editor-nav" aria-label="Personel formu bölümleri">
+        ${[["identity", "Kimlik ve görev"], ["skills", "Yetkinlikler"], ["look", "Not ve görünüm"],
+          ["work", "Çalışma düzeni"], ["availability", "Tercihler"], ["documents", "Belgeler"]]
+          .map(([id, label]) => `<button class="button button-light" type="button" data-card-section="${id}">${label}</button>`).join("")}
+      </nav>
+      <section class="person-editor-section" id="card-part-identity" aria-labelledby="card-identity-title">
+      <h3 id="card-identity-title" tabindex="-1">Kimlik ve görev</h3>
+      <p>Önce temel bilgileri tamamlayın. Kayıtlı görev ve bölümleri seçebilir veya yeni bir değer yazabilirsiniz.</p>
+      <div class="forms-fields">
+      ${create ? '<label class="forms-wide">Ad soyad <input name="person_name" maxlength="80" autocomplete="off" required autofocus></label>' : ""}
+      <div class="person-editor-field"><span>Pozisyon / görev</span>${suggestions("title", options.title)}</div>
       <label>Unvan yürürlük tarihi <input name="title_effective_date" type="date" max="${new Date().toISOString().slice(0, 10)}" value="${new Date().toISOString().slice(0, 10)}"></label>
       <label>Telefon <input name="phone" maxlength="80" inputmode="tel" value="${escapeHtml(profile.phone)}"></label>
       <label>İşe giriş tarihi <input name="hire_date" type="date" value="${escapeHtml(profile.hire_date)}"></label>
@@ -924,11 +1000,15 @@ async function openEmployeeCard(employeeId = "") {
       <label>Sicil no (bordro) <input name="payroll_code" maxlength="80" value="${escapeHtml(profile.payroll_code || "")}"></label>
       <label>Son çalışma günü (dahil) <input name="exit_date" type="date" value="${escapeHtml(profile.exit_date || "")}"></label>
       <label>Aylık brüt ücret (₺) <input name="monthly_wage" type="number" min="0" step="0.01" value="${profile.monthly_wage || ""}"></label>
-      <label>Asıl bölüm <input name="home_section" maxlength="60" list="card-section-list" value="${escapeHtml(profile.home_section || "")}"></label>
-      <datalist id="card-section-list">${[...new Set((state.schedule?.entries || []).map((entry) => entry.section).filter(Boolean))].map((section) => `<option value="${escapeHtml(section)}">`).join("")}</datalist>
-      <label>Yetkinlikler <input name="skills" maxlength="400" placeholder="Kasa, Forklift, İlk yardım" value="${escapeHtml((profile.skills || []).join(", "))}"></label>
-      <label>Deneyimli olduğu görevler <input name="experienced_skills" maxlength="400" placeholder="Yalnız doğrulanmış yetkinlikler" value="${escapeHtml((profile.experienced_skills || []).join(", "))}"></label>
-      <label>Eşlik etmesi gereken görevler <input name="training_skills" maxlength="400" placeholder="Görev bazında eğitim ihtiyacı" value="${escapeHtml((profile.training_skills || []).join(", "))}"></label>
+      <div class="person-editor-field"><span>Asıl bölüm</span>${suggestions("home_section", options.home_section)}</div>
+      </div></section>
+      <section class="person-editor-section" id="card-part-skills" aria-labelledby="card-skills-title">
+      <h3 id="card-skills-title" tabindex="-1">Yetkinlikler ve görev gereklilikleri</h3>
+      <p>Seçim listeleri mevcut kartlardan gelir. Yeni yetkinlikleri serbestçe yazabilirsiniz.</p>
+      <div class="forms-fields">
+      <div class="person-editor-field"><span>Yetkinlikler</span>${suggestions("skills", options.skills, true)}</div>
+      <div class="person-editor-field"><span>Deneyimli olduğu görevler</span>${suggestions("experienced_skills", options.skills, true)}</div>
+      <div class="person-editor-field"><span>Eşlik etmesi gereken görevler</span>${suggestions("training_skills", options.skills, true)}</div>
       <fieldset class="forms-wide special-status"><legend>Bu görev için gerekli kart bilgileri</legend>
         <p class="dialog-help">Yalnız iş için gerekli bölüm, sicil, yetkinlik ve belge alanları kontrol edilir; telefon, doğum tarihi veya ücret zorunlu yapılmaz.</p>
         ${[
@@ -938,6 +1018,9 @@ async function openEmployeeCard(employeeId = "") {
         ].map(([value, label]) => `<label><input type="checkbox" name="duty_required_field" value="${value}"
           ${(profile.duty_required_fields || []).includes(value) ? "checked" : ""}> ${label}</label>`).join("")}
       </fieldset>
+      </div></section>
+      <section class="person-editor-section" id="card-part-look" aria-labelledby="card-look-title">
+      <h3 id="card-look-title" tabindex="-1">Not ve görünüm</h3><div class="forms-fields">
       <label class="forms-wide">Not <input name="notes" maxlength="500" value="${escapeHtml(profile.notes)}"></label>
       <fieldset class="forms-wide special-status person-look"><legend>Fotoğraf ve renk etiketi (yalnız uygulama ekranında görünür)</legend>
         <div class="person-photo-edit">
@@ -949,6 +1032,10 @@ async function openEmployeeCard(employeeId = "") {
           ${PERSON_TAG_COLORS.map(([color, label]) => `<label class="person-color-tag" title="${label}"><input type="radio" name="color_tag" value="${color}" ${(profile.color_tag || "") === color ? "checked" : ""}><span style="${color ? `background:${color}` : ""}">${color ? "" : "Yok"}</span></label>`).join("")}
         </div>
       </fieldset>
+      </div></section>
+      <section class="person-editor-section" id="card-part-work" aria-labelledby="card-work-title">
+      <h3 id="card-work-title" tabindex="-1">Çalışma düzeni</h3>
+      <p>Çalışma türünü, haftalık düzeni ve varsa kişiye özel kuralları belirleyin.</p><div class="forms-fields">
       <fieldset class="forms-wide special-status staff-type-fieldset"><legend>Çalışma türü (puantaj)</legend>
         <label><input type="radio" name="staff_type" value="shift" ${profile.staff_type !== "nonshift" ? "checked" : ""}> Vardiyalı (puantaja vardiya listesinden gelir)</label>
         <label><input type="radio" name="staff_type" value="nonshift" ${profile.staff_type === "nonshift" ? "checked" : ""}> Vardiya dışı (müdür, şoför vb. — sabit haftalık düzenle puantaja eklenir)</label>
@@ -988,6 +1075,10 @@ async function openEmployeeCard(employeeId = "") {
         <label><input type="checkbox" name="break_exempt" ${profile.break_exempt ? "checked" : ""}> Mola düşülmesin</label>
         <small class="forms-wide">Boş bırakılırsa genel kural (Puantaj › Aylık özet › Fazla mesai kuralı) geçerlidir. Örn. yarı zamanlı için 4 saat.</small>
       </fieldset>
+      </div></section>
+      <section class="person-editor-section" id="card-part-availability" aria-labelledby="card-availability-title">
+      <h3 id="card-availability-title" tabindex="-1">Tercihler ve uygunluk</h3>
+      <p>Planlama sırasında dikkate alınacak günleri ve çalışma koşullarını kaydedin.</p><div class="forms-fields">
       <fieldset class="forms-wide special-status"><legend>Tercihler (aykırı vardiya dönem kontrolünde uyarılır)</legend>
         ${PLANNING_CARD_DAYS.map((day, index) => `<label><input type="checkbox" name="pref_day" value="${index}" ${(profile.preferences?.unavailable_weekdays || []).includes(index) ? "checked" : ""}> ${day} çalışamaz</label>`).join("")}
         <label><input type="checkbox" name="pref_no_night" ${profile.preferences?.no_night ? "checked" : ""}> Gece çalışmak istemiyor</label>
@@ -999,17 +1090,26 @@ async function openEmployeeCard(employeeId = "") {
         <div id="availability-ranges"></div>
         <button class="button button-light" type="button" id="availability-range-add">Tarih aralığı ekle</button>
       </fieldset>
-      <fieldset class="forms-wide special-status card-documents"><legend>Belgeler ve geçerlilik tarihleri (süresi yaklaşınca uyarılır)</legend>
-        <div class="card-doc-list" id="card-doc-list"></div>
-        <button class="button button-light" type="button" id="card-doc-add">+ Belge ekle</button>
-        <small class="forms-wide">Örn. sağlık raporu, hijyen eğitimi, forklift ehliyeti. Süresi 30 gün içinde dolanlar Uyarı merkezinde görünür.</small>
-      </fieldset>
       <fieldset class="forms-wide special-status"><legend>Özel durum (gece/mesai kısıtı kontrol edilir)</legend>
         ${Object.entries({ pregnant: "Hamile", nursing: "Emziren", under18: "18 yaş altı", disabled: "Engelli" }).map(([key, label]) =>
           `<label><input type="checkbox" name="special_status" value="${key}" ${(profile.special_status || []).includes(key) ? "checked" : ""}> ${label}</label>`).join("")}
       </fieldset>
-      <div class="forms-wide dialog-footer"><button class="button button-primary" type="submit">Kartı kaydet</button></div>
+      </div></section>
+      <section class="person-editor-section" id="card-part-documents" aria-labelledby="card-documents-title">
+      <h3 id="card-documents-title" tabindex="-1">Belgeler ve geçerlilik</h3>
+      <p>Süresi yaklaşan belgeler Uyarı merkezinde görünür. Yeni belge adları da yazabilirsiniz.</p>
+      <fieldset class="special-status card-documents"><legend>Personel belgeleri</legend>
+        <div class="card-doc-list" id="card-doc-list"></div>
+        <datalist id="card-document-options">${(options.documents || []).map((name) =>
+          `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist>
+        <button class="button button-light" type="button" id="card-doc-add">+ Belge ekle</button>
+      </fieldset></section>
+      <div class="person-editor-save dialog-footer">
+        <p id="card-save-status" role="status" aria-live="polite">${create ? "Henüz kaydedilmedi. Bilgiler tek işlemde eklenecek." : ""}</p>
+        <button class="button button-primary" type="submit">${create ? "Personeli ve bilgilerini ekle" : "Kartı kaydet"}</button>
+      </div>
     </form>
+    <div class="person-editor-summary" ${create ? "hidden" : ""}>
     <dl class="card-facts">
       <dt>Yasal yıllık izin hakkı</dt><dd>${entitlement ? `${entitlement.days} gün <small>(${escapeHtml(entitlement.reason)})</small>` : "İşe giriş tarihi girilmemiş"}</dd>
       <dt>Yıllık izin bakiyesi</dt><dd>${balance?.has_opening ? `${balance.annual_leave_remaining_days} gün (devir ${balance.annual_leave_opening_days}, kullanılan ${balance.annual_leave_used_days})` : "Devir bakiyesi girilmemiş"}</dd>
@@ -1028,7 +1128,34 @@ async function openEmployeeCard(employeeId = "") {
     <details class="card-history"${(data.history || []).length ? "" : " hidden"}><summary>Kart geçmişi (${(data.history || []).length} kayıt)</summary>
       <ul class="extras-list">${(data.history || []).map((item) =>
         `<li><span>${escapeHtml(new Date(item.occurred_at).toLocaleString("tr-TR", { dateStyle: "short", timeStyle: "short" }))} · ${escapeHtml(item.summary)}</span><small>${escapeHtml(item.actor || "")}</small></li>`).join("")}</ul>
-    </details>`;
+    </details></div>`;
+    const cardForm = content.querySelector("#card-form");
+    cardForm.addEventListener("change", (event) => {
+      const picker = event.target.closest("[data-profile-pick]");
+      if (!picker?.value) return;
+      const input = cardForm.elements.namedItem(picker.dataset.profilePick);
+      if (picker.dataset.multiple) {
+        const values = input.value.split(",").map((value) => value.trim()).filter(Boolean);
+        if (!values.some((value) => value.toLocaleLowerCase("tr") === picker.value.toLocaleLowerCase("tr"))) values.push(picker.value);
+        input.value = values.join(", ");
+      } else input.value = picker.value;
+      picker.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    cardForm.addEventListener("click", (event) => {
+      const jump = event.target.closest("[data-card-section]");
+      if (jump) {
+        const heading = content.querySelector(`#card-part-${jump.dataset.cardSection} h3`);
+        const sticky = dialog.querySelector(".dialog-heading");
+        const covered = sticky && getComputedStyle(sticky).position === "sticky" ? sticky.getBoundingClientRect().height : 0;
+        heading.style.scrollMarginTop = `${Math.ceil(covered) + 16}px`;
+        heading.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+        heading.focus({ preventScroll: true });
+      } else if (event.target.closest("#weekly-hours-add, #availability-range-add, #card-doc-add, #card-photo-clear, "
+        + "[data-weekly-hours-remove], [data-availability-remove], [data-doc-remove], [data-doc-renew]")) {
+        dialog.dataset.cardDirty = "true";
+      }
+    });
     let availabilityRanges = (profile.preferences?.unavailable_ranges || []).map((item) => ({ ...item }));
     const weeklyHoursList = content.querySelector("#weekly-hours-history");
     const paintWeeklyHoursHistory = () => {
@@ -1099,9 +1226,10 @@ async function openEmployeeCard(employeeId = "") {
       docList.innerHTML = documents.length ? documents.map((item, index) => {
         const status = !item.expires ? "" : item.expires < today ? "expired" : item.expires <= soon ? "soon" : "";
         return `<div class="card-doc" data-doc-status="${status}">
-          <input data-doc="${index}" data-doc-field="name" maxlength="60" placeholder="Belge adı" aria-label="Belge adı" value="${escapeHtml(item.name || "")}">
-          <input data-doc="${index}" data-doc-field="expires" type="date" aria-label="Geçerlilik bitişi" value="${escapeHtml(item.expires || "")}">
-          <input data-doc="${index}" data-doc-field="note" maxlength="80" placeholder="Açıklama" aria-label="Belge açıklaması" value="${escapeHtml(item.note || "")}">
+          <label>Belge adı<input data-doc="${index}" data-doc-field="name" maxlength="60" list="card-document-options"
+            placeholder="Seçin veya yazın" aria-label="Belge adı" value="${escapeHtml(item.name || "")}"></label>
+          <label>Geçerlilik bitişi<input data-doc="${index}" data-doc-field="expires" type="date" aria-label="Geçerlilik bitişi" value="${escapeHtml(item.expires || "")}"></label>
+          <label>Açıklama<input data-doc="${index}" data-doc-field="note" maxlength="80" aria-label="Belge açıklaması" value="${escapeHtml(item.note || "")}"></label>
           <label>Yenileme aşaması<select data-doc="${index}" data-doc-field="renewal_stage" aria-label="${escapeHtml(item.name || "Belge")} yenileme aşaması">
             ${Object.entries(renewalLabels).map(([value, label]) => `<option value="${value}" ${item.renewal_stage === value ? "selected" : ""}>${label}</option>`).join("")}
           </select></label>
@@ -1192,21 +1320,27 @@ async function openEmployeeCard(employeeId = "") {
     }));
     content.querySelector("#card-form").addEventListener("submit", (event) => {
       event.preventDefault();
-      const form = new FormData(event.currentTarget);
+      if (dialog.dataset.cardSaving === "true") return;
+      const submittedForm = event.currentTarget;
+      const form = new FormData(submittedForm);
+      dialog.dataset.cardSaving = "true";
+      submittedForm.inert = true;
       extrasRun(event.currentTarget.querySelector("button[type='submit']"), async () => {
         if (Number(select.value) !== personId) throw new Error("Personel seçimi değişti; kartı yeniden açın.");
-        await request("/api/employee-profile", {
-          method: "PUT",
-          body: JSON.stringify({
-            employee_id: personId,
-            profile: {
+        const status = content.querySelector("#card-save-status");
+        status.classList.remove("is-error");
+        status.textContent = "Kaydediliyor…";
+        const payload = {
               ...Object.fromEntries([...form.entries()].filter(([key]) => !key.startsWith("pref_") &&
-                !["title_effective_date", "fixed_day", "fixed_exception_enabled", "fixed_exception_start", "fixed_exception_day",
+                !["person_name", "title_effective_date", "fixed_day", "fixed_exception_enabled", "fixed_exception_start", "fixed_exception_day",
                   "daily_limit_hours", "break_exempt", "duty_required_field"].includes(key))),
               title_effective_date: form.get("title_effective_date"),
               fixed_pattern: form.getAll("fixed_day"),
-              fixed_pattern_exceptions: form.has("fixed_exception_enabled") && form.get("fixed_exception_start")
-                ? [{ start_date: form.get("fixed_exception_start"), pattern: form.getAll("fixed_exception_day") }] : [],
+              fixed_pattern_exceptions: [
+                ...(form.has("fixed_exception_enabled") && form.get("fixed_exception_start")
+                  ? [{ start_date: form.get("fixed_exception_start"), pattern: form.getAll("fixed_exception_day") }] : []),
+                ...(profile.fixed_pattern_exceptions || []).slice(1),
+              ],
               duty_required_fields: form.getAll("duty_required_field"),
               daily_limit_hours: Number(String(form.get("daily_limit_hours") || "0").replace(",", ".")) || 0,
               weekly_hours_history: weeklyHoursHistory.map((item) => ({
@@ -1221,16 +1355,52 @@ async function openEmployeeCard(employeeId = "") {
                 no_weekend: form.has("pref_no_weekend"), note: form.get("pref_note") || "",
                 unavailable_ranges: availabilityRanges,
               },
-            },
-          }),
-        });
+        };
+        try {
+          if (create) {
+            let person;
+            let refreshError;
+            try {
+              person = await ttAddPerson(form.get("person_name"), payload);
+            } catch (error) {
+              if (!error.person) throw error;
+              person = error.person;
+              refreshError = error;
+            }
+            create = false;
+            select.add(new Option(person.name, person.id, true, true));
+            select.parentElement.hidden = false;
+            dialog.querySelector("#employee-card-dialog-title").textContent = "Personel kartı";
+            if (refreshError) toast(refreshError.message, true);
+          } else {
+            await request("/api/employee-profile", {
+              method: "PUT", body: JSON.stringify({ employee_id: personId, profile: payload }),
+            });
+          }
+        } catch (error) {
+          status.textContent = error.message;
+          status.classList.add("is-error");
+          throw error;
+        }
+        dialog.dataset.cardDirty = "false";
+        // The record is stored; refreshing the card below must not block leaving it.
+        dialog.dataset.cardSaving = "false";
         toast("Personel kartı kaydedildi.");
         if (typeof gridLoadTags === "function") gridLoadTags();
         await load();
+      }).finally(() => {
+        dialog.dataset.cardSaving = "false";
+        submittedForm.inert = false;
       });
     });
   };
-  select.addEventListener("change", () => load().catch((error) => toast(error.message, true)));
+  select.addEventListener("change", () => {
+    if (!employeeCardCanDiscard(dialog)) {
+      select.value = dialog.dataset.cardPerson || "";
+      return;
+    }
+    load().catch((error) => toast(error.message, true));
+  });
   await load();
   showExtras(dialog);
 }

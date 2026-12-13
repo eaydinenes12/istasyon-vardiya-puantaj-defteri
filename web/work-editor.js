@@ -349,7 +349,9 @@ function renderTableDisplaySettings() {
       <label>Puantaj yakınlaştırması (%)<input name="attendance" type="number" min="25" max="150" value="${display.zoom.attendance}" required></label>
       <div class="dialog-actions"><button class="button button-primary" type="submit">Ekran tercihlerini kaydet</button></div>
     </form>`;
-  container.querySelector("form").onsubmit = async (event) => {
+  const form = container.querySelector("form");
+  form.dataset.baseline = tableDisplaySnapshot(form);
+  form.onsubmit = async (event) => {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
     const button = event.submitter;
@@ -360,6 +362,7 @@ function renderTableDisplaySettings() {
         italic: data.has("italic"), day_width: Number(data.get("day_width")), name_width: Number(data.get("name_width")),
         zoom: { schedule: Number(data.get("schedule")), attendance: Number(data.get("attendance")) },
       } });
+      form.dataset.baseline = tableDisplaySnapshot(form);
       renderSchedule();
       if (state.attendance) renderAttendance();
       toast("Ekran tercihleri kaydedildi; Excel/yazdırma ayarları değişmedi.");
@@ -369,6 +372,15 @@ function renderTableDisplaySettings() {
       button.disabled = false;
     }
   };
+}
+
+function tableDisplaySnapshot(form) {
+  return JSON.stringify([...new FormData(form).entries()]);
+}
+
+function tableDisplayDirty() {
+  const form = document.getElementById("table-display-form");
+  return Boolean(form?.dataset.baseline) && tableDisplaySnapshot(form) !== form.dataset.baseline;
 }
 
 document.addEventListener("ui-settings-changed", () => {

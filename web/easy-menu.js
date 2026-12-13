@@ -8,9 +8,9 @@
   if (!nav || !toolsButton || !toolsMenu || typeof EXTRAS_MENU === "undefined") return;
   const header = document.querySelector(".easy-header-content");
   const brand = document.querySelector(".brand");
-  const VIEWS = ["view:schedule", "view:attendance", "view:archive", "view:templates"];
-  const RING_SIZES = [160, 190, 220, 260, 300, 340];
-  const RING_LABELS = { 160: "Çok küçük", 190: "Küçük", 220: "Kompakt", 260: "Orta", 300: "Geniş", 340: "Büyük" };
+  const VIEWS = ["view:schedule", "view:attendance", "view:archive", "view:templates", "view:settings"];
+  const RING_SIZES = [112, 160, 190, 220, 260, 300, 340, 400];
+  const ringSize = value => Number.isInteger(value) && value >= 112 && value <= 400 ? value : RING_DEFAULT_SIZE;
   const RING_DEFAULT_SIZE = 190;
   const RING_MAX = 12;
   const ID_LIMIT = 140;
@@ -122,7 +122,8 @@
       order: order.length ? order : [...VIEWS],
       hidden: unique(strings(raw.hidden)),
       ring_enabled: raw.ring_enabled !== false,
-      ring_size: RING_SIZES.includes(raw.ring_size) ? raw.ring_size : RING_DEFAULT_SIZE,
+      ring_size: ringSize(raw.ring_size),
+      ring_floating: raw.ring_floating === true,
       ring_items: Array.isArray(raw.ring_items) ? (() => {
         const seen = new Set();
         return raw.ring_items.filter((item) => item === null || typeof item === "string").map((item) => {
@@ -139,8 +140,13 @@
 
   function sanitize(prefs) {
     const order = unique((prefs.order || []).filter(validId));
-    for (const view of VIEWS) if (!order.includes(view)) order.push(view);
-    while (order.length > 100) {
+    for (const view of VIEWS) {
+      if (order.includes(view)) continue;
+      let at = 0;
+      order.forEach((id, index) => { if (!id.startsWith("tool:")) at = index + 1; });
+      order.splice(at, 0, view);
+    }
+    while (order.length > 96 + VIEWS.length) {
       let index = order.length - 1;
       while (index >= 0 && VIEWS.includes(order[index])) index -= 1;
       order.splice(index, 1);
@@ -149,7 +155,8 @@
       order,
       hidden: unique((prefs.hidden || []).filter((id) => validId(id) && !id.startsWith("tool:"))),
       ring_enabled: prefs.ring_enabled !== false,
-      ring_size: RING_SIZES.includes(prefs.ring_size) ? prefs.ring_size : RING_DEFAULT_SIZE,
+      ring_size: ringSize(prefs.ring_size),
+      ...(prefs.ring_floating ? {ring_floating: true} : {}),
       ring_items: Array.isArray(prefs.ring_items) ? (() => {
         const seen = new Set();
         return prefs.ring_items.slice(0, RING_MAX).map((id) => {
@@ -200,6 +207,7 @@
 
   async function runItem(id) {
     try {
+      if (catalog.get(id)?.kind === "collection") return window.stripMenus?.openGroup("top", id, created.get(id));
       const api = hubsApi();
       if (api?.run) return await api.run(id);
       const item = catalog.get(id);
@@ -347,6 +355,11 @@
 
   function applyPreferences() {
     scanTools();
+    const layout = state.uiSettings?.strip_layouts?.top;
+    for (const [id, item] of catalog) if (item.kind === "collection" && !layout?.groups?.[id]) catalog.delete(id);
+    for (const id of Object.keys(layout?.groups || {})) {
+      register(id, {kind:"collection", label:layout.names[id], short:layout.names[id], category:"Özel başlıklar", icon:"grid"});
+    }
     const prefs = preferences();
     const order = effectiveOrder(prefs);
     const hidden = new Set(prefs.hidden);
@@ -360,7 +373,9 @@
         node = createNode(item);
         created.set(id, node);
       }
-      if (item.kind === "view") setContent(node, item);
+      setContent(node, item);
+      const alias = layout?.names?.[id];
+      if (alias) { node.querySelector(".easy-tab-label").textContent = alias; node.setAttribute("aria-label", alias); }
       node.hidden = item.kind !== "tool" && hidden.has(id);
       if (item.kind === "tool") node.disabled = Boolean(item.node?.disabled);
       node.draggable = ready && !busy;
@@ -537,9 +552,8 @@
     });
   }
 
-  // Shortcut buttons shrink with the ring (28 px at the smallest size, 44 px from "Geniş"); touch screens keep 44 px.
   function ringItemSize(size) {
-    const scaled = Math.round(Math.min(44, Math.max(28, 28 + (size - RING_SIZES[0]) * 0.12)));
+    const scaled = Math.round(Math.min(44, Math.max(20, 28 + (size - 160) * 0.17)));
     const coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
     return coarse ? 44 : scaled;
   }
@@ -547,7 +561,7 @@
   function ringGeometry(count, size, limit = Infinity) {
     const item = ringItemSize(size);
     const edge = item + 8;
-    let radius = Math.max((size - edge) / 2, (Math.max(count, 1) * (item + 4)) / (2 * Math.PI));
+    let radius = Math.max((size - edge) / 2, (item + 1) / (2 * Math.sin(Math.PI / Math.max(count, 3))));
     let diameter = 2 * radius + edge;
     if (diameter > limit) {
       diameter = Math.max(limit, RING_SIZES[0]);
@@ -569,13 +583,82 @@
   ring.hidden = true;
   ring.innerHTML = `<div class="easy-ring-wheel" role="none">
       <span class="easy-ring-disc" aria-hidden="true"></span>
-      <p class="easy-ring-caption" aria-hidden="true">Kısayollar</p>
-    </div>
-    <div class="easy-ring-actions" role="group" aria-label="Halka işlemleri"></div>`;
+      <button type="button" class="easy-ring-core" role="menuitem" aria-expanded="false" aria-label="Halka işlemleri"><span class="easy-ring-caption">Kısayollar</span></button>
+      <div class="easy-ring-actions" role="group" aria-label="Halka işlemleri" hidden></div>
+    </div>`;
   document.body.append(ring);
   const wheel = ring.querySelector(".easy-ring-wheel");
   const caption = ring.querySelector(".easy-ring-caption");
   const ringActions = ring.querySelector(".easy-ring-actions");
+  const core = ring.querySelector(".easy-ring-core");
+  const floater = button("", () => {}, "easy-ring-floater");
+  floater.hidden = true;
+  floater.innerHTML = svg("grid");
+  floater.setAttribute("aria-label", "Yüzen kısayol halkasını aç");
+  floater.setAttribute("aria-haspopup", "menu");
+  floater.setAttribute("aria-controls", ring.id);
+  floater.title = "Halkayı aç · Konumunu değiştirmek için sürükle";
+  document.body.append(floater);
+  let origin = brand, drag = null, suppressClick = false;
+  const floatKey = "vp-ring-position-v1";
+  let position = {x: 1, y: .45};
+  function readPosition() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(floatKey));
+      if (stored && [stored.x, stored.y].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) position = stored;
+    } catch (error) { console.warn("Halka konumu okunamadı:", error); }
+  }
+  readPosition();
+  document.addEventListener("vp-device-appearance-ready", () => { if (!drag) { readPosition(); syncFloat(); } });
+  const clamp = (n, low, high) => Math.max(low, Math.min(n, high));
+  const zoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+  function placeFloat() {
+    const z = zoom();
+    const w = Math.max(0, innerWidth / z - floater.offsetWidth - 16), h = Math.max(0, innerHeight / z - floater.offsetHeight - 16);
+    floater.style.left = `${8 + position.x * w}px`;
+    floater.style.top = `${8 + position.y * h}px`;
+    return {w, h, z};
+  }
+  function syncFloat() {
+    const p = preferences();
+    floater.hidden = !p.ring_enabled || !p.ring_floating;
+    if (!floater.hidden) placeFloat();
+  }
+  floater.addEventListener("pointerdown", e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    suppressClick = false;
+    const rect = floater.getBoundingClientRect();
+    drag = {id:e.pointerId, x:e.clientX, y:e.clientY, dx:e.clientX-rect.left, dy:e.clientY-rect.top, start:position};
+    floater.setPointerCapture(e.pointerId);
+  });
+  floater.addEventListener("pointermove", e => {
+    if (drag?.id !== e.pointerId || (!suppressClick && Math.hypot(e.clientX-drag.x, e.clientY-drag.y)<5)) return;
+    suppressClick = true;
+    const {w,h,z} = placeFloat();
+    position = {x:clamp(((e.clientX-drag.dx)/z-8)/(w || 1),0,1), y:clamp(((e.clientY-drag.dy)/z-8)/(h || 1),0,1)};
+    placeFloat();
+    if (ringOpen) positionRing();
+  });
+  floater.addEventListener("pointerup", e => {
+    if (drag?.id !== e.pointerId) return;
+    drag = null;
+    if (suppressClick) {
+      try { deviceAppearance.save(floatKey, position); }
+      catch (error) { toast(`Halka konumu kaydedilemedi: ${error.message}`, true); }
+    }
+  });
+  floater.addEventListener("pointercancel", () => { if (drag) position = drag.start; drag = null; placeFloat(); });
+  floater.addEventListener("click", e => {
+    if (suppressClick && e.detail) { suppressClick = false; return; }
+    if (ringOpen) closeRing(true); else openRing(floater);
+  });
+  function showActions(show) {
+    ringActions.hidden = !show;
+    wheel.classList.toggle("show-actions", show);
+    core.setAttribute("aria-expanded", String(show));
+    if (show) ringActions.querySelector("button").focus();
+  }
+  core.addEventListener("click", () => showActions(ringActions.hidden));
   let captionText = "Kısayollar";
   for (const [name, text, action] of [
     ["edit", "Düzenle", () => { closeRing(true); openRingEditor(); }],
@@ -584,6 +667,7 @@
   ]) {
     const node = button("", action, "easy-ring-action");
     node.setAttribute("role", "menuitem");
+    node.title = text;
     node.tabIndex = -1;
     node.insertAdjacentHTML("beforeend", svg(name));
     const label = document.createElement("span");
@@ -596,7 +680,7 @@
     const prefs = preferences();
     const ids = ringItems();
     wheel.querySelectorAll(".easy-ring-item").forEach((node) => node.remove());
-    const limit = Math.min(window.innerWidth - 16, window.innerHeight - 72);
+    const limit = Math.min(window.innerWidth / zoom() - 16, window.innerHeight / zoom() - 16);
     const { radius, diameter, item: itemSize } = ringGeometry(RING_MAX, prefs.ring_size, limit);
     ring.style.setProperty("--ring-size", `${Math.round(diameter)}px`);
     ring.style.setProperty("--ring-item", `${itemSize}px`);
@@ -621,37 +705,39 @@
     });
     captionText = ids.some(Boolean) ? "Kısayollar" : "Halka boş — Düzenle ile ekleyin";
     caption.textContent = captionText;
-    ring.classList.toggle("easy-ring-empty", !ids.length);
+    ring.classList.toggle("easy-ring-empty", !ids.some(Boolean));
   }
 
   function positionRing() {
-    const rect = brand?.getBoundingClientRect();
+    const z = zoom();
+    const rect = origin?.getBoundingClientRect();
     const width = ring.offsetWidth;
     const height = ring.offsetHeight;
-    let left = (window.innerWidth - width) / 2;
+    let left = (window.innerWidth / z - width) / 2;
     let top = 64;
     if (rect?.width) {
-      left = rect.left + rect.width / 2 - width / 2;
-      top = rect.bottom + 6;
-      if (top + height > window.innerHeight - 8 && rect.top - height - 6 >= 8) top = rect.top - height - 6;
+      left = (rect.left + rect.width / 2) / z - width / 2;
+      top = rect.bottom / z + 6;
+      if (top + height > window.innerHeight / z - 8 && rect.top / z - height - 6 >= 8) top = rect.top / z - height - 6;
     }
-    left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
-    top = Math.max(8, Math.min(top, window.innerHeight - height - 8));
+    left = clamp(left, 8, window.innerWidth / z - width - 8);
+    top = clamp(top, 8, window.innerHeight / z - height - 8);
     ring.style.left = `${Math.round(left)}px`;
     ring.style.top = `${Math.round(top)}px`;
   }
 
   function ringButtons() {
-    return [...ring.querySelectorAll("button")].filter((node) => !node.disabled && !node.hidden);
+    return [...wheel.querySelectorAll(".easy-ring-item, .easy-ring-core, .easy-ring-action")]
+      .filter(node => !node.disabled && node.getClientRects().length);
   }
 
   function onOutsidePointer(event) {
-    if (ring.contains(event.target) || brand?.contains(event.target)) return;
+    if (ring.contains(event.target) || brand?.contains(event.target) || floater.contains(event.target)) return;
     closeRing(false);
   }
 
   function onOutsideFocus(event) {
-    if (ring.contains(event.target) || event.target === brand) return;
+    if (ring.contains(event.target) || event.target === brand || event.target === floater) return;
     closeRing(false);
   }
 
@@ -661,23 +747,28 @@
     ring.classList.remove("easy-ring-open");
     ring.hidden = true;
     brand?.setAttribute("aria-expanded", "false");
+    floater.setAttribute("aria-expanded", "false");
     document.removeEventListener("pointerdown", onOutsidePointer, true);
     document.removeEventListener("focusin", onOutsideFocus, true);
-    if (restoreFocus) brand?.focus({ preventScroll: true });
+    if (restoreFocus) origin?.focus({ preventScroll: true });
   }
 
-  async function openRing() {
+  async function openRing(anchor = brand) {
     if (!(await ensureReady())) return false;
+    if (!preferences().ring_enabled) { toast(DISABLED_RING_MESSAGE); return false; }
+    origin = anchor;
     closeToolsMenu();
     document.querySelector(".easy-tool-flyout:not([hidden])")?.setAttribute("hidden", "");
     renderRing();
+    showActions(false);
     ring.hidden = false;
     ring.classList.remove("easy-ring-open");
     positionRing();
     ringOpen = true;
     brand?.setAttribute("aria-expanded", "true");
+    floater.setAttribute("aria-expanded", "true");
     requestAnimationFrame(() => { if (ringOpen) ring.classList.add("easy-ring-open"); });
-    ringButtons()[0]?.focus({ preventScroll: true });
+    (wheel.querySelector(".easy-ring-item:not(:disabled)") || core).focus({ preventScroll: true });
     document.addEventListener("pointerdown", onOutsidePointer, true);
     document.addEventListener("focusin", onOutsideFocus, true);
     return true;
@@ -741,6 +832,7 @@
     }
   });
   window.addEventListener("resize", () => {
+    syncFloat();
     if (!ringOpen) return;
     renderRing();
     positionRing();
@@ -824,14 +916,14 @@
   async function resizeRing(delta) {
     if (!(await ensureReady())) return false;
     const prefs = preferences();
-    const next = RING_SIZES[RING_SIZES.indexOf(prefs.ring_size) + Math.sign(Number(delta) || 0)];
+    const next = delta > 0 ? RING_SIZES.find(n => n > prefs.ring_size) : [...RING_SIZES].reverse().find(n => n < prefs.ring_size);
     if (!next) {
       toast(delta > 0 ? "Kısayol halkası zaten en büyük boyutta." : "Kısayol halkası zaten en küçük boyutta.");
       return false;
     }
     const saved = await commit({ ...prefs, ring_size: next });
     if (saved) {
-      toast(`Kısayol halkası boyutu: ${RING_LABELS[next]} (${next} px).`);
+      toast(`Kısayol halkası boyutu: ${next} px.`);
       await openRing();
     }
     return saved;
@@ -848,6 +940,7 @@
   }
 
   async function openRingEditor() {
+    const ringCombo = () => (typeof featureRingCombo === "function" ? featureRingCombo() : "Alt+H");
     if (busy || opening || document.querySelector("#easy-ring-dialog[open]")) return;
     opening = true;
     const trigger = document.activeElement;
@@ -866,6 +959,7 @@
     const prefs = preferences();
     const draft = {
       enabled: prefs.ring_enabled,
+      floating: prefs.ring_floating,
       size: prefs.ring_size,
       items: ringItems(),
       defaults: prefs.ring_items === null,
@@ -879,11 +973,14 @@
         <h3 id="easy-ring-settings-title">Görünüm</h3>
         <label class="easy-ring-check"><input id="easy-ring-enabled" type="checkbox"> Amblem tıklanınca halkayı aç</label>
         <label class="easy-ring-field" for="easy-ring-size">Halka boyutu</label>
-        <select id="easy-ring-size">${RING_SIZES.map((size) =>
-          `<option value="${size}">${RING_LABELS[size]} · ${size} px</option>`).join("")}</select>
+        <input id="easy-ring-size" type="range" min="112" max="400" step="1">
+        <output for="easy-ring-size" id="easy-ring-measure"></output>
+        <label class="easy-ring-check"><input id="easy-ring-floating" type="checkbox"> Sürüklenebilir yüzen düğme</label>
         <div class="easy-ring-preview" aria-hidden="true"><span class="easy-ring-preview-disc"></span></div>
         <p class="easy-ring-note">Kısayollar saat 12 yönünden başlayıp saat yönünde dizilir. Halkayı ok tuşlarıyla
           gezebilir, Esc ile kapatabilirsiniz.</p>
+        <p class="easy-ring-note" data-ring-help>Yüzen düğmeyi sürükleyerek ekranda istediğiniz yere taşıyın; konumu hatırlanır.
+          Halkayı klavyeden <kbd>${escapeHtml(ringCombo())}</kbd> ile açın; tuşu Klavye kısayollarından değiştirebilirsiniz.</p>
       </section>
       <section class="easy-ring-current" aria-labelledby="easy-ring-current-title">
         <h3 id="easy-ring-current-title">Halkadaki kısayollar <span class="easy-ring-count"></span></h3>
@@ -901,6 +998,9 @@
     <p class="easy-menu-status easy-ring-status" role="status" aria-live="polite"></p>`;
     const enabled = body.querySelector("#easy-ring-enabled");
     const size = body.querySelector("#easy-ring-size");
+    const floating = body.querySelector("#easy-ring-floating");
+    floating.checked = draft.floating;
+    floating.addEventListener("change", () => { draft.floating = floating.checked; });
     const preview = body.querySelector(".easy-ring-preview");
     const list = body.querySelector(".easy-ring-order");
     const count = body.querySelector(".easy-ring-count");
@@ -916,6 +1016,8 @@
       preview.querySelectorAll(".easy-ring-preview-item").forEach((node) => node.remove());
       const scale = 0.5;
       const { radius, diameter, item } = ringGeometry(RING_MAX, draft.size);
+      body.querySelector("#easy-ring-measure").textContent = `${draft.size} px` +
+        (diameter > draft.size + 1 ? ` · Dokunma hedefleriyle ${Math.round(diameter)} px` : "");
       preview.style.setProperty("--preview-size", `${Math.round(diameter * scale)}px`);
       preview.style.setProperty("--preview-item", `${Math.max(14, Math.round(item * scale))}px`);
       draft.items.forEach((id, index) => {
@@ -1033,7 +1135,7 @@
       body.querySelector(".easy-ring-no-results").hidden = visible > 0;
     });
     enabled.addEventListener("change", () => { draft.enabled = enabled.checked; renderPreview(); });
-    size.addEventListener("change", () => { draft.size = Number(size.value); renderPreview(); });
+    size.addEventListener("input", () => { draft.size = Number(size.value); renderPreview(); });
     enableDragging(list, "li[data-menu-id]", false, () => draft.items, (items) => {
       draft.items = items;
       changed();
@@ -1060,6 +1162,7 @@
     }, "button button-light");
     const reset = button("Varsayılana dön", () => {
       draft.enabled = true;
+      draft.floating = floating.checked = false;
       draft.size = RING_DEFAULT_SIZE;
       draft.items = defaultRing();
       draft.defaults = true;
@@ -1074,6 +1177,7 @@
         const saved = await commit({
           ...preferences(),
           ring_enabled: draft.enabled,
+          ring_floating: draft.floating,
           ring_size: draft.size,
           ring_items: draft.defaults ? null : draft.items.slice(0, RING_MAX),
         });
@@ -1144,7 +1248,11 @@
         <p id="easy-menu-no-results" hidden>Eşleşen araç bulunamadı.</p>
       </section></div></div>
       <p class="easy-menu-status" role="status" aria-live="polite"></p>`;
+    const savedDraft = JSON.stringify(draft);
     const ringLink = button("Kısayol halkasını düzenle…", () => {
+      if (window.pageSettings?.openTool(dialog, "ring")) return;
+      if (busy || (JSON.stringify(draft) !== savedDraft
+        && !window.confirm("Kaydedilmemiş menü değişikliklerinden vazgeçilsin mi?"))) return;
       dialog.close();
       setTimeout(openRingEditor);
     }, "button button-light");
@@ -1352,6 +1460,7 @@
   document.addEventListener("ui-settings-changed", () => {
     ready = true;
     applyPreferences();
+    syncFloat();
     if (ringOpen) {
       renderRing();
       positionRing();
@@ -1359,8 +1468,12 @@
     }
   });
   applyPreferences();
+  syncFloat();
 
   window.easyMenu = {
+    stripItems: () => [...catalog.values()].map(item => ({id:item.id, name:itemLabel(item), disabled:Boolean(item.node?.disabled)})),
+    runItem,
+    topOrder: () => withUnknown(effectiveOrder()),
     setPinned: async (id, pinned) => {
       scanTools();
       if (!String(id).startsWith("tool:") || !catalog.has(id)) throw new Error("Sabitlenecek araç bulunamadı.");
@@ -1370,6 +1483,7 @@
       return commit({ ...prefs, order });
     },
     openRing,
+    toggleOpen: () => ringOpen ? closeRing(true) : openRing(floater.hidden ? brand : floater),
     closeRing: () => closeRing(false),
     openRingEditor,
     toggleRing,

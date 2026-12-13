@@ -215,6 +215,96 @@ class DesktopWorkRulesBrowserTests(unittest.TestCase):
         self.save_schedule()
         self.assertFalse(self.errors, self.errors)
 
+    def press_turkish_key(self, char):
+        # Playwright's keyboard has no "ç" key; send the trusted key events a Turkish-Q keyboard produces.
+        session = self.page.context.new_cdp_session(self.page)
+        base = {"key": char, "code": "Period", "windowsVirtualKeyCode": 190, "nativeVirtualKeyCode": 190}
+        session.send("Input.dispatchKeyEvent", {"type": "keyDown", "text": char, "unmodifiedText": char, **base})
+        session.send("Input.dispatchKeyEvent", {"type": "keyUp", **base})
+        session.detach()
+
+    def test_schedule_letter_keys_are_assigned_apart_from_attendance_codes(self):
+        first, _ = self.seed()
+        self.page.locator('[data-page-settings="schedule"]').click()
+        key_select = self.page.locator('#schedule-view .settings-tool-slot #quick-entry-key-editor [data-schedule-key-entry="work-0700"]')
+        key_select.wait_for()
+        self.assertEqual(self.page.evaluate("state.view"), "schedule")
+        self.assertEqual(self.page.locator("dialog:modal").count(), 0)
+        self.assertIn("seçim açılır", key_select.locator('option[value=""]').inner_text())
+        self.assertTrue(key_select.locator('option[value="H"]').is_disabled())
+        self.assertIn("Hafta tatili", key_select.locator('option[value="H"]').inner_text())
+        self.page.locator("#quick-entry-label").fill("Taslak giriş")
+        key_select.select_option("Ç")
+        self.page.wait_for_function("quickEntryByKey('work-0700')?.schedule_key === 'Ç'")
+        self.page.wait_for_function("document.querySelector('.settings-status').textContent.includes('kaydedilmemiş başka değişiklik')")
+        self.assertEqual(self.page.locator("#quick-entry-label").input_value(), "Taslak giriş")
+        stored = self.page.evaluate("request('/api/quick-entries').then(result => result.entries)")
+        self.assertEqual(stored, [{"id": "preset-work-0700", "preset": "work-0700", "label": "07:00–15:00", "code": "X",
+                                   "start": "07:00", "end": "15:00", "schedule_key": "Ç"}])
+        self.assertFalse(self.page.evaluate("quickEntryByKey('work-0700').overridden"))
+        late = self.page.locator('#quick-entry-key-editor [data-schedule-key-entry="work-1500"]')
+        self.assertTrue(late.locator('option[value="Ç"]').is_disabled())
+        late.select_option("İ")
+        self.page.wait_for_function("quickEntryByKey('work-1500')?.schedule_key === 'İ'")
+        self.page.locator("[data-settings-close]").click()
+        self.assertEqual(self.page.locator('#quick-entry-options [data-preset-id="work-0700"] kbd.chip-key').text_content(), "Ç")
+
+        # A real click selects the cell; the letter then applies the shift exactly like its palette chip.
+        cell = self.page.locator('td[data-shift-row="browser-person"][data-shift-day="2026-11-18"]')
+        cell.click()
+        self.assertTrue(cell.evaluate("node => document.activeElement === node"))
+        chip = self.page.locator('#cell-quick-entry-options [data-cell-preset="work-0700"]')
+        self.assertEqual(chip.locator("kbd.chip-key").inner_text(), "Ç")
+        self.assertIn("Vardiya tuşu: Ç", chip.get_attribute("title"))
+        self.press_turkish_key("ç")
+        self.page.wait_for_function("state.schedule.entries[0].days['2026-11-18']?.start === '07:00'")
+        self.assertEqual(self.page.evaluate("state.schedule.entries[0].days['2026-11-18'].end"), "15:00")
+        self.assertEqual(self.page.evaluate("state.schedule.entries[0].days['2026-11-18'].kind"), "work")
+        other = self.page.locator('td[data-shift-row="browser-person"][data-shift-day="2026-11-19"]')
+        other.click()
+        self.page.keyboard.press("i")
+        self.page.wait_for_function("state.schedule.entries[0].days['2026-11-19']?.start === '15:00'")
+        rest = self.page.locator('td[data-shift-row="browser-person"][data-shift-day="2026-11-20"]')
+        rest.click()
+        self.page.keyboard.press("h")
+        self.page.wait_for_function("state.schedule.entries[0].days['2026-11-20']?.kind === 'weekly_off'")
+        before = self.page.evaluate("JSON.stringify(state.schedule.entries[0].days['2026-11-16'])")
+        end = self.page.locator('input[data-action="shift-time"][data-day="2026-11-16"][data-field="end"]')
+        end.click()
+        self.press_turkish_key("ç")
+        self.assertEqual(self.page.evaluate("JSON.stringify(state.schedule.entries[0].days['2026-11-16'])"), before)
+        end.fill("18:00")
+        end.press("Tab")
+        self.save_schedule()
+
+        self.page.reload()
+        self.page.wait_for_function("state.schedule && state.people && state.uiSettings")
+        self.page.evaluate("""async () => {
+          state.scheduleMonth = state.attendanceMonth = '2026-11';
+          document.querySelector('#attendance-month').value = '2026-11';
+          await loadSchedule(3);
+        }""")
+        self.assertEqual(self.page.evaluate("state.schedule.entries[0].days['2026-11-18'].start"), "07:00")
+        self.assertEqual(self.page.evaluate("quickEntryByKey('work-0700').schedule_key"), "Ç")
+        self.page.evaluate("ttOpenShiftTypes()")
+        shared = self.page.locator('#shift-types-dialog [data-schedule-key-entry="work-0700"]')
+        self.assertEqual(shared.input_value(), "Ç")
+        shared.select_option("")
+        self.page.wait_for_function("!quickEntryByKey('work-0700').schedule_key")
+        self.assertEqual(self.page.evaluate("request('/api/quick-entries').then(result => result.entries.map(item => item.id))"),
+                         ["preset-work-1500"])
+        self.page.evaluate("document.querySelector('#shift-types-dialog').close()")
+        cell = self.page.locator('td[data-shift-row="browser-person"][data-shift-day="2026-11-21"]')
+        cell.click()
+        self.press_turkish_key("ç")
+        self.assertFalse(self.page.evaluate("Boolean(state.schedule.entries[0].days['2026-11-21']?.kind)"))
+
+        self.page.evaluate("switchView('attendance')")
+        self.page.wait_for_function("state.attendance?.month === '2026-11'")
+        code = self.page.locator(f'input[data-action="attendance-code"][data-person="{first}"][data-day="2026-11-18"]')
+        self.assertEqual(code.input_value(), "X")
+        self.assertFalse(self.errors, self.errors)
+
     def test_screen_and_excel_keep_night_codes_manual_totals_and_past_weeks_identical(self):
         first, _ = self.seed()
         self.page.locator('[data-schedule-overtime="browser-person"]').click()

@@ -186,6 +186,7 @@ function ttScrollTick() {
 /* ---------- Kısayollar ---------- */
 
 const TT_ACTIONS = [
+  { id: "open-ring", label: "Halkayı aç / kapat", combo: "Alt+H", run: () => window.easyMenu?.toggleOpen() },
   { id: "save", label: "Açık tabloyu kaydet", combo: "Ctrl+S", builtin: true,
     run: () => { const kind = ttActiveKind(); const button = kind && el(`#save-${kind}`); if (button && !button.disabled) button.click(); } },
   { id: "search", label: "Hızlı personel arama", combo: "Ctrl+K", builtin: true, run: () => openSearch() },
@@ -200,7 +201,7 @@ const TT_ACTIONS = [
   { id: "personnel", label: "Personel listesi", combo: "Ctrl+Shift+P", run: () => ttOpenPersonnel() },
   { id: "hide-empty", label: "Boş satırları gizle / göster", combo: "Ctrl+Shift+E", run: () => ttToggleHideEmpty() },
   { id: "density", label: "Sıkı / rahat görünüm", combo: "Ctrl+Shift+D", run: () => ttToggleDensity() },
-  { id: "shift-types", label: "Vardiya türleri ve renkleri", combo: "Ctrl+Shift+T", run: () => ttOpenShiftTypes() },
+  { id: "shift-types", label: "Vardiya türleri ve renkleri", combo: "Ctrl+Shift+T", run: () => ttOpenSetting("shifts", ttOpenShiftTypes) },
   { id: "quick-entries", label: "Hızlı giriş ayarları", combo: "Ctrl+Shift+Q", run: () => el("#open-quick-entry-settings")?.click() },
   { id: "tips", label: "İpuçlarını aç / kapat", combo: "Ctrl+Shift+H", run: () => ttToggleTips() },
   { id: "templates", label: "Şablon kitaplığı", combo: "Ctrl+Shift+L", run: () => ttOpenLibrary() },
@@ -211,6 +212,7 @@ const TT_FIXED_SHORTCUTS = [
   ["Ctrl + C / Ctrl + V", "Seçili vardiya hücresini kopyala / yapıştır"],
   ["Delete", "Seçili hücreleri temizler"],
   ["1 – 9", "Seçili hücrelere sıradaki hızlı girişi uygular"],
+  ["Vardiya tuşu (ör. Ç)", "Vardiya tablosunda seçili hücreye o harfe atanan girişi uygular; harf Hızlı giriş ayarlarında seçilir"],
   ["X, H, S, R, Ü, G", "Puantajda kodu doğrudan yazar"],
   ["Ok tuşları / Shift + ok", "Hücreler arasında dolaşır / seçimi genişletir"],
   ["Shift + tıklama", "Aralık seçer"],
@@ -390,7 +392,7 @@ function ttRecordShortcut(dialog, row) {
 
 const TT_TIPS = [
   { id: "schedule-drag", view: "schedule", text: "Fareyle sürükleyerek birden çok hücre seçin; 1–9 tuşlarıyla hızlı girişi hepsine birden uygulayın. Kenara yaklaşınca tablo kendiliğinden kayar." },
-  { id: "schedule-24", view: "schedule", text: "Saatleri 0700, 7 veya 7:30 diye yazabilirsiniz. Seçili hücrede H: Haftalık tatil, S: Yıllık izin, R: Rapor, Ü: Ücretsiz izin. Ad, saat ve not yazarken harf kısayolları çalışmaz." },
+  { id: "schedule-24", view: "schedule", text: "Saatleri 0700, 7 veya 7:30 diye yazabilirsiniz. Seçili hücrede harfe basınca Hızlı giriş ayarlarında o harfe atanan vardiya gelir; tuşu olmayan girişlerde H: Haftalık tatil, S: Yıllık izin, R: Rapor, Ü: Ücretsiz izin çalışır. Ad, saat ve not yazarken harf kısayolları çalışmaz." },
   { id: "schedule-empty", view: "schedule", text: "Boş satırlar gizli; bölümün son boş satırına ad seçtiğinizde yeni satır kendiliğinden açılır (Ctrl+Shift+E)." },
   { id: "schedule-zoom", view: "schedule", text: "Ctrl + fare tekerleğiyle tabloyu büyütüp küçültebilirsiniz. Ctrl+0 ölçeği sıfırlar." },
   { id: "attendance-codes", view: "attendance", text: "Puantaj hücresine X, H, S, R, Ü veya G yazarak kodu doğrudan girin; ok tuşlarıyla ilerleyin." },
@@ -414,6 +416,7 @@ function ttShowTip(view) {
   const box = document.createElement("aside");
   box.id = "tt-tip";
   box.className = "tt-tip";
+  box.dataset.view = view;
   box.setAttribute("role", "note");
   box.innerHTML = `<b>İpucu</b><p>${escapeHtml(tip.text)}</p><div>
     <button class="button button-light" type="button" data-tip="ok">Anladım</button>
@@ -482,11 +485,16 @@ function ttOpenShiftTypes() {
     <label>Yarım gün sayılan en uzun süre <input type="number" min="0" max="12" step="0.5" value="${Number(settings.half_day_max_hours ?? 5)}" data-half-day> saat</label>
     <label class="compact-toggle"><input type="checkbox" data-auto-color${settings.auto_type_color !== false ? " checked" : ""}> Saat girilince hücreyi türün rengine boya</label>
     <p class="dialog-help">Başlangıç saati aralığa düşen vardiya o türü alır (gece aralığı gece yarısını geçebilir). Mesai, dönem ve personel kurallarına göre hesaplanır. Kayıtlı vardiyalar tanım veya renk değişince yeniden yazılmaz.</p>
-    <div class="dialog-actions"><button class="button button-primary" type="submit">Kaydet</button></div></form>`;
+    <div class="dialog-actions"><button class="button button-primary" type="submit">Kaydet</button></div></form>
+    <section class="custom-entry-section schedule-key-editor" aria-label="Vardiya tablosu tuşları"></section>`;
   const tbody = dialog.querySelector("tbody");
+  renderScheduleKeyEditors();
+  dialog.dataset.typesBaseline = ttShiftTypesSnapshot(dialog);
   dialog.querySelector("[data-shared-quick-entries]").onclick = () => {
+    if (window.pageSettings?.openTool(dialog, "quick")) return;
+    if (ttShiftTypesDirty() && !window.confirm("Kaydedilmemiş vardiya türü değişikliklerinden vazgeçilsin mi?")) return;
     dialog.close();
-    el("#open-quick-entry-settings").click();
+    openQuickEntrySettings();
   };
   dialog.querySelector("[data-type-add]").addEventListener("click", () => {
     tbody.insertAdjacentHTML("beforeend", ttShiftTypeRow({ id: `tur-${Date.now().toString(36)}`, label: "Yeni tür", color: "#ffffff", from: "", to: "" }));
@@ -516,6 +524,7 @@ function ttOpenShiftTypes() {
         auto_type_color: dialog.querySelector("[data-auto-color]").checked,
       });
       if (typeof renderShiftTypeOptions === "function") renderShiftTypeOptions();
+      dialog.dataset.typesBaseline = ttShiftTypesSnapshot(dialog);
       toast("Vardiya türleri kaydedildi.");
       dialog.close();
     } catch (error) {
@@ -523,6 +532,23 @@ function ttOpenShiftTypes() {
     }
   });
   showExtras(dialog);
+}
+
+function ttShiftTypesSnapshot(dialog) {
+  const form = dialog?.querySelector(".shift-types-form");
+  if (!form) return "";
+  return JSON.stringify([...form.querySelectorAll("input")].map((input) => input.type === "checkbox" ? input.checked : input.value));
+}
+
+function ttShiftTypesDirty() {
+  const dialog = el("#shift-types-dialog");
+  return Boolean(dialog?.open && dialog.querySelector(".shift-types-form")) && ttShiftTypesSnapshot(dialog) !== dialog.dataset.typesBaseline;
+}
+
+// On a table page that owns the setting, every entry point opens the same in-page settings panel.
+function ttOpenSetting(key, open) {
+  if (window.pageSettings?.route(key)) return;
+  open();
 }
 
 /* ---------- Şablon kitaplığı: varsayılan, favori, sık kullanılan ---------- */
@@ -714,14 +740,15 @@ const TT_PERSONNEL_COLUMNS = [
 ];
 
 // One add routine for the Personel page and the Personel listesi window, so both apply the same rules.
-async function ttAddPerson(rawName) {
+async function ttAddPerson(rawName, profile) {
   const failure = (message, kind) => Object.assign(new Error(message), { kind });
   if (!accessCanAdmin()) throw failure("Personel eklemek için yönetici yetkisi gereklidir.", "permission");
   const name = String(rawName ?? "").trim().replace(/\s+/g, " ");
   if (!name) throw failure("Ad soyad yazın. Boş personel kaydı oluşturulmaz.", "empty");
   let result;
   try {
-    result = await request("/api/people", { method: "POST", body: JSON.stringify({ name }) });
+    result = await request("/api/people", { method: "POST",
+      body: JSON.stringify({ name, ...(profile === undefined ? {} : { profile }) }) });
   } catch (error) {
     throw failure(`Kaydedilemedi: ${error.message}`, "server");
   }
@@ -730,7 +757,7 @@ async function ttAddPerson(rawName) {
     await loadPeople();
     renderSchedule();
   } catch (error) {
-    throw failure(`${person.name || name} eklendi ancak listeler yenilenemedi: ${error.message}. Yeniden eklemeden önce Personel listesini kontrol edin.`, "refresh");
+    throw Object.assign(failure(`${person.name || name} eklendi ancak listeler yenilenemedi: ${error.message}. Yeniden eklemeden önce Personel listesini kontrol edin.`, "refresh"), { person });
   }
   return person;
 }
@@ -1078,19 +1105,17 @@ function startTableTools() {
   document.addEventListener("mouseup", () => { tt.scroll = null; });
   el("#schedule-hide-empty")?.addEventListener("change", (event) => ttToggleHideEmpty(event.target.checked));
   ttInstallTemplateButton();
-  const quickSettings = el("#quick-entry-settings-dialog .custom-entry-section");
-  if (quickSettings && !el("#open-shift-types")) {
-    const button = document.createElement("button");
-    button.id = "open-shift-types";
-    button.type = "button";
-    button.className = "button button-light";
-    button.textContent = "Vardiya türleri ve renkleri…";
-    button.addEventListener("click", () => { el("#quick-entry-settings-dialog").close(); ttOpenShiftTypes(); });
-    quickSettings.prepend(button);
-  }
+  el("#open-shift-types")?.addEventListener("click", () => {
+    const dialog = el("#quick-entry-settings-dialog");
+    if (window.pageSettings?.openTool(dialog, "shifts")) return;
+    if (quickEntrySettingsDirty() && !window.confirm("Kaydedilmemiş hızlı giriş değişikliklerinden vazgeçilsin mi?")) return;
+    dialog.close();
+    ttOpenShiftTypes();
+  });
   const originalSwitch = window.switchView;
   window.switchView = async function switchViewWithTips(view) {
     const result = await originalSwitch.call(this, view);
+    if (state.view === view && el("#tt-tip") && el("#tt-tip").dataset.view !== view) ttHideTip();
     setTimeout(() => { if (state.view === view) ttShowTip(view); }, 600);
     return result;
   };
@@ -1104,7 +1129,7 @@ function startTableTools() {
   EXTRAS_MENU.splice(sectionsIndex >= 0 ? sectionsIndex : EXTRAS_MENU.length, 0,
     ["Personel listesi  (Ctrl+Shift+P)", ttOpenPersonnel],
     ["Hızlı giriş ayarları", () => el("#open-quick-entry-settings").click()],
-    ["Vardiya türleri ve renkleri", ttOpenShiftTypes],
+    ["Vardiya türleri ve renkleri", () => ttOpenSetting("shifts", ttOpenShiftTypes)],
     ["Şablon kitaplığı", ttOpenLibrary]);
   const appearance = EXTRAS_MENU.findIndex(([label]) => label.startsWith("Görünüm"));
   EXTRAS_MENU.splice(appearance >= 0 ? appearance + 1 : EXTRAS_MENU.length, 0,

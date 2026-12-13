@@ -439,6 +439,7 @@ class ScheduleHTTPServer(ThreadingHTTPServer):
         self.schedule_normalized_cache_lock = threading.Lock()
         self.lock = access.EditLock(data_path)
         self.open_file = getattr(os, "startfile", None)
+        self.form_office_sessions: dict[str, dict] = {}
         self.phone = None
         self.mobile_diagnostics = {
             "service": {"status": "info", "message": "Mobil HTTPS tanılama başlatılmadı."},
@@ -522,6 +523,36 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         with store._schedule_sections_lock:
             scheduling.set_schedule_sections(store.schedule_sections())
         return store
+
+    def _form_office_session(self, template_id, token):
+        session = self.server.form_office_sessions.get(token) if isinstance(token, str) else None
+        if session is None or session["id"] != template_id:
+            raise ValueError("Word/Excel çalışma kopyası bulunamadı; 'Word'de düzenle' ile yeniden açın.")
+        return session
+
+    def _form_office_content(self, template_id, token):
+        session = self._form_office_session(template_id, token)
+        try:
+            content = session["path"].read_bytes()
+        except PermissionError as exc:
+            raise ValueError("Dosya hâlâ Word/Excel tarafından kilitli; kaydedip kapatın, sonra tekrar deneyin.") from exc
+        except OSError as exc:
+            raise ValueError("Çalışma kopyası okunamadı; dosya taşınmış veya silinmiş olabilir.") from exc
+        if hashlib.sha256(content).hexdigest() == session["base"]:
+            raise ValueError("Çalışma kopyasında henüz kaydedilmiş değişiklik yok. Word/Excel'de Kaydet'e basın.")
+        try:
+            forms.validate_content(session["extension"], content)
+        except ValueError as exc:
+            raise ValueError(f"Kaydedilen dosya geçerli bir .{session['extension']} belgesi değil: {exc}") from exc
+        return content
+
+    def _form_office_discard(self, token):
+        session = self.server.form_office_sessions.pop(token, None) if isinstance(token, str) else None
+        if session is not None:
+            try:
+                session["path"].unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _generate_form(self, payload):
         required = {"id", "person_id", "start", "end", "category"}
@@ -1475,13 +1506,32 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             ],
         }
 
+    @staticmethod
+    def _dashboard_entries(store, month):
+        return (entry for period in scheduling.adjacent_months(month)
+                for entry in store.schedule_month(period)["entries"])
+
+    @staticmethod
+    def _pending_request_count(store):
+        return store.connection.execute("SELECT COUNT(*) FROM portal_requests WHERE status='pending'").fetchone()[0]
+
+    def _widget_summary(self, store, day):
+        working = off = 0
+        key = day.isoformat()
+        for entry in self._dashboard_entries(store, key[:7]):
+            item = entry.get("days", {}).get(key)
+            if item:
+                if item["kind"] == "work":
+                    working += 1
+                else:
+                    off += 1
+        return {"working": working, "off": off, "pending": self._pending_request_count(store),
+                "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
     def _dashboard(self, store, day: date) -> dict:
         month = day.strftime("%Y-%m")
         people = {person["id"]: person["name"] for person in store.people()}
-        entries = [
-            entry for period in scheduling.adjacent_months(month)
-            for entry in store.schedule_month(period)["entries"]
-        ]
+        entries = self._dashboard_entries(store, month)
         working, off, upcoming = [], [], []
         day_text = day.isoformat()
         tomorrow = (day + scheduling.timedelta(days=1)).isoformat()
@@ -1513,6 +1563,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
         return {
             "date": day_text,
             "category": scheduling.attendance_day_category(day),
+            "pending": self._pending_request_count(store),
             "working": working,
             "off": off,
             "tomorrow": upcoming,
@@ -2199,6 +2250,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 day = date.fromisoformat(raw)
             except ValueError as exc:
                 raise ValueError("Tarih geçersiz.") from exc
+            if query.get("summary") == ["widget"]:
+                with Store(self.server.data_path) as store, store.connection:
+                    store.connection.execute("BEGIN")
+                    self._json(self._widget_summary(store, day))
+                return True
             with self._store() as store:
                 self._json(self._dashboard(store, day))
             return True
@@ -2228,6 +2284,11 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             with self._store() as store:
                 self._json({"tags": store.person_tags()})
             return True
+        if path == "/api/employee-profile/options":
+            with self._store() as store:
+                self._json({"profile": store.employee_profile_defaults(),
+                            "options": store.employee_profile_options()})
+            return True
         if path == "/api/employee-profile":
             raw_id = query.get("employee_id", [""])[0]
             if not raw_id.isdigit():
@@ -2255,6 +2316,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 ][:10]
                 self._json({
                     "person": person, "profile": store.employee_profile(employee_id),
+                    "options": store.employee_profile_options(),
                     "balance": balance, "swaps": swaps,
                     "history": store.person_history(employee_id, person["name"]),
                     "months": store.matching_archive_months("schedule", "", person["name"], "", ""),
@@ -3303,7 +3365,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
     # --- Grup G: kullanıcılar, oturum, kayıt kilidi, e-posta taslağı ---------
     VIEWER_POSTS = {
         "/api/schedule/presence", "/api/attendance/presence",
-        "/api/save-jpeg", "/api/save-excel", "/api/forms/preview", "/api/forms/generate",
+        "/api/save-jpeg", "/api/save-excel", "/api/forms/preview", "/api/forms/template-preview", "/api/forms/generate",
+        "/api/forms/editor", "/api/forms/versions",
         "/api/forms/save", "/api/forms/history", "/api/import-preview", "/api/import-extract",
         "/api/import-mapped-preview", "/api/import-profile-headers", "/api/backups/verify", "/api/backups/verify-copy", "/api/backup-retention-preview",
         "/api/mail-draft", "/api/open-whatsapp",
@@ -4426,6 +4489,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 "/app.js": "app.js",
                 "/extras.js": "extras.js",
                 "/work-editor.js": "work-editor.js",
+                "/page-settings.js": "page-settings.js",
                 "/controls.js": "controls.js",
                 "/grid.js": "grid.js",
                 "/features.js": "features.js",
@@ -4436,10 +4500,19 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 "/access.js": "access.js",
                 "/format-tools.js": "format-tools.js",
                 "/app.css": "app.css",
+                "/appearance-brand.js": "appearance-brand.js",
+                "/device-appearance.js": "device-appearance.js",
+                "/day-widget.html": "day-widget.html",
+                "/day-widget.js": "day-widget.js",
+                "/workspace-appearance.css": "workspace-appearance.css",
+                "/workspace-forms.css": "workspace-forms.css",
+                "/workspace-forms.js": "workspace-forms.js",
+                "/form-template-editor.js": "form-template-editor.js",
                 "/easy-mode.css": "easy-mode.css",
                 "/easy-mode.js": "easy-mode.js",
                 "/easy-hubs.js": "easy-hubs.js",
                 "/easy-menu.js": "easy-menu.js",
+                "/strip-menus.js": "strip-menus.js",
                 "/easy-assistant.js": "easy-assistant.js",
                 "/linked-leave.js": "linked-leave.js",
                 "/document-workflows.js": "document-workflows.js",
@@ -4454,8 +4527,8 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 body = (self.server.web_path / filename).read_bytes()
                 if filename == "index.html" and self.server.easy_mode:
                     body = body.replace(
-                        b"</head>",
-                        b'<link rel="stylesheet" href="/easy-mode.css"></head>',
+                        b'<link rel="stylesheet" href="/workspace-appearance.css">',
+                        b'<link rel="stylesheet" href="/easy-mode.css"><link rel="stylesheet" href="/workspace-appearance.css">',
                     ).replace(
                         b"</body>",
                         b'<script src="/easy-assistant.js" defer></script>'
@@ -4465,7 +4538,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         b'<script src="/operations.js" defer></script>'
                         b'<script src="/easy-mode.js" defer></script>'
                         b'<script src="/easy-hubs.js" defer></script>'
-                        b'<script src="/easy-menu.js" defer></script></body>',
+                        b'<script src="/easy-menu.js" defer></script><script src="/strip-menus.js" defer></script></body>',
                     )
                 content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
                 if filename.endswith((".html", ".js", ".css")):
@@ -4826,6 +4899,138 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 self._record_form_generation(form_payload, payload["file_name"])
                 self._json({"ok": True})
                 return
+            if path == "/api/forms/template-preview":
+                payload = self._read_json(7_000_000)
+                if (not isinstance(payload, dict) or not {"category", "mode"}.issubset(payload)
+                        or set(payload) - {"id", "filename", "content", "category", "mode", "edits", "version", "office"}
+                        or ("id" in payload) == ("content" in payload)
+                        or ("content" in payload) != ("filename" in payload)
+                        or (("edits" in payload or "version" in payload or "office" in payload) and "id" not in payload)
+                        or sum(key in payload for key in ("edits", "version", "office")) > 1):
+                    raise ValueError("Şablon önizleme bilgisi geçersiz.")
+                warnings = []
+                if "id" in payload:
+                    with self._store() as store:
+                        item = forms.get_template(store.connection, payload["id"])
+                        extension, content = item["extension"], item["content"]
+                        if "version" in payload:
+                            extension, content = forms.version_content(
+                                store.connection, payload["id"], payload["version"])
+                    if "edits" in payload:
+                        edited = forms.apply_edits(extension, content, payload["edits"])
+                        warnings = forms.field_warnings(content, edited, extension)
+                        content = edited
+                    elif "office" in payload:
+                        edited = self._form_office_content(payload["id"], payload["office"])
+                        forms.validate_content(extension, edited)
+                        warnings = forms.field_warnings(content, edited, extension)
+                        content = edited
+                else:
+                    if not isinstance(payload["filename"], str) or not isinstance(payload["content"], str):
+                        raise ValueError("Şablon dosyası okunamadı.")
+                    extension = Path(payload["filename"]).suffix.lower().lstrip(".")
+                    try:
+                        content = base64.b64decode(payload["content"], validate=True)
+                    except (ValueError, binascii.Error) as exc:
+                        raise ValueError("Şablon dosyası okunamadı.") from exc
+                self._json({**forms.template_preview(extension, content, payload["category"], payload["mode"]),
+                            "warnings": warnings})
+                return
+            if path in ("/api/forms/editor", "/api/forms/versions"):
+                payload = self._read_json()
+                if set(payload) != {"id"}:
+                    raise ValueError("Form seçimi geçersiz.")
+                with self._store() as store:
+                    if path == "/api/forms/versions":
+                        self._json(forms.list_versions(store.connection, payload["id"]))
+                        return
+                    item = forms.get_template(store.connection, payload["id"])
+                    extension, content = item["extension"], item["content"]
+                self._json({**forms.editor_model(extension, content),
+                            "office": self.server.open_file is not None})
+                return
+            if path in ("/api/forms/edit-save", "/api/forms/restore", "/api/forms/office-import"):
+                payload = self._read_json(2_000_000)
+                expected = {
+                    "/api/forms/edit-save": {"id", "edits", "accept_warnings"},
+                    "/api/forms/restore": {"id", "version"},
+                    "/api/forms/office-import": {"id", "office", "accept_warnings"},
+                }[path]
+                if set(payload) != expected or payload.get("accept_warnings", False) not in (True, False):
+                    raise ValueError("Şablon düzenleme bilgisi geçersiz.")
+                office_content = (self._form_office_content(payload["id"], payload["office"])
+                                  if path == "/api/forms/office-import" else None)
+                actor = (getattr(self, "current_user", None) or {}).get("username", "")
+                with self._store() as store:
+                    current = forms.get_template(store.connection, payload["id"])
+                    if path == "/api/forms/restore":
+                        warnings = []
+                    else:
+                        new_content = (forms.apply_edits(current["extension"], current["content"], payload["edits"])
+                                       if office_content is None else office_content)
+                        forms.validate_content(current["extension"], new_content)
+                        warnings = forms.field_warnings(current["content"], new_content, current["extension"])
+                        if warnings and not payload["accept_warnings"]:
+                            self._json({"saved": False, "warnings": warnings})
+                            return
+                    store.create_backup("automatic")
+                    with store.connection:
+                        store.connection.execute("BEGIN IMMEDIATE")
+                        before = forms.get_template(store.connection, payload["id"])
+                        if path == "/api/forms/restore":
+                            forms.restore_version(store.connection, payload["id"], payload["version"], actor)
+                            summary = ("Form şablonu fabrika sürümüne döndürüldü" if payload["version"] == "factory"
+                                       else "Form şablonu önceki sürüme döndürüldü")
+                        else:
+                            source = "edit" if office_content is None else "office"
+                            forms.replace_content(store.connection, payload["id"], before["extension"],
+                                                  new_content, source, actor)
+                            summary = forms.SOURCES[source]
+                        after = forms.get_template(store.connection, payload["id"])
+                        store.record_change(
+                            "form_template.content",
+                            f"{summary}: {after['name']}",
+                            {"template_id": payload["id"], "version": payload.get("version"),
+                             **forms.template_history_details(before, after)},
+                        )
+                if path == "/api/forms/office-import":
+                    self._form_office_discard(payload["office"])
+                self._json({"saved": True, "warnings": warnings})
+                return
+            if path in ("/api/forms/office-open", "/api/forms/office-discard"):
+                payload = self._read_json()
+                if path == "/api/forms/office-discard":
+                    if set(payload) != {"office"}:
+                        raise ValueError("Çalışma kopyası seçimi geçersiz.")
+                    self._form_office_discard(payload["office"])
+                    self._json({"ok": True})
+                    return
+                if set(payload) != {"id"}:
+                    raise ValueError("Form seçimi geçersiz.")
+                if self.server.open_file is None:
+                    raise ValueError("Word/Excel ile düzenleme yalnız bilgisayardaki masaüstü uygulamasında kullanılabilir; "
+                                     "telefonda ve tarayıcıda uygulama içi düzenleyiciyi kullanın.")
+                with self._store() as store:
+                    item = forms.get_template(store.connection, payload["id"])
+                    extension, content, name = item["extension"], item["content"], item["name"]
+                folder = self.server.data_path.parent / "form-edit"
+                folder.mkdir(parents=True, exist_ok=True)
+                safe_name = re.sub(r"[^0-9A-Za-zÇĞİÖŞÜçğıöşü _-]+", "", name).strip()[:60] or "sablon"
+                token = secrets.token_urlsafe(12)
+                target = folder / f"{safe_name} - düzenleme {token[:6]}.{extension}"
+                target.write_bytes(content)
+                self.server.form_office_sessions[token] = {
+                    "id": payload["id"], "path": target, "extension": extension,
+                    "base": hashlib.sha256(content).hexdigest(),
+                }
+                try:
+                    self.server.open_file(str(target))
+                except OSError as exc:
+                    self._form_office_discard(token)
+                    raise ValueError(f"Dosya {'Word' if extension == 'docx' else 'Excel'} ile açılamadı: {exc}") from exc
+                self._json({"office": token, "file_name": target.name,
+                            "app": "Word" if extension == "docx" else "Excel"})
+                return
             if path in ("/api/forms/preview", "/api/forms/generate", "/api/forms/save"):
                 payload = self._read_json()
                 content, extension = self._generate_form(payload)
@@ -4998,10 +5203,14 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/people":
                 payload = self._read_json()
-                if set(payload) != {"name"} or not isinstance(payload["name"], str):
+                if (set(payload) not in ({"name"}, {"name", "profile"})
+                        or not isinstance(payload["name"], str)
+                        or ("profile" in payload and not isinstance(payload["profile"], dict))):
                     raise ValueError("Personel bilgisi geçersiz.")
                 with self._store() as store:
-                    person = store.add_person(payload["name"], authorize=operations._manager_authorizer(self, store))
+                    person = store.add_person(payload["name"],
+                                              authorize=operations._manager_authorizer(self, store),
+                                              **({"profile": payload["profile"]} if "profile" in payload else {}))
                 self._json({"person": person}, 201)
                 return
             person_path = path.removeprefix("/api/people/")

@@ -1,10 +1,71 @@
 """Uygulama sürümü ve 'Yenilikler' listesi."""
 
-APP_VERSION = "3.9.3"
+APP_VERSION = "3.10.4"
 
 WHATS_NEW = [
     {
         "version": APP_VERSION,
+        "items": ["Tutanak ve belgeler, belge ve form bilgileri, çıktı izleri ve tablo şablonları tek bir Belgeler ve şablonlar sayfasında. Menü, araç araması ve kayıtlı kısayollar bu sayfaya gider.",
+                  "Koyu temada açık zeminde kalan beyaz yazılar düzeldi; tüm temalarda sayfa ve pencere yazıları okunur (en az 4,5:1 kontrast). Vardiya ve Puantaj tabloları değişmedi.",
+                  "Belge ve form bilgileri'nde şablonu seçince canlı önizlemesi görünür; durumu değiştirdikçe ya da yeni dosya seçtikçe önizleme anında yenilenir. Kaydet'e basana kadar hiçbir şey yazılmaz; yalnız adı veya durumu değiştirmek için dosyayı yeniden yüklemek gerekmez.",
+                  "Koyu temada Tüm araçlar başlıkları, alt listeler, arama sonuçları ve açılır yardım panelleri okunur; Esc menüyle birlikte açık alt listeyi de kapatır.",
+                  "Yenilikler ve Başlangıç rehberinde yeni özelliklerin yanında Aç düğmesi var. Bugünün özeti ve widget Ayarlar › Genel’de; halka açma, boyut ve yüzen düğme tek pencerede.",
+                  "Word ve Excel şablonlarının içeriği kendi biçiminde düzenlenir: Word'de başlık, paragraf ve tablo metinleri; Excel'de hücre ızgarası. Birleştirilmiş hücreler, kenarlıklar ve yazdırma ayarları korunur. Word'de/Excel'de düzenle ile bilgisayardaki Office'te açıp kaydettikten sonra geri alabilirsiniz. Her kayıt sürüm geçmişine düşer; önceki sürüme veya fabrika şablonuna dönülebilir.",
+                  "Puantajdaki Tutanak / belge hazırla penceresi adım adım: belge türü, personel ve tarih, bilgiler, canlı önizleme. Şablonu düzenle aynı şablon düzenleyicisini açar; oluşturulan belge düzenlenmiş şablonu kullanır ve belge arşivine düşer."],
+    },
+    {
+        "version": "3.10.3",
+        "items": ["Bugünün özeti kartlarında onay bekleyen personel talepleri görünür. Masaüstü widget’ını aç ile günün sayılarını küçük, üstte kalan bir pencerede izleyebilirsiniz.",
+                  "Masaüstünde tema, kurum kimliği, halka konumu ve kart düzeni uygulama yeniden açıldığında da korunur."],
+    },
+    {
+        "version": "3.10.2",
+        "items": ["Tablolar dışındaki sayfalar ve işlem formları ekran boyutuna uyum sağlar. Uzun araç formlarında bölüme geçebilir, arşiv ve şablonlarda başlıklar arasında gezebilirsiniz."],
+    },
+    {
+        "version": "3.10.1",
+        "items": ["Koyu tema artık renkleri tersine çevirmez. Kurum adı, logo, vurgu ve arka plan görselini veya kişisel çalışma alanını Renk ve görünüm'den ayarlayın. Görseller bu cihazda saklanır."],
+    },
+    {
+        "version": "3.10.0",
+        "items": ["Halka boyutunu kaydırıcıyla ayarlayın, yüzen düğmesini sürükleyin veya Alt+H ile açın.",
+                  "Şeride sağ tıklayarak başlık ekleyin, araçları sıralayın ve adlandırın. Tüm araçlarda fareyle bir başlığın üzerinde durmak alt menüyü açar."],
+    },
+    {
+        "version": "3.9.7",
+        "items": [
+            "Vardiya planla › Puantaj önizlemesi düğmesine basınca önizleme paneli artık ekrana gelir. Panel vardiya tablosunun altında, ekranın dışında açıldığı için düğme çalışmıyor gibi görünüyordu.",
+            "Panel açıldıktan sonra yapılan düzenlemeler sayfayı kaydırmaz; Yukarı çık düğmesi önizleme değerlerinin üstüne binmez.",
+        ],
+    },
+    {
+        "version": "3.9.6",
+        "items": [
+            "Tüm araçlar içindeki Araç veya işlem ara sonuçları okunaklı ve yatay: her araç tek satırda, adı belirgin; sonuçlar küçük kategori başlıkları altında toplanır, geniş pencerede iki sütuna yayılır.",
+            "Yerini göster ve Sabitle küçük, ikincil düğmelerdir. Dar pencerede ve büyük yazı boyutunda menü ekrandan taşmaz; araç adları harf harf bölünmez.",
+            "Ctrl+K sayfa ayarları açıkken de aramayı açar. Arama kutusunda ↓ ilk kullanılabilir araca gider; Sabitle'den sonra klavye odağı aynı satırda kalır.",
+        ],
+    },
+    {
+        "version": "3.9.5",
+        "items": [
+            "Hızlı giriş ayarlarında ve Vardiya türleri ve renkleri penceresinde her vardiyaya isteğe bağlı tek harflik Vardiya tuşu atanır (ör. Ç → 07:00–15:00). Tuş puantaj kodunu değiştirmez; bir harf yalnız bir girişe atanabilir.",
+            "Vardiya tablosunda harf kısayolları düzeldi: hücre seçiliyken atanmış harfe basınca o vardiya yazılır. Tuşu olmayan girişlerde H, S, R gibi tek harfli puantaj kodları eskisi gibi çalışır; birden çok vardiyada ortak olan X seçim listesini açar.",
+            "Sayfa ayarları yalnız o sayfanın yapısını ilgilendiren ayarları gösterir. Renk ve görünüm, menü şeridi, kısayol halkası ve klavye tercihleri Ayarlar › Genel bölümündedir; sayfa ayarlarındaki Genel ayarlar düğmesi oraya götürür.",
+            "Hızlı giriş ile Vardiya türleri ve renkleri arasındaki geçişler aynı ayar alanında kalır, kaydedilmemiş değişiklik varsa önce sorar. Vardiya ve Puantaj tabloları, hesaplar ve Excel çıktıları değişmedi; veri biçimi şema 11 olarak kalır.",
+        ],
+    },
+    {
+        "version": "3.9.4",
+        "items": [
+            "Personel sayfasında hızlı eklemenin yanında Ayrıntılı personel ekle var: kimlik ve görev, yetkinlikler, not ve görünüm, çalışma düzeni, tercihler ve belgeler tek işlemde kaydedilir. Bilgi hatalıysa kişi eklenmez.",
+            "Personel kartı tablo yerine bölümlü bir form düzenindedir. Görev, bölüm, yetkinlik ve belge adlarında kayıtlı seçenekler açılır listeden seçilir; listede olmayan değer yine yazılabilir.",
+            "Her sayfadaki Sayfa ayarları düğmesi o sayfanın ayarlarını sayfadan ayrılmadan açar. Yeni Ayarlar sayfası bütün sayfaların ayarlarını tek yerde toplar; iki yer aynı kaydı kullanır ve kaydedilmemiş değişiklik varsa önce sorulur.",
+            "Aşağı kaydırınca sağ altta Yukarı çık düğmesi belirir. Vardiya ve Puantaj tabloları, hesaplar ve Excel çıktıları değişmedi; Ayarlar sekmesi kayıtlı menü düzenine kendiliğinden eklenir.",
+        ],
+    },
+    {
+        "version": "3.9.3",
         "items": [
             "Renk ve görünüm ayarları Tablo ve görünüm sayfasında doğrudan açık; tema, vurgu rengi, yazı boyutu ve okunabilirlik seçimi hemen uygulanır. Varsayılana dön tek tıkla eski görünüme getirir.",
             "Diğer menüsündeki Görünüm ve renkler girişi bu ayarlara götürür. Tema örnekleri artık gerçek renklerini gösterir; kayıtlı görünüm tercihleri korunur.",

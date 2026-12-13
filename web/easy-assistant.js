@@ -400,6 +400,20 @@
       }));
       actions.append(button("Gerçek kayıtlardan ayrı örnekle öğren", () => openTraining()));
       body.append(actions);
+      if (typeof FEATURE_SPOTS !== "undefined") {
+        const spots = document.createElement("section");
+        spots.className = "easy-guide-spots";
+        spots.setAttribute("aria-labelledby", "easy-guide-spots-title");
+        spots.innerHTML = `<h3 id="easy-guide-spots-title">Yeni özellikler nerede?</h3><ul></ul>`;
+        const list = spots.querySelector("ul");
+        for (const spot of FEATURE_SPOTS) {
+          const item = document.createElement("li");
+          item.innerHTML = `<strong>${escapeHtml(spot.title)}</strong><span>${escapeHtml(featureSpotHelp(spot))}</span>`;
+          item.append(featureSpotButton(spot, dialog));
+          list.append(item);
+        }
+        body.append(spots);
+      }
       body.querySelectorAll("[data-lesson]").forEach((node) => node.addEventListener("click", () => run(async () => {
         const next = { ...clone(progress), step: Number(node.dataset.lesson) };
         await saveUiSettings({ easy_guide: next });

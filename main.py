@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import scheduling
+import device_appearance
 from server import create_server
 
 _MODULE_IMPORT_SECONDS = time.perf_counter() - _MODULE_IMPORT_STARTED
@@ -120,11 +121,63 @@ class DesktopAPI:
     _export_guard = threading.Lock()
     _active_exports = set()
 
-    def __init__(self, base_url: str, internal_token: str = "", startup_report=None):
+    def __init__(self, base_url: str, internal_token: str = "", startup_report=None, *, appearance_dir=None):
         self.base_url = base_url
         self.internal_token = internal_token
         self._startup_report = startup_report
         self._window = None
+        self._appearance_dir = appearance_dir
+        self._widget = None
+        self._widget_lock = threading.Lock()
+        self._closing = False
+
+    def load_presentation_preferences(self):
+        if self._appearance_dir is None:
+            raise RuntimeError("Cihazın görünüm klasörü hazır değil.")
+        return device_appearance.load(self._appearance_dir)
+
+    def save_presentation_preference(self, key, value):
+        if self._appearance_dir is None:
+            raise RuntimeError("Cihazın görünüm klasörü hazır değil.")
+        device_appearance.save(self._appearance_dir, key, value)
+
+    def open_day_widget(self):
+        import webview
+        with self._widget_lock:
+            if self._window is None or self._closing:
+                raise RuntimeError("Ana pencere açık değil.")
+            if self._widget is not None and not self._widget.events.closed.is_set():
+                self._widget.restore()
+                self._widget.show()
+                return
+            self._widget = webview.create_window(
+                "Gün özeti — Vardiya Puantaj", self.base_url + "/day-widget.html",
+                width=368, height=310, min_size=(306, 270), resizable=True, on_top=True,
+                **self._day_widget_position(webview),
+            )
+
+    def _day_widget_position(self, webview):
+        # pywebview reports window.x/y in physical pixels but multiplies create_window x/y by the DPI scale.
+        try:
+            scale = float(getattr(self._window.native, "scale_factor", 1) or 1)
+            left = int(self._window.x) + round(24 * scale)
+            top = int(self._window.y) + round(48 * scale)
+            right, bottom = left + round(368 * scale), top + round(310 * scale)
+            if any(screen.x <= left and screen.y <= top
+                   and right <= screen.x + screen.width and bottom <= screen.y + screen.height
+                   for screen in webview.screens):
+                return {"x": left / scale, "y": top / scale}
+        except Exception:
+            pass
+        return {}
+
+    def _close_with_main(self):
+        with self._widget_lock:
+            self._closing = True
+            widget = self._widget
+            self._widget = None
+        if widget is not None and not widget.events.closed.is_set():
+            widget.destroy()
 
     def report_startup_initialization(self, outcome):
         return self._startup_report(outcome) if self._startup_report is not None else None
@@ -449,7 +502,8 @@ def main(*, data_path: Path | None = None, easy_mode: bool = False,
             if recorded is False:
                 _update_startup_profile_status(server, recorded)
             return recorded
-        api = DesktopAPI(url.rstrip("/"), server.internal_token, record_initialization)
+        api = DesktopAPI(url.rstrip("/"), server.internal_token, record_initialization,
+                         appearance_dir=device_appearance.directory(server.data_path))
         api._window = webview.create_window(
             "Vardiya Planı ve Puantaj" + (" — Kolay Kullanım" if easy_mode else "") + mobile_notice,
             url,
@@ -465,6 +519,7 @@ def main(*, data_path: Path | None = None, easy_mode: bool = False,
         if getattr(sys, "frozen", False):
             server.app_executable = Path(sys.executable).resolve()
         window = api._window
+        window.events.closed += api._close_with_main
         def record_startup(*_args):
             recorded = profiler.record(server.data_path)
             _update_startup_profile_status(server, recorded)

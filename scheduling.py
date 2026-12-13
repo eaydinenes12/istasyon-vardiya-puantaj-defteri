@@ -716,16 +716,33 @@ def normalize_attendance_code(value: Any, allow_custom: bool = True) -> str:
     raise ValueError(f"Geçersiz puantaj kodu: {value}")
 
 
+SCHEDULE_KEY_LETTERS = "ABCÇDEFGĞHIİJKLMNOÖPQRSŞTUÜVWXYZ"
+
+
+def normalize_schedule_key(value: Any) -> str:
+    """Return the optional one-letter Vardiya table key, independent of the attendance code."""
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("Vardiya tuşu tek bir harf olmalıdır.")
+    letter = value.strip()
+    letter = {"i": "İ", "ı": "I"}.get(letter, letter).upper()
+    if len(letter) != 1 or letter not in SCHEDULE_KEY_LETTERS:
+        raise ValueError("Vardiya tuşu tek bir harf olmalıdır.")
+    return letter
+
+
 def normalize_quick_entries(entries: Any) -> list[dict[str, str]]:
     if not isinstance(entries, list) or len(entries) > 40:
         raise ValueError("En fazla 40 özel hızlı giriş tanımlanabilir.")
     normalized = []
     seen_ids: set[str] = set()
+    seen_keys: dict[str, str] = {}
     for entry in entries:
         if (
             not isinstance(entry, dict)
             or not {"id", "label", "code", "start", "end"} <= set(entry)
-            or set(entry) - {"id", "label", "code", "start", "end", "shift_type", "hidden", "preset"}
+            or set(entry) - {"id", "label", "code", "start", "end", "shift_type", "hidden", "preset", "schedule_key"}
         ):
             raise ValueError("Hızlı giriş bilgisi geçersiz.")
         entry_id = entry["id"]
@@ -772,6 +789,12 @@ def normalize_quick_entries(entries: Any) -> list[dict[str, str]]:
             if any(other.get("preset") == preset for other in normalized):
                 raise ValueError("Aynı hazır giriş iki kez düzenlenemez.")
             item["preset"] = preset
+        schedule_key = normalize_schedule_key(entry.get("schedule_key"))
+        if schedule_key:
+            if schedule_key in seen_keys:
+                raise ValueError(f"{schedule_key} vardiya tuşu hem “{seen_keys[schedule_key]}” hem “{label}” için seçilmiş. Her harf tek girişe atanabilir.")
+            seen_keys[schedule_key] = label
+            item["schedule_key"] = schedule_key
         normalized.append(item)
     return normalized
 

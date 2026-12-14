@@ -1,10 +1,16 @@
 """Uygulama sürümü ve 'Yenilikler' listesi."""
 
-APP_VERSION = "3.10.4"
+APP_VERSION = "3.10.5"
 
 WHATS_NEW = [
     {
         "version": APP_VERSION,
+        "items": ["Kurum adı artık uygulama verisinde ortak saklanır; başka bilgisayar, tarayıcı veya mobil uygulamadan açınca aynı ad gelir. Bu cihazda daha önce girilen ad ilk açılışta bir kez, kaybolmadan ortak ayara taşınır.",
+                  "Belgeler ve şablonlar › Belge ve form bilgileri'nde Kurum adı alanı var. Fabrika şablonlarının başlığında {{kurum_adi}} bulunur; önizlemeye ve oluşturulan Word/Excel belgelerine kurum adı kendiliğinden yazılır. Düzenlediğiniz şablonlar değişmez; şablon düzenleyicide Alan ekle › Kurum adı ile ekleyebilirsiniz.",
+                  "Android Yönetici uygulaması 1.4.0 kalıcı imzayla yayımlandı. GitHub sürüm sayfasından VardiyaPuantaj-Android.apk olarak indirilir ve önceki kurulumun üzerine veri kaybetmeden güncellenir. Bağlantı ekranında sürüm ve Güncellemeleri göster düğmesi var."],
+    },
+    {
+        "version": "3.10.4",
         "items": ["Tutanak ve belgeler, belge ve form bilgileri, çıktı izleri ve tablo şablonları tek bir Belgeler ve şablonlar sayfasında. Menü, araç araması ve kayıtlı kısayollar bu sayfaya gider.",
                   "Koyu temada açık zeminde kalan beyaz yazılar düzeldi; tüm temalarda sayfa ve pencere yazıları okunur (en az 4,5:1 kontrast). Vardiya ve Puantaj tabloları değişmedi.",
                   "Belge ve form bilgileri'nde şablonu seçince canlı önizlemesi görünür; durumu değiştirdikçe ya da yeni dosya seçtikçe önizleme anında yenilenir. Kaydet'e basana kadar hiçbir şey yazılmaz; yalnız adı veya durumu değiştirmek için dosyayı yeniden yüklemek gerekmez.",

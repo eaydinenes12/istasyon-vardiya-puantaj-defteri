@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from openpyxl import load_workbook
 
 import forms
+import organization
 import scheduling
 import version
 
@@ -346,7 +347,7 @@ def create_document(handler, store, payload):
     template = forms.get_template(store.connection, data["template_id"])
     content = forms.generate(
         template, person["name"], data["date"], data["date"], data["code"],
-        data["section"], data["description"],
+        data["section"], data["description"], organization=organization.name_of(store),
     )
     if not content or len(content) > MAX_DOCUMENT_BYTES:
         raise ValueError("Oluşturulan belge 12 MB sınırını aşıyor.")
@@ -390,10 +391,12 @@ def create_document(handler, store, payload):
     ).fetchone()))
 
 
-def _neutral_status_form(person_name, day, code, description, title="", event_time=""):
+def _neutral_status_form(person_name, day, code, description, title="", event_time="", organization=""):
     from docx import Document
 
     document = Document()
+    if organization:
+        document.add_paragraph(organization).runs[0].bold = True
     if title:
         document.add_heading(title, level=1)
     fields = [
@@ -435,7 +438,7 @@ def preview_document(handler, store, payload):
     if template_id == "neutral":
         content, extension = _neutral_status_form(
             person["name"], cell["date"], cell["code"], payload["description"].strip(),
-            payload["title"].strip(), event_time), "docx"
+            payload["title"].strip(), event_time, organization.name_of(store)), "docx"
         name = "Durum kayıt formu (nötr)"
     else:
         if cell["code"] not in ("G", "S", "Ü"):
@@ -446,6 +449,7 @@ def preview_document(handler, store, payload):
         content = forms.generate(
             template, person["name"], cell["date"], cell["date"], cell["code"],
             payload["section"].strip(), payload["description"].strip(), event_time,
+            organization=organization.name_of(store),
         )
         extension, name = template["extension"], template["name"]
     return {"html": forms.preview_layout(content, extension), "text": forms.preview(content, extension),
@@ -504,7 +508,7 @@ def create_documents_batch_result(handler, store, payload, progress_callback=Non
                 template = {"extension": "docx"}
                 content = _neutral_status_form(
                     people[employee_id]["name"], day, code, description.strip(), title,
-                    event_time,
+                    event_time, organization.name_of(store),
                 )
             else:
                 if code not in ("G", "S", "Ü"):
@@ -521,6 +525,7 @@ def create_documents_batch_result(handler, store, payload, progress_callback=Non
                 content = forms.generate(
                     template, people[employee_id]["name"], day, day, code,
                     section.strip(), description.strip(), event_time,
+                    organization=organization.name_of(store),
                 )
             if not content or len(content) > MAX_DOCUMENT_BYTES:
                 raise ValueError("Belge boş veya 12 MB sınırından büyük.")

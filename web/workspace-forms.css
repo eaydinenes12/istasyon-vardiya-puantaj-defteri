@@ -97,3 +97,13 @@
     .workspace-pages .form-section-jump select { min-height:44px; width:100%; }
   }
 }
+
+.form-settings-organization {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:6px 12px;
+  margin:0 0 14px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:var(--paper);
+}
+.form-settings-organization label { font-weight:600; }
+.form-settings-organization input { min-width:0; width:100%; }
+.form-settings-organization :is(small,output) { grid-column:1 / -1; color:var(--muted, var(--ink)); }
+.form-settings-organization output:empty { display:none; }
+@media (max-width:560px) { .form-settings-organization { grid-template-columns:minmax(0,1fr); } }

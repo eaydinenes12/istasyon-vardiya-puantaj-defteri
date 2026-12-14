@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import html
 import json
 import re
@@ -25,7 +26,7 @@ ROOT = Path(__file__).resolve().parent / "templates" / "forms"
 MAX_BYTES = 5_000_000
 TYPES = {"G", "S", "Ü", "GENEL"}
 TOKEN_PATTERN = re.compile(
-    r"\{\{(personel|bolum|aciklama|baslangic|bitis|aralik|donem|tarih|durum|olay_saati)\}\}"
+    r"\{\{(personel|bolum|aciklama|baslangic|bitis|aralik|donem|tarih|durum|olay_saati|kurum_adi)\}\}"
     r"|\[Olay saati\]"
 )
 
@@ -65,10 +66,35 @@ def initialize(connection):
             connection.execute(
                 "INSERT INTO app_settings(name, payload) VALUES ('form_templates_initialized', 'true')"
             )
+        _upgrade_untouched_factory_templates(connection)
         connection.commit()
     except Exception:
         connection.rollback()
         raise
+
+
+FACTORY_REVISION = 2  # 3.10.5: fabrika şablonlarına {{kurum_adi}} eklendi.
+
+
+def _upgrade_untouched_factory_templates(connection):
+    """Only templates still byte-identical to an earlier factory file are replaced; edits are never touched."""
+    saved = connection.execute(
+        "SELECT payload FROM app_settings WHERE name='form_templates_factory_revision'"
+    ).fetchone()
+    if saved and json.loads(saved[0]) >= FACTORY_REVISION:
+        return
+    for item in json.loads((ROOT / "manifest.json").read_text(encoding="utf-8")):
+        row = connection.execute("SELECT * FROM form_templates WHERE id=?", (item["id"],)).fetchone()
+        if row is None or row["extension"] != item["extension"]:
+            continue
+        content = (ROOT / item["file"]).read_bytes()
+        if row["content"] != content and hashlib.sha256(row["content"]).hexdigest() in item.get("previous_sha256", []):
+            record_version(connection, row, "factory", "Uygulama güncellemesi")
+            connection.execute("UPDATE form_templates SET content=? WHERE id=?", (content, item["id"]))
+    connection.execute(
+        "INSERT INTO app_settings(name, payload) VALUES ('form_templates_factory_revision', ?) "
+        "ON CONFLICT(name) DO UPDATE SET payload=excluded.payload", (json.dumps(FACTORY_REVISION),)
+    )
 
 
 def list_templates(connection):
@@ -180,7 +206,7 @@ ANY_TOKEN = re.compile(r"\{\{\s*([^{}]{0,40}?)\s*\}\}")
 TOKEN_LABELS = {
     "personel": "Personel adı", "bolum": "Bölüm", "aciklama": "Açıklama", "baslangic": "Başlangıç tarihi",
     "bitis": "Bitiş tarihi", "aralik": "Tarih aralığı", "donem": "Dönem cümlesi", "tarih": "Düzenleme tarihi",
-    "durum": "Puantaj durumu", "olay_saati": "Olay saati",
+    "durum": "Puantaj durumu", "olay_saati": "Olay saati", "kurum_adi": "Kurum adı",
 }
 XLSX_EDIT_ROWS, XLSX_EDIT_COLUMNS = 250, 40
 
@@ -656,7 +682,8 @@ def _template_tokens(template):
     return found
 
 
-def generate(template, person, start_text, end_text, category, section="", description="", event_time=""):
+def generate(template, person, start_text, end_text, category, section="", description="", event_time="",
+             organization=""):
     if "status" in template.keys() and template["status"] != "active":
         raise ValueError("Yalnız kullanıma açık form şablonlarıyla belge oluşturulabilir.")
     if category not in ("G", "S", "Ü"):
@@ -691,17 +718,22 @@ def generate(template, person, start_text, end_text, category, section="", descr
         "donem": f"{date_range} tarihinde" if start == end else f"{date_range} tarihleri arasında",
         "tarih": date.today().strftime("%d.%m.%Y"),
         "olay_saati": event_time,
+        "kurum_adi": organization.strip() if isinstance(organization, str) else "",
         "durum": {"G": "İşe gelmedi", "S": "Yıllık izin", "Ü": "Ücretsiz izin"}[category],
     }
     output = BytesIO()
     if template["extension"] == "docx":
         doc = Document(BytesIO(template["content"]))
-        for paragraph in _paragraphs(doc):
-            _replace_paragraph(paragraph, values)
-        for section in doc.sections:
-            for part in (section.header, section.footer):
-                for paragraph in _paragraphs(part):
-                    _replace_paragraph(paragraph, values)
+        parts = [doc] + [part for section in doc.sections for part in (section.header, section.footer)]
+        for part in parts:
+            for paragraph in list(_paragraphs(part)):
+                if not values["kurum_adi"] and paragraph.text.strip() == "{{kurum_adi}}":
+                    holder = paragraph._element.getparent()
+                    if len(holder.findall(paragraph._element.tag)) > 1:
+                        # Kurum adı girilmemişse yalnız bu alanı taşıyan satır boş kalmasın.
+                        holder.remove(paragraph._element)
+                        continue
+                _replace_paragraph(paragraph, values)
         doc.save(output)
     else:
         wb = load_workbook(BytesIO(template["content"]))
@@ -712,6 +744,8 @@ def generate(template, person, start_text, end_text, category, section="", descr
                         value = TOKEN_PATTERN.sub(
                             lambda match: values[match.group(1) or "olay_saati"], cell.value
                         )
+                        if "{{kurum_adi}}" in cell.value and not values["kurum_adi"]:
+                            value = value.strip()
                         if value != cell.value:
                             cell.value = value
                             cell.data_type = "s"
@@ -719,7 +753,7 @@ def generate(template, person, start_text, end_text, category, section="", descr
     return output.getvalue()
 
 
-def template_preview(extension, content, category="G", mode="sample"):
+def template_preview(extension, content, category="G", mode="sample", organization=""):
     """Show a stored or not-yet-saved template without writing anything."""
     if mode not in ("sample", "fields"):
         raise ValueError("Önizleme biçimi geçersiz.")
@@ -733,6 +767,7 @@ def template_preview(extension, content, category="G", mode="sample"):
         content = generate(
             template, "Örnek Personel", today.isoformat(), date.fromordinal(today.toordinal() + 2).isoformat(),
             category if category in ("G", "S", "Ü") else "G", "Örnek bölüm", "Örnek açıklama", "08:30",
+            organization or "Örnek Kurum",
         )
     return {"text": preview(content, extension), "html": preview_layout(content, extension), "tokens": tokens}
 

@@ -4,55 +4,79 @@
     "name": "İşe gelmeme tutanağı",
     "category": "G",
     "extension": "docx",
-    "file": "absence.docx"
+    "file": "absence.docx",
+    "previous_sha256": [
+      "41e58ebea44d925729841d86dec5284f8c6ce7e67ab13dfbb781b7dabddf6fa8"
+    ]
   },
   {
     "id": "notice",
     "name": "İşe gelmeme tutanağı ve ihtarı",
     "category": "G",
     "extension": "docx",
-    "file": "notice.docx"
+    "file": "notice.docx",
+    "previous_sha256": [
+      "88d99177cef013f6641fd62674756e2be7ed538f4e6a32fe3e30f2daa6fed600"
+    ]
   },
   {
     "id": "accident",
     "name": "İş kazası tutanağı",
     "category": "GENEL",
     "extension": "docx",
-    "file": "accident.docx"
+    "file": "accident.docx",
+    "previous_sha256": [
+      "c1192481a4bb3358488f1682231161a5a195ac6c437be5901f28bfa473156680"
+    ]
   },
   {
     "id": "warning",
     "name": "Uyarı tutanağı",
     "category": "GENEL",
     "extension": "docx",
-    "file": "warning.docx"
+    "file": "warning.docx",
+    "previous_sha256": [
+      "5beb83118ce3e53864c7a831ddebb8219d0795dff5cc38fb4e8d22f2b1ff5b3e"
+    ]
   },
   {
     "id": "resignation",
     "name": "İstifa dilekçesi",
     "category": "GENEL",
     "extension": "docx",
-    "file": "resignation.docx"
+    "file": "resignation.docx",
+    "previous_sha256": [
+      "7a66a3a6e5d2a4a4d099d73b0d7c198aeb7cda0ebcba3546e40195d41ddfb4b2"
+    ]
   },
   {
     "id": "annual",
     "name": "Yıllık izin formu",
     "category": "S",
     "extension": "xlsx",
-    "file": "leave.xlsx"
+    "file": "leave.xlsx",
+    "previous_sha256": [
+      "c8f157e4ca2eb2db23472367914c5ea928cc366b07c3b9b147d723e2b34559d1"
+    ]
   },
   {
     "id": "unpaid",
     "name": "Ücretsiz izin formu",
     "category": "Ü",
     "extension": "xlsx",
-    "file": "leave.xlsx"
+    "file": "leave.xlsx",
+    "previous_sha256": [
+      "c8f157e4ca2eb2db23472367914c5ea928cc366b07c3b9b147d723e2b34559d1"
+    ]
   },
   {
     "id": "overtime",
     "name": "Fazla mesai formu",
     "category": "GENEL",
     "extension": "xlsx",
-    "file": "overtime.xlsx"
+    "file": "overtime.xlsx",
+    "previous_sha256": [
+      "cf7a56b2a4e51c799a0573a0958388b39772a64efae0002042b2c8d9a8de63ef"
+    ]
   }
 ]

@@ -3337,6 +3337,82 @@ with Store(sys.argv[1]) as store:
         body.update(end="2026-11-02", category="G")
         self.assertEqual(self.json_request("/api/forms/preview", "POST", body)[0], 400)
 
+    def test_organization_name_is_shared_adopted_once_and_written_into_documents(self):
+        person = self.add_person()
+        self.assertEqual(self.json_request("/api/organization"), (200, {"name": "", "configured": False}))
+        body = {"id": "absence", "person_id": person["id"], "start": "2026-10-30", "end": "2026-10-30", "category": "G"}
+        status, _, content = self.request("/api/forms/generate", "POST", body)
+        self.assertEqual(status, 200)
+        paragraphs = [p.text for p in Document(BytesIO(content)).paragraphs]
+        self.assertEqual(paragraphs[:1], ["İşe gelmeme tutanağı"], "an unset name leaves no blank heading line")
+        status, _, content = self.request("/api/forms/generate", "POST", dict(body, id="overtime"))
+        self.assertEqual(load_workbook(BytesIO(content)).active["A1"].value, "FAZLA MESAİ FORMU")
+
+        status, adopted = self.json_request("/api/organization", "PUT", {"name": "Köprü  İstasyonu", "from_device": True})
+        self.assertEqual((status, adopted["name"], adopted["adopted"]), (200, "Köprü İstasyonu", True))
+        status, second = self.json_request("/api/organization", "PUT", {"name": "Başka Cihaz", "from_device": True})
+        self.assertEqual((status, second["name"], second["adopted"]), (200, "Köprü İstasyonu", False))
+        for invalid in ({"name": "x" * 61}, {"name": 5}, {"name": "A", "logo": ""}, {"name": "A", "from_device": "evet"}, []):
+            self.assertEqual(self.json_request("/api/organization", "PUT", invalid)[0], 400)
+        self.assertEqual(self.json_request("/api/organization")[1], {"name": "Köprü İstasyonu", "configured": True})
+
+        status, _, content = self.request("/api/forms/generate", "POST", body)
+        paragraphs = [p.text for p in Document(BytesIO(content)).paragraphs]
+        self.assertEqual(paragraphs[:2], ["Köprü İstasyonu", "İşe gelmeme tutanağı"])
+        status, _, content = self.request("/api/forms/generate", "POST", dict(body, id="resignation"))
+        self.assertIn("İşveren / birim: Köprü İstasyonu", [p.text for p in Document(BytesIO(content)).paragraphs])
+        status, _, content = self.request("/api/forms/generate", "POST", dict(body, id="annual", category="S"))
+        self.assertEqual(load_workbook(BytesIO(content)).active["C2"].value, "Köprü İstasyonu")
+        status, _, content = self.request("/api/forms/generate", "POST", dict(body, id="overtime"))
+        self.assertEqual(load_workbook(BytesIO(content)).active["A1"].value, "Köprü İstasyonu\nFAZLA MESAİ FORMU")
+        status, preview = self.json_request("/api/forms/template-preview", "POST",
+                                            {"id": "absence", "category": "G", "mode": "sample"})
+        self.assertEqual(status, 200)
+        self.assertIn("Köprü İstasyonu", preview["text"])
+        self.assertIn("kurum_adi", preview["tokens"])
+        status, editor = self.json_request("/api/forms/editor", "POST", {"id": "absence"})
+        self.assertIn({"token": "kurum_adi", "label": "Kurum adı"}, editor["fields"])
+
+        status, saved = self.json_request("/api/organization", "PUT", {"name": ""})
+        self.assertEqual((status, saved["name"]), (200, ""))
+        with closing(sqlite3.connect(self.server.data_path)) as connection:
+            actions = [row[0] for row in connection.execute(
+                "SELECT summary FROM change_history WHERE action='settings.organization' ORDER BY id")]
+        self.assertEqual(actions, ["Kurum adı bu cihazdan ortak ayara taşındı", "Kurum adı değiştirildi"])
+
+    def test_untouched_factory_templates_gain_new_fields_but_edited_ones_are_kept(self):
+        import hashlib
+        import json
+        import shutil
+        import tempfile
+        import forms
+        from storage import Store
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "forms"
+            shutil.copytree(forms.ROOT, root)
+            with Store(Path(temp) / "db.sqlite3") as store:
+                connection = store.connection
+                old_absence, edited_warning = b"old-absence-bytes", b"user-edited-warning"
+                connection.execute("UPDATE form_templates SET content=? WHERE id='absence'", (old_absence,))
+                connection.execute("UPDATE form_templates SET content=? WHERE id='warning'", (edited_warning,))
+                connection.execute("DELETE FROM app_settings WHERE name='form_templates_factory_revision'")
+                connection.commit()
+                manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+                for item in manifest:
+                    if item["id"] == "absence":
+                        item["previous_sha256"] = [hashlib.sha256(old_absence).hexdigest()]
+                (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with patch.object(forms, "ROOT", root):
+                    forms.initialize(connection)
+                    forms.initialize(connection)
+                contents = dict(connection.execute("SELECT id, content FROM form_templates"))
+                self.assertEqual(contents["absence"], (root / "absence.docx").read_bytes())
+                self.assertEqual(contents["warning"], edited_warning)
+                versions = connection.execute(
+                    "SELECT template_id, source, content FROM form_template_versions").fetchall()
+                self.assertEqual([tuple(row) for row in versions], [("absence", "factory", old_absence)])
+
     def test_form_template_history_and_atomic_failure(self):
         doc = Document()
         doc.add_paragraph("Sentetik içerik")
@@ -3427,7 +3503,7 @@ with Store(sys.argv[1]) as store:
         status, model = self.json_request("/api/forms/editor", "POST", {"id": "absence"})
         self.assertEqual(status, 200, model)
         self.assertEqual(model["kind"], "docx")
-        title = model["blocks"][0]
+        title = next(b for b in model["blocks"] if b.get("text") == "İşe gelmeme tutanağı")
         body = next(b for b in model["blocks"] if b["type"] == "paragraph" and "{{personel}}" in b["text"])
         edits = [
             {"op": "text", "key": title["key"], "text": "İşe gelmeme tespit tutanağı"},

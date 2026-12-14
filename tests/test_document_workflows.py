@@ -389,10 +389,10 @@ class DocumentWorkflowTests(unittest.TestCase):
         }
         generate = document_workflows.forms.generate
 
-        def fail_second_date(template, person, start, end, code, section, description, event_time=""):
+        def fail_second_date(template, person, start, end, code, section, description, event_time="", **options):
             if start == "2026-03-05":
                 raise ValueError("Sentetik üretim hatası")
-            return generate(template, person, start, end, code, section, description, event_time)
+            return generate(template, person, start, end, code, section, description, event_time, **options)
 
         progress = []
         with mock.patch.object(document_workflows.forms, "generate", side_effect=fail_second_date):

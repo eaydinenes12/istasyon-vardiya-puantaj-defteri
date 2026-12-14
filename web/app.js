@@ -9964,7 +9964,7 @@ function formSettingsSnapshot() {
 
 function formSettingsDirty() {
   return Boolean(el("#form-settings-dialog")?.open) && (formSettingsSnapshot() !== state.formSettingsBaseline
-    || Boolean(window.formTemplateEditor?.dirty?.()));
+    || Boolean(window.formTemplateEditor?.dirty?.()) || Boolean(window.organizationIdentity?.formDirty?.()));
 }
 window.formSettingsDirty = formSettingsDirty;
 
@@ -10060,6 +10060,7 @@ function renderFormSettings() {
 
 async function openFormSettings() {
   await loadForms();
+  await window.organizationIdentity?.load?.();
   renderFormSettings();
   resetFormSettings();
   el("#form-settings-dialog").showModal();

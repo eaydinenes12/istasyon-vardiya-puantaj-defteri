@@ -39,6 +39,7 @@ import attendance_period_reviews
 import planning
 import document_import
 import forms
+import organization
 import reports
 import workspace_tools
 import http_request_safety
@@ -569,7 +570,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
             content = forms.generate(
                 template, person["name"], payload["start"], payload["end"],
                 payload["category"], payload.get("section", ""),
-                payload.get("description", ""),
+                payload.get("description", ""), organization=organization.name_of(store),
             )
             return content, template["extension"]
 
@@ -1885,6 +1886,15 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 else:
                     result = ui_settings.save(store, self._read_json(), authorize=operations._manager_authorizer(self, store))
             self._json({"settings": result})
+            return True
+        if path == "/api/organization" and method in ("GET", "PUT"):
+            with self._store() as store:
+                if method == "GET":
+                    result = organization.load(store)
+                else:
+                    result = organization.save(store, self._read_json(),
+                                               authorize=operations._manager_authorizer(self, store))
+            self._json(result)
             return True
         if path == "/api/export-name" and method == "GET":
             import ui_settings
@@ -4502,6 +4512,7 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                 "/app.css": "app.css",
                 "/appearance-brand.js": "appearance-brand.js",
                 "/device-appearance.js": "device-appearance.js",
+                "/organization.js": "organization.js",
                 "/day-widget.html": "day-widget.html",
                 "/day-widget.js": "day-widget.js",
                 "/workspace-appearance.css": "workspace-appearance.css",
@@ -4933,7 +4944,10 @@ class ScheduleRequestHandler(BaseHTTPRequestHandler):
                         content = base64.b64decode(payload["content"], validate=True)
                     except (ValueError, binascii.Error) as exc:
                         raise ValueError("Şablon dosyası okunamadı.") from exc
-                self._json({**forms.template_preview(extension, content, payload["category"], payload["mode"]),
+                with self._store() as store:
+                    organization_name = organization.name_of(store)
+                self._json({**forms.template_preview(extension, content, payload["category"], payload["mode"],
+                                                     organization_name),
                             "warnings": warnings})
                 return
             if path in ("/api/forms/editor", "/api/forms/versions"):

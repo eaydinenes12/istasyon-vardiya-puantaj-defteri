@@ -307,13 +307,13 @@ const FEATURE_SPOTS = [
       button?.focus();
     } },
   { key: "theme", match: /tema|kurum|logo|filigran|görünüm/i, title: "Temalar ve çalışma alanı kimliği", label: "Renk ve görünümü aç",
-    help: "Tema, vurgu rengi, kurum adı, logo, filigran ve kişisel arka plan Renk ve görünüm’de; seçim bu cihazda saklanır.",
+    help: "Tema, vurgu rengi, logo, filigran ve kişisel arka plan Renk ve görünüm’de bu cihazda saklanır; kurum adı tüm cihazlarda ve belgelerde ortaktır.",
     open: () => (window.easyHubs?.openAppearance ? window.easyHubs.openAppearance() : openAppearance()) },
   { key: "docs", match: /belgeler ve şablonlar|tutanak|şablon/i, title: "Belgeler ve şablonlar", label: "Belgeler ve şablonları aç",
     help: "Tutanak ve belgeler, belge ve form bilgileri, çıktı izleri ve tablo şablonları tek sayfada.",
     open: () => (window.easyHubs?.openDocuments ? window.easyHubs.openDocuments() : switchView("templates")) },
   { key: "android", match: /android|apk|telefon/i, title: "Telefon ve Android", label: "Telefondan görüntülemeyi aç",
-    help: "Yönetici mobil uygulaması ve Android ana ekran widget’ı bu bilgisayardaki sunucuya bağlanır. Bağlantıyı Telefondan görüntüleme aracından yönetin; yükleme dosyası ayrıca verilir.",
+    help: "Yönetici mobil uygulaması ve Android ana ekran widget’ı bu bilgisayardaki sunucuya bağlanır. Bağlantıyı Telefondan görüntüleme aracından yönetin; Android uygulamasını GitHub sürüm sayfasındaki VardiyaPuantaj-Android.apk dosyasından kurun.",
     open: () => openPhoneView() },
 ];
 

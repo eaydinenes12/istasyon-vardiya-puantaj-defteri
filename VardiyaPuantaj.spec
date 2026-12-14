@@ -13,7 +13,7 @@ a = Analysis(
         'controls', 'document_import', 'forms', 'planning', 'reports',
         'linked_leave', 'document_workflows', 'output_tracking', 'data_continuity',
         'access_services', 'operations', 'usability', 'mobile_service', 'live_assistant',
-        'mail_automation', 'personnel_assets', 'schedule_scenarios', 'open_shifts', 'task_points',
+        'mail_automation', 'personnel_assets', 'schedule_scenarios', 'open_shifts', 'task_points', 'organization', 'device_appearance',
     ],
     hookspath=[],
     hooksconfig={},

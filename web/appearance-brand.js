@@ -31,9 +31,10 @@ window.workspaceBrand = (() => {
     const brand = document.querySelector(".topbar .brand");
     if (!brand) return;
     let title = brand.querySelector(".workspace-brand-name");
-    if (company && b.name) {
+    const name = window.organizationIdentity?.name || b.name;
+    if (company && name) {
       if (!title) { title = document.createElement("span"); title.className = "workspace-brand-name"; brand.append(title); }
-      title.textContent = b.name; title.title = b.name;
+      title.textContent = name; title.title = name;
     } else title?.remove();
   }
   async function localImage(file, logo) {
@@ -52,10 +53,11 @@ window.workspaceBrand = (() => {
     } finally { bitmap.close(); }
   }
   const form = `<fieldset class="workspace-brand"><legend>Çalışma alanı kimliği</legend>
-    <p>Bu cihazdaki arka planı ve kurum kimliğini seçin. Görseller yüklenmez; Excel ve yazdırma çıktıları değişmez.</p>
+    <p>Arka plan, logo ve renkler bu cihazda kalır; görseller yüklenmez. Kurum adı ise uygulama verisinde ortak saklanır: diğer bilgisayar, tarayıcı ve belgelerde de aynı ad kullanılır.</p>
     <div class="workspace-brand-fields"><label>Kullanım <select data-identity="mode">
     <option value="none">Yalnız tema</option><option value="personal">Kişisel</option><option value="company">Kurumsal</option></select></label>
-    <label data-company>Kurum adı <input maxlength="60" data-identity="name" autocomplete="off"></label>
+    <label data-company>Kurum adı <input maxlength="60" data-identity="name" autocomplete="off" aria-describedby="workspace-brand-name-help"></label>
+    <small data-company id="workspace-brand-name-help">Tüm cihazlarda ve belgelerdeki {{kurum_adi}} alanında kullanılır.</small>
     <label data-company>Kurum rengi <input type="color" data-identity="accent"></label>
     <label data-active>Arka plan rengi <input type="color" data-identity="background"></label>
     <label data-company>Kurum logosu <input type="file" accept="image/png,image/jpeg,image/webp" data-image="logo"></label>
@@ -76,6 +78,7 @@ window.workspaceBrand = (() => {
       panel.querySelectorAll("[data-identity]").forEach(n => {
         const k = n.dataset.identity;
         if (n.type === "checkbox") n.checked = b[k];
+        else if (k === "name") { if (document.activeElement !== n) n.value = window.organizationIdentity?.name || b.name; }
         else n.value = b[k] || (n.type === "color" ? (k === "accent" ? "#007d78" : "#edf2f5") : "");
       });
       panel.querySelectorAll("[data-remove-image]").forEach(n => n.disabled = !b[n.dataset.removeImage]);
@@ -88,7 +91,15 @@ window.workspaceBrand = (() => {
     }
     panel.addEventListener("change", async e => {
       const n = e.target, b = read(), k = n.dataset.identity;
-      if (k) persist({...b, [k]: n.type === "checkbox" ? n.checked : n.value.trim()});
+      if (k === "name") {
+        const value = n.value.trim();
+        try {
+          const saved = await window.organizationIdentity.save(value);
+          deviceAppearance.save(key, {...read(), name: saved});
+          apply(read()); document.dispatchEvent(new Event("vp-brand-changed"));
+          status.textContent = "Kurum adı kaydedildi; tüm cihazlarda ve belgelerde kullanılır.";
+        } catch (error) { n.value = window.organizationIdentity?.name || b.name; status.textContent = `Kurum adı kaydedilemedi: ${error.message}`; }
+      } else if (k) persist({...b, [k]: n.type === "checkbox" ? n.checked : n.value.trim()});
       else if (n.dataset.image && n.files[0]) {
         const slot = n.dataset.image, chosen = n.files[0];
         panel.disabled = true;
@@ -105,8 +116,10 @@ window.workspaceBrand = (() => {
       else if (e.target.closest("[data-brand-clear]")) persist({...defaults});
     }, {signal});
     document.addEventListener("vp-brand-changed", refresh, {signal});
+    document.addEventListener("vp-organization-changed", refresh, {signal});
     refresh();
   }
+  document.addEventListener("vp-organization-changed", () => apply(read()));
   window.addEventListener("storage", event => {
     if (event.key === key || event.key === null) { apply(read()); document.dispatchEvent(new Event("vp-brand-changed")); }
   });

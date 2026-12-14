@@ -1166,6 +1166,37 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         self.assertFalse(page.evaluate("JSON.parse(localStorage.getItem('vp-workspace-brand-v1')).logo"))
         self.assertEqual(self.errors, [])
 
+    def test_device_organization_name_is_adopted_once_and_shared_with_documents(self):
+        page = self.page
+        shared = lambda: page.evaluate("async () => request('/api/organization')")
+        self.assertEqual(shared(), {"name": "", "configured": False})
+        page.evaluate("""localStorage.setItem('vp-workspace-brand-v1', JSON.stringify({mode:'company',
+          name:'Yerel Kurum', accent:'', background:'', logo:'', picture:'', watermark:false}))""")
+        page.reload()
+        page.wait_for_function("organizationIdentity.name === 'Yerel Kurum'")
+        self.assertEqual(shared(), {"name": "Yerel Kurum", "configured": True})
+        # Another device value never overwrites the shared name once it is set.
+        page.evaluate("""localStorage.setItem('vp-workspace-brand-v1', JSON.stringify({mode:'company',
+          name:'Başka Cihaz', accent:'', background:'', logo:'', picture:'', watermark:false}))""")
+        page.reload()
+        page.wait_for_function("organizationIdentity.loaded")
+        page.locator(".workspace-brand-name", has_text="Yerel Kurum").wait_for()
+        self.assertEqual(shared()["name"], "Yerel Kurum")
+        page.evaluate("switchView('templates')")
+        page.locator("#templates-view .easy-hub-tile-open", has_text="Belge ve form bilgileri").click()
+        field = page.get_by_label("Kurum adı", exact=True)
+        self.assertEqual(field.input_value(), "Yerel Kurum")
+        field.fill("Ortak Kurum A.Ş.")
+        self.assertTrue(page.evaluate("formSettingsDirty()"))
+        page.get_by_role("button", name="Kurum adını kaydet").click()
+        page.locator("#form-settings-organization output", has_text="Kurum adı kaydedildi.").wait_for()
+        self.assertEqual(shared()["name"], "Ortak Kurum A.Ş.")
+        self.assertFalse(page.evaluate("formSettingsDirty()"))
+        page.locator(".workspace-brand-name", has_text="Ortak Kurum A.Ş.").wait_for()
+        page.wait_for_function("""() => document.querySelector('#form-settings-preview-frame').contentDocument
+          ?.body?.innerText.includes('Ortak Kurum A.Ş.')""")
+        self.assertEqual(self.errors, [])
+
     def test_document_template_is_previewed_live_and_updated_without_reupload(self):
         page = self.page
         page.remove_listener("dialog", self.answer_dialog)
@@ -1189,7 +1220,7 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         page.get_by_label("Değişken adlarıyla").check()
         page.wait_for_function("document.querySelector('#form-settings-preview-status').textContent.includes('değişken adlarıyla')")
         self.assertIn("FAZLA MESAİ FORMU", frame.locator("body").inner_text())
-        self.assertIn("değişken yok", page.inner_text("#form-settings-preview-tokens"))
+        self.assertEqual("Kullanılan değişkenler: {{kurum_adi}}", page.inner_text("#form-settings-preview-tokens"))
         page.get_by_label("Örnek değerlerle").check()
         # A newly chosen file is previewed at once, but nothing is written until Kaydet.
         from docx import Document
@@ -1256,7 +1287,7 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         page.wait_for_function("document.querySelector('#form-settings-preview-status').textContent.startsWith('İşe gelmeme tutanağı ·')")
         stored_size = content("absence")
         page.get_by_role("tab", name="İçeriği düzenle").click()
-        title = page.locator("#tpl-canvas textarea[data-tpl-key='p0']")
+        title = page.locator("#tpl-canvas textarea[data-tpl-key='p1']")
         title.wait_for()
         self.assertEqual(title.input_value(), "İşe gelmeme tutanağı")
         self.assertEqual(page.inner_text("#tpl-office-open"), "Word'de düzenle")
@@ -1267,12 +1298,12 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         self.assertTrue(page.evaluate("formSettingsDirty()"))
         self.assertEqual(content("absence"), stored_size)
         # Fields go in at the caret; new paragraphs follow the chosen one; bold is a toolbar toggle.
-        body = page.locator("#tpl-canvas textarea[data-tpl-key='p3']")
+        body = page.locator("#tpl-canvas textarea[data-tpl-key='p4']")
         body.click()
         page.keyboard.press("End")
         page.select_option("#tpl-field", "bolum")
         self.assertTrue(body.input_value().endswith("{{bolum}}"))
-        page.locator("#tpl-canvas textarea[data-tpl-key='p1']").click()
+        page.locator("#tpl-canvas textarea[data-tpl-key='p2']").click()
         page.locator("#tpl-add-paragraph").click()
         page.keyboard.type("Belge no: SENT-1 · {{tarih}}")
         title.click()
@@ -1281,7 +1312,7 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         page.wait_for_function(f"({frame_text}).includes('Belge no: SENT-1')")
         self.assertIn("Örnek bölüm", page.evaluate(frame_text))
         # Removing a field is flagged in the preview and must be confirmed on save.
-        sentence = page.locator("#tpl-canvas textarea[data-tpl-key='p2']")
+        sentence = page.locator("#tpl-canvas textarea[data-tpl-key='p3']")
         original_sentence = sentence.input_value()
         sentence.fill("Personel gelmedi.")
         page.wait_for_selector("#tpl-warnings:not([hidden])")
@@ -1293,8 +1324,8 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         page.wait_for_function(f"({frame_text}).includes('Sentetik tespit tutanağı')")
         page.wait_for_function("document.querySelector('#form-settings-preview-status').textContent.includes('kayıtlı şablon')")
         self.assertNotEqual(content("absence"), stored_size)
-        self.assertEqual(page.locator("#tpl-canvas textarea[data-tpl-key='p2']").input_value(), "Belge no: SENT-1 · {{tarih}}")
-        self.assertIn("is-bold", page.get_attribute("#tpl-canvas textarea[data-tpl-key='p0']", "class"))
+        self.assertEqual(page.locator("#tpl-canvas textarea[data-tpl-key='p3']").input_value(), "Belge no: SENT-1 · {{tarih}}")
+        self.assertIn("is-bold", page.get_attribute("#tpl-canvas textarea[data-tpl-key='p1']", "class"))
         # Excel forms are edited as their own cell grid; merged cells show once.
         page.locator("#form-settings-list [data-form-replace='annual']").click()
         cell = page.locator("#tpl-canvas input[data-tpl-ref='B2']")
@@ -1357,7 +1388,7 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         page.wait_for_function(f"({frame}).includes('Sentetik Birinci') && ({frame}).includes('İşe gelmeme tutanağı')")
         self.assertIn(f"{day:02d}.11.2026", page.evaluate(frame))
         page.locator('[data-edit-template="absence"]').click()
-        title = page.locator("#form-settings-dialog #tpl-canvas textarea[data-tpl-key='p0']")
+        title = page.locator("#form-settings-dialog #tpl-canvas textarea[data-tpl-key='p1']")
         title.wait_for()
         title.fill("Puantajdan düzenlenen tutanak")
         page.locator("#tpl-save").click()
@@ -1489,13 +1520,13 @@ class DesktopLiveToolsBrowserTests(unittest.TestCase):
         news = page.locator("#whats-new-dialog")
         current = news.locator(".whats-new-list").first
         spots = current.locator("[data-feature-spot]").evaluate_all("(nodes) => nodes.map((n) => n.dataset.featureSpot)")
-        self.assertEqual(spots, ["docs", "theme", "docs", "hover", "theme", "widget", "ring", "docs", "docs"])
+        self.assertEqual(spots, ["theme", "theme", "docs", "android"])
         self.assertEqual(news.locator('.whats-new-list[data-release="3.9.7"] [data-feature-spot]').count(), 0,
                          "older releases keep their plain text")
         current.locator('[data-feature-spot="docs"]').first.click()
         page.wait_for_function("state.view === 'templates' && !document.querySelector('#whats-new-dialog')?.open")
         page.evaluate("openWhatsNew(false)")
-        news.locator('.whats-new-list').first.locator('[data-feature-spot="ring"]').click()
+        news.locator('.whats-new-list[data-release="3.10.4"] [data-feature-spot="ring"]').click()
         page.wait_for_selector("#easy-ring-dialog[open]")
         help_text = page.locator("#easy-ring-dialog [data-ring-help]").inner_text()
         self.assertIn("Alt+H", help_text)

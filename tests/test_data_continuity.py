@@ -287,6 +287,7 @@ class ContinuityTests(unittest.TestCase):
         with self.source.connection:
             self.source._write_setting("api_token", "never-transfer")
             self.source._write_setting("users", [{"username": "not-imported", "password_hash": "private"}])
+            self.source._write_setting("organization_identity", {"name": "Kaynak Kurum"})
             self.source.connection.execute(
                 """INSERT INTO personal_calendar_exports
                    (id,employee_id,person_name,month,plan_version,path,filename,sha256,size_bytes,created_at)
@@ -304,6 +305,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(self.target.schedule_month(self.month)["entries"][0]["days"]["2026-03-02"]["kind"], "work")
         self.assertEqual(self.target._setting("users", []), [])
         self.assertEqual(self.target._setting("api_token", ""), "")
+        self.assertEqual(self.target._setting("organization_identity", {}), {"name": "Kaynak Kurum"})
         self.assertEqual(tuple(self.target.connection.execute(
             "SELECT employee_id,month,plan_version,filename,sha256 FROM personal_calendar_exports",
         ).fetchone()), (self.person["id"], self.month, "schedule-r1", "person.ics", "a" * 64))

@@ -753,7 +753,14 @@
     </div>
     <div class="form-settings-layout">
     <div class="form-settings-main">
-    <p class="dialog-help">Word (.docx) veya Excel (.xlsx), en fazla 5 MB. Değişkenler: <code>{{personel}}</code>, <code>{{bolum}}</code>, <code>{{aciklama}}</code>, <code>{{baslangic}}</code>, <code>{{bitis}}</code>, <code>{{aralik}}</code>, <code>{{donem}}</code>, <code>{{tarih}}</code>, <code>{{durum}}</code>. Şablon bölüm/açıklama alanlarını kullanıyorsa formda bu bilgileri girin. Word'de metin, tablo, üst ve alt bilgiler; Excel'de metin hücreleri desteklenir. Değişken olmayan alanları çıktı dosyasında elle doldurun.</p>
+    <p class="dialog-help">Word (.docx) veya Excel (.xlsx), en fazla 5 MB. Değişkenler: <code>{{personel}}</code>, <code>{{bolum}}</code>, <code>{{aciklama}}</code>, <code>{{baslangic}}</code>, <code>{{bitis}}</code>, <code>{{aralik}}</code>, <code>{{donem}}</code>, <code>{{tarih}}</code>, <code>{{durum}}</code>, <code>{{kurum_adi}}</code>. Şablon bölüm/açıklama alanlarını kullanıyorsa formda bu bilgileri girin. Word'de metin, tablo, üst ve alt bilgiler; Excel'de metin hücreleri desteklenir. Değişken olmayan alanları çıktı dosyasında elle doldurun.</p>
+    <form class="form-settings-organization" id="form-settings-organization">
+      <label for="form-settings-org-name">Kurum adı</label>
+      <input id="form-settings-org-name" maxlength="60" autocomplete="organization" aria-describedby="form-settings-org-help">
+      <button class="button button-light" type="submit" id="form-settings-org-save">Kurum adını kaydet</button>
+      <small id="form-settings-org-help">Belgelerde <code>{{kurum_adi}}</code> alanına yazılır; tüm bilgisayar ve tarayıcılarda aynıdır.</small>
+      <output id="form-settings-org-status" role="status" aria-live="polite"></output>
+    </form>
     <div id="form-settings-list"></div>
     <div class="form-settings-tabs" role="tablist" aria-label="Şablon işlemleri">
       <button type="button" role="tab" id="form-tab-info" aria-controls="form-settings-form" aria-selected="true" data-form-tab="info">Bilgiler ve dosya</button>
@@ -1070,6 +1077,7 @@
   <script src="/live-assistant.js" defer></script>
   <script src="/format-tools.js" defer></script>
   <script src="/device-appearance.js" defer></script>
+  <script src="/organization.js" defer></script>
   <script src="/appearance-brand.js" defer></script>
   <script src="/extras.js" defer></script>
   <script src="/work-editor.js" defer></script>

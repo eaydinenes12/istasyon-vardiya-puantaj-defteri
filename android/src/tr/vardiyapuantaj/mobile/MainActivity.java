@@ -169,6 +169,34 @@ public final class MainActivity extends Activity {
                 });
             } else connect();
         });
+        TextView about = new TextView(this);
+        about.setText("Sürüm " + versionName() + " · Güncel APK ve kurulum talimatı GitHub sürüm sayfasındadır.");
+        about.setTextColor(Color.rgb(70, 84, 78));
+        about.setPadding(0, dp(20), 0, dp(4));
+        fields.addView(about);
+        Button updates = new Button(this);
+        updates.setText("Güncellemeleri göster");
+        updates.setAllCaps(false);
+        updates.setMinHeight(dp(48));
+        updates.setContentDescription("Vardiya Yönetici güncel sürüm sayfasını tarayıcıda aç");
+        updates.setOnClickListener(view -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES)));
+            } catch (android.content.ActivityNotFoundException missing) {
+                Toast.makeText(this, "Tarayıcı bulunamadı: " + RELEASES, Toast.LENGTH_LONG).show();
+            }
+        });
+        fields.addView(updates);
+    }
+
+    private static final String RELEASES = "https://github.com/eaydinenes12/istasyon-vardiya-puantaj-defteri/releases/latest";
+
+    private String versionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException missing) {
+            return "?";
+        }
     }
 
     private static String normalize(String text) {

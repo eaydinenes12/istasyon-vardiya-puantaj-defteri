@@ -131,6 +131,7 @@ READ_ROUTES = {
     "/api/schedule-templates": "schedule.read", "/api/schedule-sections": "schedule.read",
     "/api/holidays": "schedule.read", "/api/schedule/plan-diff": "schedule.read",
     "/api/workbook-settings": "schedule.read", "/api/ui-settings": "schedule.read",
+    "/api/organization": "schedule.read",
     "/api/schedule-validation-settings": "schedule.read", "/api/person-tags": "schedule.read",
     "/api/table-templates": "schedule.read", "/api/user-settings": "schedule.read",
     "/api/attendance": "attendance.read",
